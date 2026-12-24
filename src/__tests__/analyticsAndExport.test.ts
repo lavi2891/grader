@@ -194,4 +194,70 @@ describe('Excel UTF-8 BOM CSV & TSV clipboard export', () => {
     expect(tsvLines[0]).toBe('שם תלמיד/ה\tטור\tציון\tתשובות נכונות\tסה״כ שאלות\tש1\tש2');
     expect(tsvLines[1]).toBe('נועה ישראלי\tטור ב\t100\t2\t2\tא\tב');
   });
+
+  it('updates item/distractor stats for dropped, full_credit, and multi-answer adjustments', () => {
+    // Key: Q1=א(0), Q2=ב(1), Q3=ג(2)
+    const records = [
+      makeRecord('1', 'תלמיד 1', [0, 0, 1], 33, 1, 1000),
+      makeRecord('2', 'תלמיד 2', [2, 1, null], 33, 1, 2000),
+      makeRecord('3', 'תלמיד 3', [2, 0, 0], 0, 0, 3000),
+      makeRecord('4', 'תלמיד 4', [1, 0, 2], 25, 1, 4000),
+    ];
+
+    // Q1 accepts א(0) and ג(2); Q2 dropped; Q3 full_credit
+    const items = computeItemAnalysis('012', records, {
+      versionAdjustments: {
+        0: { mode: 'normal', acceptedOptions: [0, 2] },
+        1: { mode: 'dropped' },
+        2: { mode: 'full_credit' },
+      },
+    });
+
+    // Q1: א(1) + ג(2) = 3/4 correct (75%) -> strong; topDistractor = ב(1) with 25% (skips both א and ג!)
+    expect(items[0]?.acceptedOptions).toEqual([0, 2]);
+    expect(items[0]?.correctCount).toBe(3);
+    expect(items[0]?.correctPercent).toBe(75);
+    expect(items[0]?.isWeak).toBe(false);
+    expect(items[0]?.topDistractor).toEqual({ optionIndex: 1, count: 1, percent: 25 });
+
+    // Q2: dropped -> not weak, no distractor, raw distribution preserved
+    expect(items[1]?.adjustmentMode).toBe('dropped');
+    expect(items[1]?.isWeak).toBe(false);
+    expect(items[1]?.topDistractor).toBeNull();
+    expect(items[1]?.optionCounts).toEqual([3, 1, 0, 0]);
+
+    // Q3: full_credit -> 100%, not weak, no distractor
+    expect(items[2]?.adjustmentMode).toBe('full_credit');
+    expect(items[2]?.correctCount).toBe(4);
+    expect(items[2]?.correctPercent).toBe(100);
+    expect(items[2]?.isWeak).toBe(false);
+    expect(items[2]?.topDistractor).toBeNull();
+  });
+
+  it('includes נקודות and מקסימום בסיס columns in CSV/TSV when custom weights or bonus are active', () => {
+    const rec: StoredScanRecord = {
+      ...makeRecord('1', 'נועה ישראלי', [0, 1, 2], 110, 3, Date.UTC(2026, 4, 1, 9, 30)),
+      earnedPoints: 110,
+      baseMaxPoints: 100,
+      bonusMaxPoints: 10,
+    };
+
+    const weightedSession = {
+      answerKey: '012',
+      questionWeights: [50, 50, 10],
+      bonusQuestions: [2],
+    };
+
+    const csvLines = buildExcelCsv(weightedSession, [rec]).slice(1).trim().split('\r\n');
+    expect(csvLines[0]).toBe(
+      'שם תלמיד/ה,ציון,נקודות,מקסימום בסיס,תשובות נכונות,סה״כ שאלות,זמן סריקה,ש1,ש2,ש3'
+    );
+    expect(csvLines[1]).toContain('נועה ישראלי,110,110,100,3,3,');
+
+    const tsvLines = buildClipboardTsv(weightedSession, [rec]).split('\n');
+    expect(tsvLines[0]).toBe(
+      'שם תלמיד/ה\tציון\tנקודות\tמקסימום בסיס\tתשובות נכונות\tסה״כ שאלות\tש1\tש2\tש3'
+    );
+    expect(tsvLines[1]).toBe('נועה ישראלי\t110\t110\t100\t3\t3\tא\tב\tג');
+  });
 });

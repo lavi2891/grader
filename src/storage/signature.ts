@@ -1,17 +1,55 @@
 import { MAX_STUDENT_NAME_LENGTH, isMultiVersionPayload } from '../shared/qrCodec';
-import type { OptionIndex, QrPayload, QuestionStatus, QuizSession } from '../shared/types';
+import {
+  areAllWeightsOne,
+  gradeAnswersWithRules,
+  roundPoints,
+  type GradeAnswersResult,
+  type ScoringOptions,
+} from '../shared/scoring';
+import type {
+  OptionIndex,
+  QrPayload,
+  QuestionAdjustment,
+  QuizSession,
+} from '../shared/types';
+
+function buildScoringSignatureSuffix(
+  payload: Pick<QrPayload, 'w' | 'b'>
+): { w?: number[]; b?: number[] } | null {
+  const weights =
+    Array.isArray(payload.w) && payload.w.length > 0 && !areAllWeightsOne(payload.w)
+      ? payload.w.map((v) => roundPoints(v))
+      : undefined;
+  const bonus =
+    Array.isArray(payload.b) && payload.b.length > 0
+      ? [...new Set(payload.b)].sort((a, b) => a - b)
+      : undefined;
+
+  if (!weights && !bonus) return null;
+  const suffix: { w?: number[]; b?: number[] } = {};
+  if (weights) suffix.w = weights;
+  if (bonus) suffix.b = bonus;
+  return suffix;
+}
 
 /**
  * Computes a deterministic, collision-free signature grouping scanned sheets
  * belonging to the same quiz:
- * - Single-version: [title, version, answerKey]
- * - Multi-version (2..4): [title, [keyA, keyB, ...]] so all versions group into ONE unified session.
+ * - Single-version: [title, version, answerKey] (plus optional { w, b } only when custom weights/bonus are present)
+ * - Multi-version (2..4): [title, [keyA, keyB, ...]] (plus optional { w, b } only when present)
  */
-export function computeQuizSignature(payload: Pick<QrPayload, 't' | 'v' | 'k' | 'ks'>): string {
+export function computeQuizSignature(
+  payload: Pick<QrPayload, 't' | 'v' | 'k' | 'ks' | 'w' | 'b'>
+): string {
+  const scoringSuffix = buildScoringSignatureSuffix(payload);
   if (isMultiVersionPayload(payload)) {
-    return JSON.stringify([payload.t.trim(), payload.ks!.map((k) => k.trim())]);
+    const base: unknown[] = [payload.t.trim(), payload.ks!.map((k) => k.trim())];
+    if (scoringSuffix) base.push(scoringSuffix);
+    return JSON.stringify(base);
   }
-  return JSON.stringify([payload.t.trim(), (payload.v ?? '').trim(), (payload.k ?? '').trim()]);
+  const base: unknown[] = [payload.t.trim(), (payload.v ?? '').trim(), (payload.k ?? '').trim()];
+  if (scoringSuffix) base.push(scoringSuffix);
+  return JSON.stringify(base);
 }
 
 /**
@@ -31,6 +69,17 @@ export function getSessionKeyForVersion(
     return session.answerKeys[versionIndex]!;
   }
   return session.answerKey;
+}
+
+/**
+ * Resolves the retroactive adjustments map for a specific version index (defaults to 0 for single-version).
+ */
+export function getSessionVersionAdjustments(
+  session: Pick<QuizSession, 'questionAdjustments'>,
+  versionIndex?: OptionIndex
+): Record<number, QuestionAdjustment> | undefined {
+  const idx = (versionIndex ?? 0) as OptionIndex;
+  return session.questionAdjustments?.[idx];
 }
 
 /**
@@ -84,46 +133,13 @@ export function parseStudentLines(rawText: string): ParsedStudentLines {
 }
 
 /**
- * Recomputes per-question statuses and numeric score from a compact answer key ('0'-'3')
- * and a student's final answers array.
+ * Recomputes per-question statuses and weighted/bonus/adjusted numeric score
+ * from a compact answer key ('0'-'3') and a student's final answers array.
  */
 export function recomputeScanGrading(
   answerKey: string,
-  answers: readonly (OptionIndex | null)[]
-): {
-  answers: (OptionIndex | null)[];
-  statuses: QuestionStatus[];
-  correctCount: number;
-  totalCount: number;
-  scorePercent: number;
-} {
-  const totalCount = answerKey.length;
-  const normalizedAnswers: (OptionIndex | null)[] = [];
-  const statuses: QuestionStatus[] = [];
-  let correctCount = 0;
-
-  for (let i = 0; i < totalCount; i++) {
-    const keyDigit = Number(answerKey[i]);
-    const rawAns = i < answers.length ? (answers[i] ?? null) : null;
-    normalizedAnswers.push(rawAns);
-
-    if (rawAns === null) {
-      statuses.push('blank');
-    } else if (rawAns === keyDigit) {
-      statuses.push('correct');
-      correctCount++;
-    } else {
-      statuses.push('wrong');
-    }
-  }
-
-  const scorePercent = totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
-
-  return {
-    answers: normalizedAnswers,
-    statuses,
-    correctCount,
-    totalCount,
-    scorePercent,
-  };
+  answers: readonly (OptionIndex | null)[],
+  options?: ScoringOptions
+): GradeAnswersResult {
+  return gradeAnswersWithRules(answerKey, answers, options);
 }
