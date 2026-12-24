@@ -297,11 +297,15 @@ function selectBestFiducialQuad(
 }
 
 /**
- * Detects the 4 solid black corner fiducial markers in an RGBA photo and perspective-warps
- * their sub-pixel centroids onto the canonical SHEET_LAYOUT frame (1424 x 2120 px).
+ * Detects the 4 solid black corner fiducial markers in an RGBA frame and returns
+ * their sub-pixel centroids in input-image pixel coordinates (or null if not found).
  * All OpenCV cv.Mat / cv.MatVector instances are strictly freed inside try/finally blocks.
  */
-export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpResult {
+export function detectFiducialsInImage(
+  cv: OpenCv,
+  input: RawRgbaImage,
+  maxWorkDimension = MAX_WORK_DIMENSION
+): FiducialQuad | null {
   const srcRgba = new cv.Mat(input.height, input.width, cv.CV_8UC4);
   const srcGray = new cv.Mat();
   const workGray = new cv.Mat();
@@ -311,17 +315,13 @@ export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpRes
   const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
   const contours = new cv.MatVector();
   const hierarchy = new cv.Mat();
-  let srcTri: InstanceType<OpenCv['Mat']> | null = null;
-  let dstTri: InstanceType<OpenCv['Mat']> | null = null;
-  let homography: InstanceType<OpenCv['Mat']> | null = null;
-  const warped = new cv.Mat();
 
   try {
     srcRgba.data.set(input.data);
     cv.cvtColor(srcRgba, srcGray, cv.COLOR_RGBA2GRAY);
 
     const maxDim = Math.max(input.width, input.height);
-    const scale = maxDim > MAX_WORK_DIMENSION ? MAX_WORK_DIMENSION / maxDim : 1;
+    const scale = maxDim > maxWorkDimension ? maxWorkDimension / maxDim : 1;
     const workW = Math.round(input.width * scale);
     const workH = Math.round(input.height * scale);
 
@@ -334,7 +334,7 @@ export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpRes
     cv.GaussianBlur(workGray, blurred, new cv.Size(5, 5), 0);
 
     const minDim = Math.min(workW, workH);
-    const rawBlock = Math.max(21, Math.min(61, Math.round(minDim / 28)));
+    const rawBlock = Math.max(15, Math.min(61, Math.round(minDim / 28)));
     const blockSize = rawBlock % 2 === 0 ? rawBlock + 1 : rawBlock;
 
     cv.adaptiveThreshold(
@@ -414,21 +414,49 @@ export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpRes
 
     const deduped = deduplicateCandidates(rawCandidates);
     const workQuad = selectBestFiducialQuad(deduped, workW, workH);
-
-    if (!workQuad) {
-      throw new Error(
-        'לא זוהו 4 ריבועי הפינה השחורים — יש לצלם את כל דף התשובות בתאורה אחידה כך שכל 4 הפינות גלויות.'
-      );
-    }
+    if (!workQuad) return null;
 
     const invScale = 1 / scale;
-    const fiducials: FiducialQuad = {
+    return {
       tl: { x: workQuad.tl.x * invScale, y: workQuad.tl.y * invScale },
       tr: { x: workQuad.tr.x * invScale, y: workQuad.tr.y * invScale },
       bl: { x: workQuad.bl.x * invScale, y: workQuad.bl.y * invScale },
       br: { x: workQuad.br.x * invScale, y: workQuad.br.y * invScale },
     };
+  } finally {
+    srcRgba.delete();
+    srcGray.delete();
+    workGray.delete();
+    blurred.delete();
+    binary.delete();
+    closed.delete();
+    kernel.delete();
+    contours.delete();
+    hierarchy.delete();
+  }
+}
 
+/**
+ * Detects the 4 solid black corner fiducial markers in an RGBA photo and perspective-warps
+ * their sub-pixel centroids onto the canonical SHEET_LAYOUT frame (1424 x 2120 px).
+ * All OpenCV cv.Mat / cv.MatVector instances are strictly freed inside try/finally blocks.
+ */
+export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpResult {
+  const fiducials = detectFiducialsInImage(cv, input, MAX_WORK_DIMENSION);
+  if (!fiducials) {
+    throw new Error(
+      'לא זוהו 4 ריבועי הפינה השחורים — יש לצלם את כל דף התשובות בתאורה אחידה כך שכל 4 הפינות גלויות.'
+    );
+  }
+
+  const srcRgba = new cv.Mat(input.height, input.width, cv.CV_8UC4);
+  const warped = new cv.Mat();
+  let srcTri: InstanceType<OpenCv['Mat']> | null = null;
+  let dstTri: InstanceType<OpenCv['Mat']> | null = null;
+  let homography: InstanceType<OpenCv['Mat']> | null = null;
+
+  try {
+    srcRgba.data.set(input.data);
     const { w: warpW, h: warpH } = SHEET_LAYOUT.warpSizePx;
 
     srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
@@ -474,17 +502,9 @@ export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpRes
     };
   } finally {
     srcRgba.delete();
-    srcGray.delete();
-    workGray.delete();
-    blurred.delete();
-    binary.delete();
-    closed.delete();
-    kernel.delete();
-    contours.delete();
-    hierarchy.delete();
+    warped.delete();
     srcTri?.delete();
     dstTri?.delete();
     homography?.delete();
-    warped.delete();
   }
 }
