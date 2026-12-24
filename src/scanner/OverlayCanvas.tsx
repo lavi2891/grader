@@ -127,19 +127,55 @@ export function OverlayCanvas({
     if (suppressQuestionGrading) return;
 
     for (const q of questions) {
-      const correctPt = getBubbleWarpPx(q.questionIndex, q.correctOption);
+      const acceptedOpts =
+        q.acceptedOptions && q.acceptedOptions.length > 0 ? q.acceptedOptions : [q.correctOption];
 
-      if (q.status === 'correct' && q.detectedOption !== null) {
-        const pt = getBubbleWarpPx(q.questionIndex, q.detectedOption);
+      if (q.status === 'dropped') {
+        const row = getQuestionRowGeometry(q.questionIndex);
+        const col = SHEET_LAYOUT.columns[row.columnIndex];
+        const rx0 = col.colLeftFrameMm * SHEET_LAYOUT.warpPxPerMm;
+        const rw = (col.colRightFrameMm - col.colLeftFrameMm) * SHEET_LAYOUT.warpPxPerMm;
+        const ry0 = (row.yFrameMm - SHEET_LAYOUT.rowPitchMm * 0.42) * SHEET_LAYOUT.warpPxPerMm;
+        const rh = SHEET_LAYOUT.rowPitchMm * 0.84 * SHEET_LAYOUT.warpPxPerMm;
+
         ctx.save();
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.22)';
+        ctx.fillRect(rx0, ry0, rw, rh);
+        ctx.strokeStyle = 'rgba(100, 116, 139, 0.7)';
+        ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, outerR, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(22, 163, 74, 0.24)';
-        ctx.fill();
-        ctx.lineWidth = 7;
-        ctx.strokeStyle = '#16A34A';
+        ctx.moveTo(rx0 + 8, ry0 + rh / 2);
+        ctx.lineTo(rx0 + rw - 8, ry0 + rh / 2);
         ctx.stroke();
         ctx.restore();
+      } else if (q.status === 'correct') {
+        if (q.detectedOption !== null) {
+          const pt = getBubbleWarpPx(q.questionIndex, q.detectedOption);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, outerR, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(22, 163, 74, 0.24)';
+          ctx.fill();
+          ctx.lineWidth = 7;
+          ctx.strokeStyle = '#16A34A';
+          ctx.stroke();
+          ctx.restore();
+        } else if (q.adjustmentMode === 'full_credit') {
+          // Blank answer granted full_credit -> subtle emerald highlight across accepted option(s)
+          for (const opt of acceptedOpts) {
+            const pt = getBubbleWarpPx(q.questionIndex, opt);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, outerR, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(22, 163, 74, 0.16)';
+            ctx.fill();
+            ctx.setLineDash([10, 7]);
+            ctx.lineWidth = 6;
+            ctx.strokeStyle = '#16A34A';
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
       } else if (q.status === 'wrong') {
         if (q.detectedOption !== null) {
           const wrongPt = getBubbleWarpPx(q.questionIndex, q.detectedOption);
@@ -153,15 +189,18 @@ export function OverlayCanvas({
           ctx.stroke();
           ctx.restore();
         }
-        // Highlight the expected correct option in dashed green
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(correctPt.x, correctPt.y, outerR, 0, Math.PI * 2);
-        ctx.setLineDash([10, 7]);
-        ctx.lineWidth = 6;
-        ctx.strokeStyle = '#16A34A';
-        ctx.stroke();
-        ctx.restore();
+        // Highlight all expected accepted options in dashed green
+        for (const opt of acceptedOpts) {
+          const correctPt = getBubbleWarpPx(q.questionIndex, opt);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(correctPt.x, correctPt.y, outerR, 0, Math.PI * 2);
+          ctx.setLineDash([10, 7]);
+          ctx.lineWidth = 6;
+          ctx.strokeStyle = '#16A34A';
+          ctx.stroke();
+          ctx.restore();
+        }
       } else if (q.status === 'uncertain') {
         // Warm amber highlight across the whole row + highlight candidate dark bubbles
         const row = getQuestionRowGeometry(q.questionIndex);
@@ -193,25 +232,31 @@ export function OverlayCanvas({
           }
         }
 
-        // Subtle green dotted guide for expected answer
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(correctPt.x, correctPt.y, r * 0.85, 0, Math.PI * 2);
-        ctx.setLineDash([6, 6]);
-        ctx.lineWidth = 4;
-        ctx.strokeStyle = '#15803D';
-        ctx.stroke();
-        ctx.restore();
+        // Subtle green dotted guide for expected accepted option(s)
+        for (const opt of acceptedOpts) {
+          const correctPt = getBubbleWarpPx(q.questionIndex, opt);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(correctPt.x, correctPt.y, r * 0.85, 0, Math.PI * 2);
+          ctx.setLineDash([6, 6]);
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = '#15803D';
+          ctx.stroke();
+          ctx.restore();
+        }
       } else {
-        // Blank question (auto or manually overridden): dashed gray ring on expected answer
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(correctPt.x, correctPt.y, outerR, 0, Math.PI * 2);
-        ctx.setLineDash([9, 7]);
-        ctx.lineWidth = 5;
-        ctx.strokeStyle = '#64748B';
-        ctx.stroke();
-        ctx.restore();
+        // Blank question (auto or manually overridden): dashed gray ring on expected answer(s)
+        for (const opt of acceptedOpts) {
+          const correctPt = getBubbleWarpPx(q.questionIndex, opt);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(correctPt.x, correctPt.y, outerR, 0, Math.PI * 2);
+          ctx.setLineDash([9, 7]);
+          ctx.lineWidth = 5;
+          ctx.strokeStyle = '#64748B';
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     }
   }, [

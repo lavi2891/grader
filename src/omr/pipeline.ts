@@ -4,13 +4,36 @@ import {
   getPayloadVersionCount,
   isMultiVersionPayload,
 } from '../shared/qrCodec';
-import type { OptionIndex, QuestionResult, QuestionStatus, ScanResult } from '../shared/types';
+import { gradeAnswersWithRules, resolveEffectiveQuestionRules } from '../shared/scoring';
+import type {
+  OptionIndex,
+  QuestionAdjustment,
+  QuestionResult,
+  ScanResult,
+} from '../shared/types';
 import { gradeScoresWithAnswerKey, readSheetBubbles } from './bubbleReader';
 import { detectFiducialsAndWarp } from './fiducials';
 import { loadOpenCv, type RawRgbaImage } from './opencvLoader';
 import { scanWarpedQr } from './qrScanner';
 
 export type ManualOverrides = Record<number, OptionIndex | null>;
+
+export interface GradingRuleContext {
+  baseWeights?: readonly number[];
+  baseBonusIndices?: readonly number[];
+  versionAdjustments?: Record<number, QuestionAdjustment>;
+}
+
+export interface GradedScanSummary {
+  questions: QuestionResult[];
+  correctCount: number;
+  totalCount: number;
+  earnedPoints: number;
+  baseMaxPoints: number;
+  bonusMaxPoints: number;
+  scorePercent: number;
+  flaggedCount: number;
+}
 
 function makeImageData(
   data: Uint8ClampedArray,
@@ -32,72 +55,77 @@ function makeImageData(
 
 export function applyManualOverrides(
   baseQuestions: readonly QuestionResult[],
-  overrides: ManualOverrides
-): {
-  questions: QuestionResult[];
-  correctCount: number;
-  totalCount: number;
-  scorePercent: number;
-  flaggedCount: number;
-} {
-  let correctCount = 0;
-  let flaggedCount = 0;
+  overrides: ManualOverrides,
+  context?: GradingRuleContext
+): GradedScanSummary {
+  const answerKey = baseQuestions.map((q) => String(q.correctOption)).join('');
+  const rules = resolveEffectiveQuestionRules(answerKey, context);
 
-  const questions: QuestionResult[] = baseQuestions.map((q) => {
+  const finalAnswers: (OptionIndex | null)[] = [];
+  const uncertainIndices = new Set<number>();
+
+  for (let i = 0; i < baseQuestions.length; i++) {
+    const q = baseQuestions[i]!;
     const hasOverride = Object.prototype.hasOwnProperty.call(overrides, q.questionIndex);
-    if (!hasOverride) {
-      if (q.status === 'correct') correctCount++;
-      if (q.needsReview) flaggedCount++;
-      return q;
+    if (hasOverride) {
+      finalAnswers.push(overrides[q.questionIndex] ?? null);
+    } else {
+      finalAnswers.push(q.detectedOption);
+      if (q.needsReview) {
+        uncertainIndices.add(i);
+      }
     }
+  }
 
-    const overriddenOption = overrides[q.questionIndex] ?? null;
-    const status: QuestionStatus =
-      overriddenOption === null
-        ? 'blank'
-        : overriddenOption === q.correctOption
-          ? 'correct'
-          : 'wrong';
+  const graded = gradeAnswersWithRules(answerKey, finalAnswers, {
+    baseWeights: context?.baseWeights,
+    baseBonusIndices: context?.baseBonusIndices,
+    versionAdjustments: context?.versionAdjustments,
+    uncertainIndices: uncertainIndices.size > 0 ? uncertainIndices : undefined,
+  });
 
-    if (status === 'correct') correctCount++;
+  const questions: QuestionResult[] = baseQuestions.map((q, idx) => {
+    const rule = rules[idx]!;
+    const status = graded.statuses[idx]!;
+    const stillNeedsReview = status === 'uncertain';
 
     return {
       ...q,
-      detectedOption: overriddenOption,
+      acceptedOptions: rule.acceptedOptions,
+      weight: rule.weight,
+      isBonus: rule.isBonus,
+      adjustmentMode: rule.mode,
+      detectedOption: graded.answers[idx] ?? null,
       status,
-      needsReview: false,
-      reviewReason: undefined,
-      reviewMessageHe: undefined,
+      needsReview: stillNeedsReview,
+      reviewReason: stillNeedsReview ? q.reviewReason : undefined,
+      reviewMessageHe: stillNeedsReview ? q.reviewMessageHe : undefined,
     };
   });
 
-  const totalCount = questions.length;
-  const scorePercent = totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
-
   return {
     questions,
-    correctCount,
-    totalCount,
-    scorePercent,
-    flaggedCount,
+    correctCount: graded.correctCount,
+    totalCount: graded.totalCount,
+    earnedPoints: graded.earnedPoints,
+    baseMaxPoints: graded.baseMaxPoints,
+    bonusMaxPoints: graded.bonusMaxPoints,
+    scorePercent: graded.scorePercent,
+    flaggedCount: graded.flaggedCount,
   };
 }
 
 /**
  * Immediately re-grades an already-sampled scan against a selected version key (0..3)
- * and re-applies any teacher manual per-question overrides without re-running OpenCV.
+ * and re-applies any teacher manual per-question overrides + QR weights/bonus + retroactive adjustments
+ * without re-running OpenCV.
  */
 export function regradeScanForVersion(
   scan: Pick<ScanResult, 'payload' | 'questions'>,
   versionIndex: OptionIndex,
-  overrides: ManualOverrides = {}
-): {
-  questions: QuestionResult[];
-  correctCount: number;
-  totalCount: number;
-  scorePercent: number;
-  flaggedCount: number;
-} {
+  overrides: ManualOverrides = {},
+  versionAdjustments?: Record<number, QuestionAdjustment>
+): GradedScanSummary {
   const answerKey = getPayloadKeyForVersion(scan.payload, versionIndex);
   if (!answerKey) {
     throw new RangeError(`טור ${versionIndex + 1} אינו קיים במבחן זה.`);
@@ -107,7 +135,11 @@ export function regradeScanForVersion(
     scan.questions.map((q) => q.bubbleScores),
     answerKey
   );
-  return applyManualOverrides(regradedBase, overrides);
+  return applyManualOverrides(regradedBase, overrides, {
+    baseWeights: scan.payload.w,
+    baseBonusIndices: scan.payload.b,
+    versionAdjustments,
+  });
 }
 
 /**
@@ -145,7 +177,10 @@ export async function gradeAnswerSheetImage(input: RawRgbaImage): Promise<ScanRe
     : qr.payload.k!;
 
   const questions = gradeScoresWithAnswerKey(questionScores, activeKey);
-  const summary = applyManualOverrides(questions, {});
+  const summary = applyManualOverrides(questions, {}, {
+    baseWeights: qr.payload.w,
+    baseBonusIndices: qr.payload.b,
+  });
 
   const result: ScanResult = {
     payload: qr.payload,
@@ -153,6 +188,9 @@ export async function gradeAnswerSheetImage(input: RawRgbaImage): Promise<ScanRe
     correctCount: summary.correctCount,
     totalCount: summary.totalCount,
     scorePercent: summary.scorePercent,
+    earnedPoints: summary.earnedPoints,
+    baseMaxPoints: summary.baseMaxPoints,
+    bonusMaxPoints: summary.bonusMaxPoints,
     flaggedCount: summary.flaggedCount,
     rotated180: qr.rotated180,
     warpedWidth: warped.width,

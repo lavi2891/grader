@@ -5,9 +5,26 @@ import {
   getVersionLabel,
   sanitizeExternalUrl,
 } from '../shared/qrCodec';
-import { HEBREW_OPTIONS, type OptionIndex, type StoredScanRecord } from '../shared/types';
+import {
+  MAX_QUESTION_WEIGHT,
+  countActiveAdjustments,
+  countVersionAdjustments,
+  formatPoints,
+  hasCustomScoringConfig,
+  resolveEffectiveQuestionRules,
+  roundPoints,
+  type EffectiveQuestionRule,
+} from '../shared/scoring';
+import {
+  HEBREW_OPTIONS,
+  type OptionIndex,
+  type QuestionAdjustment,
+  type QuestionAdjustmentMode,
+  type SessionQuestionAdjustments,
+  type StoredScanRecord,
+} from '../shared/types';
 import { getGraderStore, type SessionSummary } from '../storage/db';
-import { getSessionKeyForVersion } from '../storage/signature';
+import { getSessionKeyForVersion, getSessionVersionAdjustments } from '../storage/signature';
 import {
   WEAK_QUESTION_THRESHOLD_PERCENT,
   computeClassSummary,
@@ -26,6 +43,11 @@ export interface ClassResultsViewProps {
 }
 
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
+const ADJUSTMENT_MODE_OPTIONS: readonly { mode: QuestionAdjustmentMode; label: string }[] = [
+  { mode: 'normal', label: 'רגיל' },
+  { mode: 'dropped', label: 'ביטול שאלה' },
+  { mode: 'full_credit', label: 'ניקוד מלא לכולם' },
+];
 
 function formatDateTimeHe(epochMs: number): string {
   try {
@@ -56,6 +78,12 @@ export function ClassResultsView({
   const [itemVersionFilter, setItemVersionFilter] = useState<'all' | OptionIndex>('all');
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
+
+  // Retroactive question adjustments panel (collapsed by default — progressive disclosure)
+  const [adjustmentsOpen, setAdjustmentsOpen] = useState(false);
+  const [adjustmentVersionTab, setAdjustmentVersionTab] = useState<OptionIndex>(0);
+  const [isUpdatingAdjustments, setIsUpdatingAdjustments] = useState(false);
+  const [weightInputDrafts, setWeightInputDrafts] = useState<Record<string, string>>({});
 
   // Inline row editor state
   const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
@@ -104,9 +132,12 @@ export function ClassResultsView({
     void loadSessionsAndRecords(selectedSessionSignature);
   }, [selectedSessionSignature, loadSessionsAndRecords]);
 
-  // Reset version filter whenever active session changes
+  // Reset per-session filters & collapse adjustments panel whenever active session changes
   useEffect(() => {
     setItemVersionFilter('all');
+    setAdjustmentsOpen(false);
+    setAdjustmentVersionTab(0);
+    setWeightInputDrafts({});
   }, [selectedSessionSignature]);
 
   const activeSession = useMemo(
@@ -118,6 +149,33 @@ export function ClassResultsView({
     activeSession?.answerKeys && activeSession.answerKeys.length > 1
   );
   const versionCount = isMultiVersion ? activeSession!.answerKeys!.length : 1;
+  const effectiveAdjVersionTab: OptionIndex = isMultiVersion
+    ? (Math.min(adjustmentVersionTab, versionCount - 1) as OptionIndex)
+    : 0;
+
+  const hasCustomPoints = useMemo(() => {
+    if (!activeSession) return false;
+    return hasCustomScoringConfig({
+      weights: activeSession.questionWeights,
+      bonusQuestions: activeSession.bonusQuestions,
+      adjustments: activeSession.questionAdjustments,
+    });
+  }, [activeSession]);
+
+  const activeAdjustmentsCount = useMemo(
+    () => countActiveAdjustments(activeSession?.questionAdjustments),
+    [activeSession?.questionAdjustments]
+  );
+
+  const adjustmentRules = useMemo(() => {
+    if (!activeSession) return [];
+    const key = getSessionKeyForVersion(activeSession, effectiveAdjVersionTab);
+    return resolveEffectiveQuestionRules(key, {
+      baseWeights: activeSession.questionWeights,
+      baseBonusIndices: activeSession.bonusQuestions,
+      versionAdjustments: getSessionVersionAdjustments(activeSession, effectiveAdjVersionTab),
+    });
+  }, [activeSession, effectiveAdjVersionTab]);
 
   const safeQuizUrl = useMemo(
     () => (activeSession?.quizUrl ? sanitizeExternalUrl(activeSession.quizUrl) : null),
@@ -162,12 +220,24 @@ export function ClassResultsView({
     if (!activeSession) return [];
     if (isMultiVersion && activeSession.answerKeys) {
       if (itemVersionFilter === 'all') {
-        return computeMultiVersionItemAnalysis(activeSession.answerKeys, records);
+        return computeMultiVersionItemAnalysis(activeSession.answerKeys, records, {
+          baseWeights: activeSession.questionWeights,
+          baseBonusIndices: activeSession.bonusQuestions,
+          sessionAdjustments: activeSession.questionAdjustments,
+        });
       }
       const key = activeSession.answerKeys[itemVersionFilter] ?? activeSession.answerKey;
-      return computeItemAnalysis(key, itemAnalysisRecords);
+      return computeItemAnalysis(key, itemAnalysisRecords, {
+        baseWeights: activeSession.questionWeights,
+        baseBonusIndices: activeSession.bonusQuestions,
+        versionAdjustments: getSessionVersionAdjustments(activeSession, itemVersionFilter),
+      });
     }
-    return computeItemAnalysis(activeSession.answerKey, records);
+    return computeItemAnalysis(activeSession.answerKey, records, {
+      baseWeights: activeSession.questionWeights,
+      baseBonusIndices: activeSession.bonusQuestions,
+      versionAdjustments: getSessionVersionAdjustments(activeSession, 0),
+    });
   }, [activeSession, isMultiVersion, itemVersionFilter, records, itemAnalysisRecords]);
 
   const weakItemsCount = useMemo(
@@ -181,6 +251,156 @@ export function ClassResultsView({
   );
 
   const sortedRecords = useMemo(() => sortScanRecords(records, sortMode), [records, sortMode]);
+
+  async function persistAdjustments(nextAdjustments: SessionQuestionAdjustments | undefined) {
+    if (!activeSession) return;
+    setIsUpdatingAdjustments(true);
+    setErrorMessage(null);
+    try {
+      const { session: updatedSession, records: updatedRecords } =
+        await getGraderStore().updateSessionAdjustments(activeSession.signature, nextAdjustments);
+      setRecords(updatedRecords);
+      const newAvg =
+        updatedRecords.length > 0
+          ? Math.round(
+              updatedRecords.reduce((sum, r) => sum + r.scorePercent, 0) / updatedRecords.length
+            )
+          : null;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.signature === updatedSession.signature
+            ? {
+                ...updatedSession,
+                scanCount: updatedRecords.length,
+                averageScore: newAvg,
+              }
+            : s
+        )
+      );
+      onSessionsChanged?.();
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה בשמירת התאמות השאלות.');
+    } finally {
+      setIsUpdatingAdjustments(false);
+    }
+  }
+
+  function mutateQuestionAdjustment(
+    versionIdx: OptionIndex,
+    qIdx: number,
+    updater: (rule: EffectiveQuestionRule, current?: QuestionAdjustment) => QuestionAdjustment | undefined
+  ) {
+    if (!activeSession) return;
+    const rule = adjustmentRules[qIdx];
+    if (!rule) return;
+
+    const currentSessionAdj = activeSession.questionAdjustments ?? {};
+    const nextSessionAdj: SessionQuestionAdjustments = { ...currentSessionAdj };
+    const nextVersionMap: Record<number, QuestionAdjustment> = {
+      ...(currentSessionAdj[versionIdx] ?? {}),
+    };
+
+    const nextEntry = updater(rule, nextVersionMap[qIdx]);
+    if (nextEntry) {
+      nextVersionMap[qIdx] = nextEntry;
+    } else {
+      delete nextVersionMap[qIdx];
+    }
+
+    if (Object.keys(nextVersionMap).length > 0) {
+      nextSessionAdj[versionIdx] = nextVersionMap;
+    } else {
+      delete nextSessionAdj[versionIdx];
+    }
+
+    void persistAdjustments(Object.keys(nextSessionAdj).length > 0 ? nextSessionAdj : undefined);
+  }
+
+  function handleSetQuestionMode(
+    versionIdx: OptionIndex,
+    qIdx: number,
+    mode: QuestionAdjustmentMode
+  ) {
+    mutateQuestionAdjustment(versionIdx, qIdx, (rule, current) => ({
+      ...current,
+      mode,
+      acceptedOptions: current?.acceptedOptions ?? rule.acceptedOptions,
+      weight: current?.weight,
+      isBonus: current?.isBonus,
+    }));
+  }
+
+  function handleToggleAcceptedOption(
+    versionIdx: OptionIndex,
+    qIdx: number,
+    optIdx: OptionIndex
+  ) {
+    mutateQuestionAdjustment(versionIdx, qIdx, (rule, current) => {
+      const hasOpt = rule.acceptedOptions.includes(optIdx);
+      let nextAccepted: OptionIndex[];
+      if (hasOpt) {
+        if (rule.acceptedOptions.length <= 1) {
+          return current; // Keep at least one accepted option
+        }
+        nextAccepted = rule.acceptedOptions.filter((o) => o !== optIdx);
+      } else {
+        nextAccepted = [...rule.acceptedOptions, optIdx].sort((a, b) => a - b);
+      }
+
+      return {
+        ...current,
+        mode: 'normal',
+        acceptedOptions: nextAccepted,
+      };
+    });
+  }
+
+  function handleWeightDraftChange(versionIdx: OptionIndex, qIdx: number, raw: string) {
+    const draftKey = `${versionIdx}:${qIdx}`;
+    setWeightInputDrafts((prev) => ({ ...prev, [draftKey]: raw }));
+    const parsed = Number(raw);
+    if (raw.trim().length > 0 && Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_QUESTION_WEIGHT) {
+      const rounded = roundPoints(parsed);
+      mutateQuestionAdjustment(versionIdx, qIdx, (rule, current) => ({
+        ...current,
+        mode: current?.mode ?? rule.mode,
+        weight: rounded,
+      }));
+    }
+  }
+
+  function handleWeightDraftBlur(versionIdx: OptionIndex, qIdx: number) {
+    const draftKey = `${versionIdx}:${qIdx}`;
+    setWeightInputDrafts((prev) => {
+      const next = { ...prev };
+      delete next[draftKey];
+      return next;
+    });
+  }
+
+  function handleToggleQuestionBonus(versionIdx: OptionIndex, qIdx: number) {
+    mutateQuestionAdjustment(versionIdx, qIdx, (rule, current) => ({
+      ...current,
+      mode: current?.mode ?? rule.mode,
+      isBonus: !rule.isBonus,
+    }));
+  }
+
+  function handleResetSingleQuestion(versionIdx: OptionIndex, qIdx: number) {
+    const draftKey = `${versionIdx}:${qIdx}`;
+    setWeightInputDrafts((prev) => {
+      if (!(draftKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[draftKey];
+      return next;
+    });
+    mutateQuestionAdjustment(versionIdx, qIdx, () => undefined);
+  }
+
+  function handleResetAllAdjustments() {
+    setWeightInputDrafts({});
+    void persistAdjustments(undefined);
+  }
 
   function startEditingRow(rec: StoredScanRecord) {
     setEditingRecordId(rec.id);
@@ -495,6 +715,239 @@ export function ClassResultsView({
         </div>
       </section>
 
+      {/* Retroactive Question Adjustments Panel ("התאמת שאלות / פאקטור" — collapsed by default) */}
+      <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <button
+          type="button"
+          aria-expanded={adjustmentsOpen}
+          onClick={() => setAdjustmentsOpen((open) => !open)}
+          className="flex w-full items-center justify-between gap-3 px-5 py-4 text-right transition hover:bg-slate-50/70 sm:px-6"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-extrabold text-slate-900">התאמת שאלות / פאקטור</h3>
+            {activeAdjustmentsCount > 0 ? (
+              <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-bold text-indigo-800">
+                {activeAdjustmentsCount === 1
+                  ? 'התאמה אחת פעילה'
+                  : `${activeAdjustmentsCount} התאמות פעילות`}
+              </span>
+            ) : (
+              <span className="text-xs text-slate-500">
+                ביטול שאלה, קבלת תשובה נוספת, ניקוד מלא או שינוי משקל בדיעבד
+              </span>
+            )}
+          </div>
+          <span
+            aria-hidden="true"
+            className={`text-xs font-bold text-slate-500 transition-transform ${
+              adjustmentsOpen ? 'rotate-180' : ''
+            }`}
+          >
+            ▾
+          </span>
+        </button>
+
+        {adjustmentsOpen && (
+          <div className="space-y-4 border-t border-slate-100 px-5 pt-4 pb-5 sm:px-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-500">
+                כל שינוי נשמר מקומית ומחשב מיידית מחדש את כל הציונים, המדדים, ניתוח השאלות והייצוא — ללא סריקה מחדש.
+              </p>
+              <button
+                type="button"
+                disabled={isUpdatingAdjustments || activeAdjustmentsCount === 0}
+                onClick={handleResetAllAdjustments}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                איפוס התאמות
+              </button>
+            </div>
+
+            {isMultiVersion && (
+              <div
+                role="tablist"
+                aria-label="בחירת טור להתאמת שאלות"
+                className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1.5"
+              >
+                {OPTION_INDICES.slice(0, versionCount).map((vIdx) => {
+                  const vAdjCount = countVersionAdjustments(
+                    activeSession.questionAdjustments,
+                    vIdx
+                  );
+                  const isSelected = effectiveAdjVersionTab === vIdx;
+                  return (
+                    <button
+                      key={vIdx}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      onClick={() => setAdjustmentVersionTab(vIdx)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                        isSelected
+                          ? 'bg-blue-700 text-white shadow-2xs'
+                          : 'bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{getVersionLabel(vIdx)}</span>
+                      {vAdjCount > 0 && (
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] ${
+                            isSelected
+                              ? 'bg-blue-500 text-white'
+                              : 'bg-indigo-100 text-indigo-800'
+                          }`}
+                        >
+                          {vAdjCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="max-h-[420px] space-y-2 overflow-y-auto pl-1">
+              {adjustmentRules.map((rule) => {
+                const qIdx = rule.questionIndex;
+                const qNumber = qIdx + 1;
+                const draftKey = `${effectiveAdjVersionTab}:${qIdx}`;
+                const weightVal = weightInputDrafts[draftKey] ?? formatPoints(rule.weight);
+
+                return (
+                  <div
+                    key={qIdx}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+                      rule.isAdjusted
+                        ? 'border-indigo-300 bg-indigo-50/40'
+                        : 'border-slate-200 bg-slate-50/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="w-7 font-extrabold text-slate-800">{qNumber}.</span>
+                      <span className="text-[11px] text-slate-500">
+                        מקורי:{' '}
+                        <strong className="text-slate-700">
+                          {optionIndexToHebrew(rule.originalCorrectOption)}
+                        </strong>
+                      </span>
+
+                      {/* 3-way adjustment mode selector */}
+                      <div
+                        role="group"
+                        aria-label={`מצב התאמה לשאלה ${qNumber}`}
+                        className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5"
+                      >
+                        {ADJUSTMENT_MODE_OPTIONS.map((opt) => {
+                          const active = rule.mode === opt.mode;
+                          const activeCls =
+                            opt.mode === 'dropped'
+                              ? 'bg-slate-700 text-white'
+                              : opt.mode === 'full_credit'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-blue-700 text-white';
+                          return (
+                            <button
+                              key={opt.mode}
+                              type="button"
+                              disabled={isUpdatingAdjustments}
+                              onClick={() =>
+                                handleSetQuestionMode(effectiveAdjVersionTab, qIdx, opt.mode)
+                              }
+                              className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${
+                                active ? activeCls : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Multi-answer accepted options selector (active in normal mode) */}
+                      <div
+                        aria-label={`תשובות מתקבלות לשאלה ${qNumber}`}
+                        className={`flex items-center gap-1 ${
+                          rule.mode !== 'normal' ? 'pointer-events-none opacity-40' : ''
+                        }`}
+                      >
+                        <span className="text-[11px] font-semibold text-slate-500">מתקבל:</span>
+                        {OPTION_INDICES.map((optIdx) => {
+                          const isAccepted = rule.acceptedOptions.includes(optIdx);
+                          return (
+                            <button
+                              key={optIdx}
+                              type="button"
+                              aria-pressed={isAccepted}
+                              disabled={isUpdatingAdjustments || rule.mode !== 'normal'}
+                              onClick={() =>
+                                handleToggleAcceptedOption(effectiveAdjVersionTab, qIdx, optIdx)
+                              }
+                              className={`h-6 w-6 rounded-md text-[11px] font-bold transition ${
+                                isAccepted
+                                  ? 'bg-emerald-600 text-white shadow-2xs'
+                                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              {HEBREW_OPTIONS[optIdx]}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Retroactive weight & bonus controls */}
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          min={0.5}
+                          max={MAX_QUESTION_WEIGHT}
+                          step="any"
+                          disabled={isUpdatingAdjustments}
+                          aria-label={`משקל נקודות לשאלה ${qNumber}`}
+                          title="ניקוד השאלה"
+                          value={weightVal}
+                          onChange={(e) =>
+                            handleWeightDraftChange(effectiveAdjVersionTab, qIdx, e.target.value)
+                          }
+                          onBlur={() => handleWeightDraftBlur(effectiveAdjVersionTab, qIdx)}
+                          className="h-6 w-12 rounded-md border border-slate-300 bg-white px-1 text-center text-[11px] font-bold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-pressed={rule.isBonus}
+                          disabled={isUpdatingAdjustments}
+                          onClick={() => handleToggleQuestionBonus(effectiveAdjVersionTab, qIdx)}
+                          className={`h-6 rounded-md px-1.5 text-[10px] font-bold transition ${
+                            rule.isBonus
+                              ? 'bg-indigo-600 text-white'
+                              : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          בונוס
+                        </button>
+                      </div>
+
+                      {rule.isAdjusted && (
+                        <button
+                          type="button"
+                          disabled={isUpdatingAdjustments}
+                          onClick={() => handleResetSingleQuestion(effectiveAdjVersionTab, qIdx)}
+                          className="text-[11px] font-semibold text-indigo-700 underline hover:text-indigo-900"
+                        >
+                          איפוס
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Item & Distractor Analysis Section */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -610,6 +1063,15 @@ export function ClassResultsView({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {visibleItems.map((item) => {
+                  const isDropped = item.adjustmentMode === 'dropped';
+                  const isFullCredit = item.adjustmentMode === 'full_credit';
+                  const acceptedOpts =
+                    item.acceptedOptions !== undefined
+                      ? item.acceptedOptions
+                      : item.correctOption !== null
+                        ? [item.correctOption]
+                        : null;
+
                   const pctBarCls = item.isWeak
                     ? 'bg-red-500'
                     : item.correctPercent >= 80
@@ -624,11 +1086,37 @@ export function ClassResultsView({
                   return (
                     <tr
                       key={item.questionIndex}
-                      className={item.isWeak ? 'bg-red-50/60' : 'hover:bg-slate-50/70'}
+                      className={
+                        isDropped
+                          ? 'bg-slate-50/90 text-slate-500'
+                          : item.isWeak
+                            ? 'bg-red-50/60'
+                            : 'hover:bg-slate-50/70'
+                      }
                     >
                       <td className="px-3 py-2.5 font-extrabold text-slate-800">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
                           <span>{item.questionNumber}.</span>
+                          {isDropped && (
+                            <span className="rounded-md bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                              בוטלה
+                            </span>
+                          )}
+                          {isFullCredit && (
+                            <span className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                              ניקוד מלא
+                            </span>
+                          )}
+                          {item.isBonus && (
+                            <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                              בונוס
+                            </span>
+                          )}
+                          {hasCustomPoints && item.weight !== undefined && (
+                            <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                              {formatPoints(item.weight)} נק׳
+                            </span>
+                          )}
                           {item.isWeak && (
                             <span className="rounded-md bg-red-100 px-1.5 py-0.5 text-[10px] font-extrabold text-red-800">
                               חלשה
@@ -638,9 +1126,11 @@ export function ClassResultsView({
                       </td>
 
                       <td className="px-2.5 py-2.5">
-                        {item.correctOption !== null ? (
-                          <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-100 text-xs font-extrabold text-emerald-800">
-                            {optionIndexToHebrew(item.correctOption)}
+                        {isDropped ? (
+                          <span className="text-slate-400">—</span>
+                        ) : acceptedOpts !== null && acceptedOpts.length > 0 ? (
+                          <span className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md bg-emerald-100 px-1.5 text-xs font-extrabold text-emerald-800">
+                            {acceptedOpts.map((o) => optionIndexToHebrew(o)).join('/')}
                           </span>
                         ) : (
                           <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
@@ -650,24 +1140,28 @@ export function ClassResultsView({
                       </td>
 
                       <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-2">
-                          <span className={`w-10 font-extrabold ${pctTextCls}`}>
-                            {item.correctPercent}%
-                          </span>
-                          <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
-                            <div
-                              className={`h-full rounded-full ${pctBarCls}`}
-                              style={{ width: `${item.correctPercent}%` }}
-                            />
+                        {isDropped ? (
+                          <span className="text-xs font-semibold text-slate-400">בוטלה</span>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <span className={`w-10 font-extrabold ${pctTextCls}`}>
+                              {item.correctPercent}%
+                            </span>
+                            <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
+                              <div
+                                className={`h-full rounded-full ${pctBarCls}`}
+                                style={{ width: `${item.correctPercent}%` }}
+                              />
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </td>
 
                       {OPTION_INDICES.map((optIdx) => {
                         const count = item.optionCounts[optIdx];
                         const pct = item.optionPercents[optIdx];
                         const isCorrect =
-                          item.correctOption !== null && optIdx === item.correctOption;
+                          !isDropped && acceptedOpts !== null && acceptedOpts.includes(optIdx);
                         const isTopDistractor =
                           !isCorrect && item.topDistractor?.optionIndex === optIdx && count > 0;
 
@@ -761,6 +1255,7 @@ export function ClassResultsView({
                   <th className="px-3 py-2.5 font-bold">שם תלמיד/ה</th>
                   {isMultiVersion && <th className="px-3 py-2.5 font-bold">טור</th>}
                   <th className="px-3 py-2.5 font-bold">ציון</th>
+                  {hasCustomPoints && <th className="px-3 py-2.5 font-bold">נקודות</th>}
                   <th className="px-3 py-2.5 font-bold">תשובות נכונות</th>
                   <th className="px-3 py-2.5 font-bold">נסרק ב-</th>
                   <th className="px-3 py-2.5 text-left font-bold">פעולות</th>
@@ -781,6 +1276,17 @@ export function ClassResultsView({
                       ? getVersionLabel(rec.detectedVersionIndex)
                       : '—');
                   const editAnswerKey = getSessionKeyForVersion(activeSession, editVersionIndex);
+                  const editRules = isEditing
+                    ? resolveEffectiveQuestionRules(editAnswerKey, {
+                        baseWeights: activeSession.questionWeights,
+                        baseBonusIndices: activeSession.bonusQuestions,
+                        versionAdjustments: getSessionVersionAdjustments(
+                          activeSession,
+                          editVersionIndex
+                        ),
+                      })
+                    : [];
+                  const totalTableCols = 6 + (isMultiVersion ? 1 : 0) + (hasCustomPoints ? 1 : 0);
 
                   return (
                     <Fragment key={rec.id}>
@@ -818,6 +1324,14 @@ export function ClassResultsView({
                             {rec.scorePercent}
                           </span>
                         </td>
+                        {hasCustomPoints && (
+                          <td className="px-3 py-3 text-xs font-bold text-indigo-900">
+                            <span dir="ltr">
+                              {formatPoints(rec.earnedPoints ?? rec.correctCount)} /{' '}
+                              {formatPoints(rec.baseMaxPoints ?? rec.totalCount)}
+                            </span>
+                          </td>
+                        )}
                         <td className="px-3 py-3 text-xs font-semibold text-slate-700">
                           <span dir="ltr">
                             {rec.correctCount} / {rec.totalCount}
@@ -851,7 +1365,7 @@ export function ClassResultsView({
                       {/* Inline Row Editor for Student Name, Version & Per-Question Answers */}
                       {isEditing && (
                         <tr className="bg-blue-50/40">
-                          <td colSpan={isMultiVersion ? 7 : 6} className="p-4">
+                          <td colSpan={totalTableCols} className="p-4">
                             <div className="space-y-3 rounded-xl border border-blue-200 bg-white p-4">
                               <div className="flex flex-wrap items-center gap-3">
                                 <label
@@ -894,76 +1408,92 @@ export function ClassResultsView({
                                   עריכת תשובות (מפתח מודגש במסגרת ירוקה):
                                 </div>
                                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                                  {Array.from(
-                                    { length: editAnswerKey.length },
-                                    (_, qIdx) => {
-                                      const correctOpt = Number(
-                                        editAnswerKey[qIdx]
-                                      ) as OptionIndex;
-                                      const currentAns = editAnswers[qIdx] ?? null;
+                                  {editRules.map((rule) => {
+                                    const qIdx = rule.questionIndex;
+                                    const currentAns = editAnswers[qIdx] ?? null;
+                                    const isDropped = rule.mode === 'dropped';
+                                    const isFullCredit = rule.mode === 'full_credit';
 
-                                      return (
-                                        <div
-                                          key={qIdx}
-                                          className="flex items-center justify-between gap-1 rounded-lg border border-slate-200 bg-slate-50/60 px-2 py-1"
-                                        >
-                                          <span className="w-6 text-xs font-bold text-slate-600">
-                                            {qIdx + 1}.
-                                          </span>
-                                          <div className="flex items-center gap-0.5">
-                                            {OPTION_INDICES.map((optIdx) => {
-                                              const selected = currentAns === optIdx;
-                                              const isKey = correctOpt === optIdx;
-                                              let cls =
-                                                'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100';
-                                              if (selected && isKey) {
-                                                cls = 'bg-emerald-600 text-white';
-                                              } else if (selected && !isKey) {
-                                                cls = 'bg-red-600 text-white';
-                                              } else if (isKey) {
-                                                cls =
-                                                  'bg-emerald-50 text-emerald-800 border border-emerald-400';
-                                              }
+                                    return (
+                                      <div
+                                        key={qIdx}
+                                        className={`flex items-center justify-between gap-1 rounded-lg border px-2 py-1 ${
+                                          isDropped
+                                            ? 'border-slate-200 bg-slate-100/70 opacity-75'
+                                            : 'border-slate-200 bg-slate-50/60'
+                                        }`}
+                                      >
+                                        <span className="flex items-center gap-1 text-xs font-bold text-slate-600">
+                                          <span className="w-5">{qIdx + 1}.</span>
+                                          {isDropped && (
+                                            <span className="rounded bg-slate-200 px-1 text-[9px] text-slate-600">
+                                              בוטלה
+                                            </span>
+                                          )}
+                                          {isFullCredit && (
+                                            <span className="rounded bg-emerald-100 px-1 text-[9px] text-emerald-800">
+                                              מלא
+                                            </span>
+                                          )}
+                                        </span>
+                                        <div className="flex items-center gap-0.5">
+                                          {OPTION_INDICES.map((optIdx) => {
+                                            const selected = currentAns === optIdx;
+                                            const isKey =
+                                              !isDropped &&
+                                              (isFullCredit ||
+                                                rule.acceptedOptions.includes(optIdx));
+                                            let cls =
+                                              'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100';
+                                            if (selected && isDropped) {
+                                              cls = 'bg-slate-500 text-white';
+                                            } else if (selected && isKey) {
+                                              cls = 'bg-emerald-600 text-white';
+                                            } else if (selected && !isKey) {
+                                              cls = 'bg-red-600 text-white';
+                                            } else if (isKey && !isFullCredit) {
+                                              cls =
+                                                'bg-emerald-50 text-emerald-800 border border-emerald-400';
+                                            }
 
-                                              return (
-                                                <button
-                                                  key={optIdx}
-                                                  type="button"
-                                                  onClick={() =>
-                                                    setEditAnswers((prev) => {
-                                                      const next = [...prev];
-                                                      next[qIdx] = optIdx;
-                                                      return next;
-                                                    })
-                                                  }
-                                                  className={`h-6 w-6 rounded text-xs font-bold transition ${cls}`}
-                                                >
-                                                  {HEBREW_OPTIONS[optIdx]}
-                                                </button>
-                                              );
-                                            })}
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                setEditAnswers((prev) => {
-                                                  const next = [...prev];
-                                                  next[qIdx] = null;
-                                                  return next;
-                                                })
-                                              }
-                                              className={`h-6 rounded px-1.5 text-[10px] font-bold transition ${
-                                                currentAns === null
-                                                  ? 'bg-slate-700 text-white'
-                                                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
-                                              }`}
-                                            >
-                                              ריק
-                                            </button>
-                                          </div>
+                                            return (
+                                              <button
+                                                key={optIdx}
+                                                type="button"
+                                                onClick={() =>
+                                                  setEditAnswers((prev) => {
+                                                    const next = [...prev];
+                                                    next[qIdx] = optIdx;
+                                                    return next;
+                                                  })
+                                                }
+                                                className={`h-6 w-6 rounded text-xs font-bold transition ${cls}`}
+                                              >
+                                                {HEBREW_OPTIONS[optIdx]}
+                                              </button>
+                                            );
+                                          })}
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setEditAnswers((prev) => {
+                                                const next = [...prev];
+                                                next[qIdx] = null;
+                                                return next;
+                                              })
+                                            }
+                                            className={`h-6 rounded px-1.5 text-[10px] font-bold transition ${
+                                              currentAns === null
+                                                ? 'bg-slate-700 text-white'
+                                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                            }`}
+                                          >
+                                            ריק
+                                          </button>
                                         </div>
-                                      );
-                                    }
-                                  )}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </div>
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { applyManualOverrides, regradeScanForVersion } from '../omr/pipeline';
 import {
   countActiveAdjustments,
   getDefaultCustomWeight,
@@ -9,7 +10,12 @@ import {
   pruneSessionAdjustments,
   resolveEffectiveQuestionRules,
 } from '../shared/scoring';
-import type { OptionIndex, SessionQuestionAdjustments } from '../shared/types';
+import type {
+  BubbleScore,
+  OptionIndex,
+  QuestionResult,
+  SessionQuestionAdjustments,
+} from '../shared/types';
 
 describe('Shared scoring engine (weights, bonus, retroactive adjustments)', () => {
   it('computes equal-weight scores identically to baseline grading', () => {
@@ -180,5 +186,92 @@ describe('Shared scoring engine (weights, bonus, retroactive adjustments)', () =
     });
     expect(rules[0]?.isAdjusted).toBe(false);
     expect(rules[1]?.isBonus).toBe(true);
+  });
+
+  it('syncs scanner applyManualOverrides & regradeScanForVersion with QR w/b and session adjustments', () => {
+    const makeBubbleScores = (
+      marked: OptionIndex | null
+    ): [BubbleScore, BubbleScore, BubbleScore, BubbleScore] =>
+      ([0, 1, 2, 3] as OptionIndex[]).map((opt) => ({
+        optionIndex: opt,
+        fillScore: marked === opt ? 0.72 : 0.02,
+        innerMean: marked === opt ? 60 : 240,
+        bgMean: 245,
+        darkFraction: marked === opt ? 0.8 : 0.0,
+      })) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
+
+    // 3 questions: Version A key '012', Version B key '120'; QR weights [40, 60, 15], Q3 bonus
+    const baseQuestions: QuestionResult[] = [
+      {
+        questionNumber: 1,
+        questionIndex: 0,
+        correctOption: 0,
+        detectedOption: 1, // Marked ב(1)
+        status: 'wrong',
+        needsReview: false,
+        bubbleScores: makeBubbleScores(1),
+      },
+      {
+        questionNumber: 2,
+        questionIndex: 1,
+        correctOption: 1,
+        detectedOption: null, // Uncertain double mark on Q2
+        status: 'uncertain',
+        needsReview: true,
+        reviewReason: 'multiple_marks',
+        reviewMessageHe: 'שאלה 2 לבדיקה ידנית — זוהה סימון כפול',
+        bubbleScores: makeBubbleScores(null),
+      },
+      {
+        questionNumber: 3,
+        questionIndex: 2,
+        correctOption: 2,
+        detectedOption: 0, // Marked א(0) -> matches Version B bonus Q3!
+        status: 'wrong',
+        needsReview: false,
+        bubbleScores: makeBubbleScores(0),
+      },
+    ];
+
+    // 1. Single-version applyManualOverrides with QR w/b + Q2 full_credit (clears uncertainty!)
+    const singleSynced = applyManualOverrides(
+      baseQuestions,
+      { 0: 0 }, // teacher overrides Q1 to א(0)
+      {
+        baseWeights: [40, 60, 15],
+        baseBonusIndices: [2],
+        versionAdjustments: { 1: { mode: 'full_credit' } },
+      }
+    );
+    expect(singleSynced.flaggedCount).toBe(0);
+    expect(singleSynced.questions[1]?.needsReview).toBe(false);
+    expect(singleSynced.questions[1]?.status).toBe('correct');
+    expect(singleSynced.earnedPoints).toBe(100);
+    expect(singleSynced.baseMaxPoints).toBe(100);
+    expect(singleSynced.scorePercent).toBe(100);
+
+    // 2. Multi-version regradeScanForVersion for Version B ('120') with Q2 dropped -> baseMax=40, earned=40+15=55 -> 138%
+    const multiSynced = regradeScanForVersion(
+      {
+        payload: {
+          t: 'מבחן רב-טורי משוקלל',
+          ks: ['012', '120'],
+          w: [40, 60, 15],
+          b: [2],
+        },
+        questions: baseQuestions,
+      },
+      1,
+      {},
+      { 1: { mode: 'dropped' } }
+    );
+    expect(multiSynced.flaggedCount).toBe(0);
+    expect(multiSynced.questions[0]?.status).toBe('correct'); // ב(1) matches ks[1][0]='1' (40 pts)
+    expect(multiSynced.questions[1]?.status).toBe('dropped'); // dropped (0 baseMax)
+    expect(multiSynced.questions[2]?.status).toBe('correct'); // א(0) matches ks[1][2]='0' (+15 bonus)
+    expect(multiSynced.earnedPoints).toBe(55);
+    expect(multiSynced.baseMaxPoints).toBe(40);
+    expect(multiSynced.bonusMaxPoints).toBe(15);
+    expect(multiSynced.scorePercent).toBe(138);
   });
 });

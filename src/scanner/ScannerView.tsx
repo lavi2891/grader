@@ -7,7 +7,7 @@ import {
 } from '../omr/livePreview';
 import { isOpenCvLoaded, loadOpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import { gradeAnswerSheetImage } from '../omr/pipeline';
-import type { ScanResult, StoredScanRecord } from '../shared/types';
+import type { ScanResult, SessionQuestionAdjustments, StoredScanRecord } from '../shared/types';
 import { getGraderStore, type SessionSummary } from '../storage/db';
 import { computeQuizSignature } from '../storage/signature';
 import { ResultsView } from './ResultsView';
@@ -159,6 +159,9 @@ export function ScannerView({
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [currentScanSessionCount, setCurrentScanSessionCount] = useState(0);
+  const [currentSessionAdjustments, setCurrentSessionAdjustments] = useState<
+    SessionQuestionAdjustments | undefined
+  >(undefined);
 
   // Batch session banner & last-saved feedback toast
   const [activeSessionSummary, setActiveSessionSummary] = useState<SessionSummary | null>(null);
@@ -305,17 +308,25 @@ export function ScannerView({
         const result = await gradeAnswerSheetImage(image);
         stopCamera();
 
-        // Look up existing scan count in this quiz session for default "תלמיד #N" numbering
+        // Look up existing scan count and any saved retroactive adjustments in this quiz session
         let existingCount = 0;
+        let existingAdjustments: SessionQuestionAdjustments | undefined;
         try {
           const sig = computeQuizSignature(result.payload);
-          const existing = await getGraderStore().listScansForSession(sig);
-          existingCount = existing.length;
+          const store = getGraderStore();
+          const [existingScans, existingSession] = await Promise.all([
+            store.listScansForSession(sig),
+            store.getSession(sig),
+          ]);
+          existingCount = existingScans.length;
+          existingAdjustments = existingSession?.questionAdjustments;
         } catch {
           existingCount = 0;
+          existingAdjustments = undefined;
         }
 
         setCurrentScanSessionCount(existingCount);
+        setCurrentSessionAdjustments(existingAdjustments);
         setScanResult(result);
       } catch (err: unknown) {
         setScanError(
@@ -565,10 +576,12 @@ export function ScannerView({
       <ResultsView
         scan={scanResult}
         existingSessionScanCount={currentScanSessionCount}
+        existingSessionAdjustments={currentSessionAdjustments}
         onSavedAndScanNext={handleSavedAndScanNext}
         onSavedAndViewResults={onOpenClassResults ? handleSavedAndViewResults : undefined}
         onDiscardAndScanAnother={() => {
           setScanResult(null);
+          setCurrentSessionAdjustments(undefined);
           setScanError(null);
         }}
       />
