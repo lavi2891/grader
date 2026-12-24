@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#1e3a5f" />
+  <rect x="76" y="76" width="360" height="360" rx="28" fill="#ffffff" />
+  <!-- Corner fiducials -->
+  <rect x="104" y="104" width="28" height="28" fill="#0f172a" />
+  <rect x="380" y="104" width="28" height="28" fill="#0f172a" />
+  <rect x="104" y="380" width="28" height="28" fill="#0f172a" />
+  <rect x="380" y="380" width="28" height="28" fill="#0f172a" />
+  <!-- Bubble grid illustration -->
+  <circle cx="176" cy="216" r="22" fill="#ffffff" stroke="#888888" stroke-width="6" />
+  <circle cx="244" cy="216" r="22" fill="#16a34a" stroke="#16a34a" stroke-width="6" />
+  <circle cx="312" cy="216" r="22" fill="#ffffff" stroke="#888888" stroke-width="6" />
+  <circle cx="176" cy="296" r="22" fill="#1e3a5f" stroke="#1e3a5f" stroke-width="6" />
+  <circle cx="244" cy="296" r="22" fill="#ffffff" stroke="#888888" stroke-width="6" />
+  <circle cx="312" cy="296" r="22" fill="#ffffff" stroke="#888888" stroke-width="6" />
+  <!-- Checkmark badge -->
+  <circle cx="356" cy="340" r="46" fill="#16a34a" />
+  <path d="M335 340l14 14 28-28" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

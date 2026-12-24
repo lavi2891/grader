@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Copied runtime vendor binary (copied from @techstark/opencv-js on install/build)
+public/vendor/
+
+# Logs & caches
+*.log
+npm-debug.log*
+.vite/
+coverage/
+
+# Environment & local config
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
