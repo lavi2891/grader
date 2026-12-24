@@ -1,5 +1,5 @@
 import { SHEET_LAYOUT } from './sheetLayout';
-import type { QrPayload } from './types';
+import { HEBREW_OPTIONS, type OptionIndex, type QrPayload } from './types';
 
 /**
  * Stateless QR payload codec:
@@ -301,9 +301,66 @@ export interface EncodedQrResult {
   wireBytes: number;
   wasCompressed: boolean;
   compactedUrl?: string;
+  compactedUrls?: string[];
 }
 
 export const MAX_STUDENT_NAME_LENGTH = 60;
+export const MIN_MULTI_VERSIONS = 2;
+export const MAX_MULTI_VERSIONS = 4;
+
+const COMPACT_KEY_REGEX = /^[0-3]{1,30}$/;
+
+export function isMultiVersionPayload(payload: Pick<QrPayload, 'ks'>): boolean {
+  return Array.isArray(payload.ks) && payload.ks.length >= MIN_MULTI_VERSIONS;
+}
+
+export function getVersionLabel(versionIndex: OptionIndex): string {
+  return `טור ${HEBREW_OPTIONS[versionIndex]}`;
+}
+
+export function getMultiVersionSummaryLabel(versionCount: number): string {
+  const clamped = Math.max(MIN_MULTI_VERSIONS, Math.min(MAX_MULTI_VERSIONS, versionCount));
+  const lastLetter = HEBREW_OPTIONS[(clamped - 1) as OptionIndex];
+  return `טורים א–${lastLetter}`;
+}
+
+export function getPayloadVersionCount(payload: Pick<QrPayload, 'ks'>): number {
+  return isMultiVersionPayload(payload) ? payload.ks!.length : 1;
+}
+
+export function getPayloadQuestionCount(payload: Pick<QrPayload, 'k' | 'ks'>): number {
+  if (isMultiVersionPayload(payload)) {
+    return payload.ks![0]?.length ?? 0;
+  }
+  return payload.k?.length ?? 0;
+}
+
+export function getPayloadKeyForVersion(
+  payload: Pick<QrPayload, 'k' | 'ks'>,
+  versionIndex: OptionIndex | null
+): string | undefined {
+  if (isMultiVersionPayload(payload)) {
+    if (versionIndex === null || versionIndex < 0 || versionIndex >= payload.ks!.length) {
+      return undefined;
+    }
+    return payload.ks![versionIndex];
+  }
+  return payload.k;
+}
+
+export function getPayloadUrlForVersion(
+  payload: Pick<QrPayload, 'u' | 'us' | 'ks'>,
+  versionIndex: OptionIndex | null
+): string | undefined {
+  if (isMultiVersionPayload(payload)) {
+    if (versionIndex === null || !payload.us || versionIndex >= payload.us.length) {
+      return undefined;
+    }
+    const raw = payload.us[versionIndex]?.trim();
+    return raw ? raw : undefined;
+  }
+  return payload.u?.trim() || undefined;
+}
 
 export function sanitizeQrStudentName(raw: string | undefined): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -314,26 +371,71 @@ export function sanitizeQrStudentName(raw: string | undefined): string | undefin
 
 export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResult> {
   const title = payload.t.trim();
-  const version = payload.v.trim();
-  const key = payload.k.trim();
-
   if (!title) {
     throw new Error('יש להזין כותרת למבחן.');
   }
-  if (!/^[0-3]{1,30}$/.test(key) || key.length > SHEET_LAYOUT.maxQuestions) {
-    throw new Error(`מפתח התשובות חייב להכיל 1 עד ${SHEET_LAYOUT.maxQuestions} תשובות תקינות.`);
-  }
 
-  const wireObj: QrPayload = {
-    t: title,
-    v: version,
-    k: key,
-  };
-
+  let wireObj: QrPayload;
   let compactedUrl: string | undefined;
-  if (payload.u && payload.u.trim().length > 0) {
-    compactedUrl = compactQuizUrl(payload.u);
-    wireObj.u = compactedUrl;
+  let compactedUrls: string[] | undefined;
+
+  if (Array.isArray(payload.ks) && payload.ks.length > 0) {
+    if (payload.ks.length < MIN_MULTI_VERSIONS || payload.ks.length > MAX_MULTI_VERSIONS) {
+      throw new Error(
+        `במבחן רב-טורי יש להגדיר בין ${MIN_MULTI_VERSIONS} ל-${MAX_MULTI_VERSIONS} טורים.`
+      );
+    }
+
+    const cleanedKeys = payload.ks.map((k) => k.trim());
+    const expectedLen = cleanedKeys[0]!.length;
+    for (const key of cleanedKeys) {
+      if (!COMPACT_KEY_REGEX.test(key) || key.length > SHEET_LAYOUT.maxQuestions) {
+        throw new Error(`מפתח התשובות חייב להכיל 1 עד ${SHEET_LAYOUT.maxQuestions} תשובות תקינות.`);
+      }
+      if (key.length !== expectedLen) {
+        throw new Error('לכל הטורים במבחן חייב להיות אותו מספר שאלות.');
+      }
+    }
+
+    wireObj = {
+      t: title,
+      ks: cleanedKeys,
+    };
+
+    if (Array.isArray(payload.us) && payload.us.length > 0) {
+      if (payload.us.length > cleanedKeys.length) {
+        throw new Error('מספר הקישורים גדול ממספר הטורים במבחן.');
+      }
+      const compactedList = payload.us.map((rawUrl) => {
+        const trimmed = rawUrl.trim();
+        return trimmed.length > 0 ? compactQuizUrl(trimmed) : '';
+      });
+      while (compactedList.length > 0 && compactedList[compactedList.length - 1] === '') {
+        compactedList.pop();
+      }
+      if (compactedList.length > 0) {
+        wireObj.us = compactedList;
+        compactedUrls = compactedList;
+      }
+    }
+  } else {
+    const version = (payload.v ?? '').trim();
+    const key = (payload.k ?? '').trim();
+
+    if (!COMPACT_KEY_REGEX.test(key) || key.length > SHEET_LAYOUT.maxQuestions) {
+      throw new Error(`מפתח התשובות חייב להכיל 1 עד ${SHEET_LAYOUT.maxQuestions} תשובות תקינות.`);
+    }
+
+    wireObj = {
+      t: title,
+      v: version,
+      k: key,
+    };
+
+    if (payload.u && payload.u.trim().length > 0) {
+      compactedUrl = compactQuizUrl(payload.u);
+      wireObj.u = compactedUrl;
+    }
   }
 
   const studentName = sanitizeQrStudentName(payload.s);
@@ -372,6 +474,7 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
     wireBytes: wire.byteLength,
     wasCompressed: useCompressed,
     compactedUrl,
+    compactedUrls,
   };
 }
 
@@ -429,23 +532,76 @@ export async function decodeQrPayload(qrText: string): Promise<QrPayload> {
   }
 
   const obj = parsed as Record<string, unknown>;
-  if (typeof obj.t !== 'string' || typeof obj.v !== 'string' || typeof obj.k !== 'string') {
+  if (typeof obj.t !== 'string' || !obj.t.trim()) {
     throw new Error('חסרים שדות חובה בקוד ה-QR.');
   }
-  if (!/^[0-3]{1,30}$/.test(obj.k) || obj.k.length > SHEET_LAYOUT.maxQuestions) {
-    throw new Error('מפתח התשובות בקוד ה-QR אינו תקין.');
-  }
 
-  const result: QrPayload = {
-    t: obj.t,
-    v: obj.v,
-    k: obj.k,
-  };
+  let result: QrPayload;
 
-  if (typeof obj.u === 'string' && obj.u.trim().length > 0) {
-    const expanded = expandQuizUrl(obj.u);
-    if (expanded) {
-      result.u = expanded;
+  if (Array.isArray(obj.ks)) {
+    if (obj.ks.length < MIN_MULTI_VERSIONS || obj.ks.length > MAX_MULTI_VERSIONS) {
+      throw new Error('מספר הטורים בקוד ה-QR אינו תקין.');
+    }
+    const keys: string[] = [];
+    let expectedLen: number | null = null;
+    for (const item of obj.ks) {
+      if (
+        typeof item !== 'string' ||
+        !COMPACT_KEY_REGEX.test(item) ||
+        item.length > SHEET_LAYOUT.maxQuestions
+      ) {
+        throw new Error('מפתח התשובות בקוד ה-QR אינו תקין.');
+      }
+      if (expectedLen === null) {
+        expectedLen = item.length;
+      } else if (item.length !== expectedLen) {
+        throw new Error('אורך מפתחות התשובות בקוד ה-QR אינו תואם בין הטורים.');
+      }
+      keys.push(item);
+    }
+
+    result = {
+      t: obj.t,
+      ks: keys,
+    };
+
+    if (Array.isArray(obj.us)) {
+      const expandedUrls: string[] = [];
+      const limit = Math.min(obj.us.length, keys.length);
+      for (let i = 0; i < limit; i++) {
+        const rawEntry = obj.us[i];
+        if (typeof rawEntry === 'string' && rawEntry.trim().length > 0) {
+          expandedUrls.push(expandQuizUrl(rawEntry) ?? '');
+        } else {
+          expandedUrls.push('');
+        }
+      }
+      while (expandedUrls.length > 0 && expandedUrls[expandedUrls.length - 1] === '') {
+        expandedUrls.pop();
+      }
+      if (expandedUrls.length > 0) {
+        result.us = expandedUrls;
+      }
+    }
+  } else {
+    if (typeof obj.v !== 'string' || typeof obj.k !== 'string') {
+      throw new Error('חסרים שדות חובה בקוד ה-QR.');
+    }
+    if (!COMPACT_KEY_REGEX.test(obj.k) || obj.k.length > SHEET_LAYOUT.maxQuestions) {
+      throw new Error('מפתח התשובות בקוד ה-QR אינו תקין.');
+    }
+
+    result = {
+      t: obj.t,
+      v: obj.v,
+      k: obj.k,
+    };
+
+    if (typeof obj.u === 'string' && obj.u.trim().length > 0) {
+      const expanded = expandQuizUrl(obj.u);
+      if (expanded) {
+        result.u = expanded;
+      }
     }
   }
 

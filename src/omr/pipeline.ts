@@ -1,5 +1,11 @@
+import {
+  getPayloadKeyForVersion,
+  getPayloadQuestionCount,
+  getPayloadVersionCount,
+  isMultiVersionPayload,
+} from '../shared/qrCodec';
 import type { OptionIndex, QuestionResult, QuestionStatus, ScanResult } from '../shared/types';
-import { readAndGradeBubbles } from './bubbleReader';
+import { gradeScoresWithAnswerKey, readSheetBubbles } from './bubbleReader';
 import { detectFiducialsAndWarp } from './fiducials';
 import { loadOpenCv, type RawRgbaImage } from './opencvLoader';
 import { scanWarpedQr } from './qrScanner';
@@ -78,26 +84,70 @@ export function applyManualOverrides(
 }
 
 /**
+ * Immediately re-grades an already-sampled scan against a selected version key (0..3)
+ * and re-applies any teacher manual per-question overrides without re-running OpenCV.
+ */
+export function regradeScanForVersion(
+  scan: Pick<ScanResult, 'payload' | 'questions'>,
+  versionIndex: OptionIndex,
+  overrides: ManualOverrides = {}
+): {
+  questions: QuestionResult[];
+  correctCount: number;
+  totalCount: number;
+  scorePercent: number;
+  flaggedCount: number;
+} {
+  const answerKey = getPayloadKeyForVersion(scan.payload, versionIndex);
+  if (!answerKey) {
+    throw new RangeError(`טור ${versionIndex + 1} אינו קיים במבחן זה.`);
+  }
+
+  const regradedBase = gradeScoresWithAnswerKey(
+    scan.questions.map((q) => q.bubbleScores),
+    answerKey
+  );
+  return applyManualOverrides(regradedBase, overrides);
+}
+
+/**
  * Full 100% classical client-side OMR grading pipeline:
  * 1. Detect 4 solid black corner fiducials & perspective-warp to canonical A4 frame
  * 2. Crop QR ROI -> jsQR decode -> decrypt GR1 payload (auto-handles 180° rotation)
- * 3. Sample all active bubbles from sheetLayout.ts -> grade & flag uncertain questions
+ * 3. Sample versionRow (if multi-version) + all active bubbles from sheetLayout.ts -> grade & flag
  */
 export async function gradeAnswerSheetImage(input: RawRgbaImage): Promise<ScanResult> {
   const { cv } = await loadOpenCv();
   const warped = detectFiducialsAndWarp(cv, input);
   const qr = await scanWarpedQr(cv, warped.warpedRgba, warped.width, warped.height);
-  const questions = readAndGradeBubbles(
+
+  const multiVersion = isMultiVersionPayload(qr.payload);
+  const versionCount = getPayloadVersionCount(qr.payload);
+  const questionCount = getPayloadQuestionCount(qr.payload);
+
+  const { questionScores, versionDetection } = readSheetBubbles(
     cv,
     qr.orientedRgba,
     warped.width,
     warped.height,
-    qr.payload.k
+    {
+      questionCount,
+      versionCount: multiVersion ? versionCount : undefined,
+    }
   );
 
+  const activeKey = multiVersion
+    ? (versionDetection &&
+      !versionDetection.needsReview &&
+      versionDetection.detectedVersionIndex !== null
+        ? qr.payload.ks![versionDetection.detectedVersionIndex]!
+        : qr.payload.ks![0]!)
+    : qr.payload.k!;
+
+  const questions = gradeScoresWithAnswerKey(questionScores, activeKey);
   const summary = applyManualOverrides(questions, {});
 
-  return {
+  const result: ScanResult = {
     payload: qr.payload,
     questions: summary.questions,
     correctCount: summary.correctCount,
@@ -109,4 +159,11 @@ export async function gradeAnswerSheetImage(input: RawRgbaImage): Promise<ScanRe
     warpedHeight: warped.height,
     warpedImageData: makeImageData(qr.orientedRgba, warped.width, warped.height),
   };
+
+  if (multiVersion && versionDetection) {
+    result.versionDetection = versionDetection;
+    result.versionNeedsReview = versionDetection.needsReview;
+  }
+
+  return result;
 }

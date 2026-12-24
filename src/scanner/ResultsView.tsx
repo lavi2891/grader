@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { applyManualOverrides, type ManualOverrides } from '../omr/pipeline';
+import {
+  applyManualOverrides,
+  regradeScanForVersion,
+  type ManualOverrides,
+} from '../omr/pipeline';
 import { optionIndexToHebrew } from '../shared/answerKey';
-import { MAX_STUDENT_NAME_LENGTH, sanitizeExternalUrl } from '../shared/qrCodec';
+import {
+  MAX_STUDENT_NAME_LENGTH,
+  getPayloadUrlForVersion,
+  getPayloadVersionCount,
+  getVersionLabel,
+  isMultiVersionPayload,
+  sanitizeExternalUrl,
+} from '../shared/qrCodec';
 import { SHEET_LAYOUT, getQuestionRowGeometry } from '../shared/sheetLayout';
 import {
   HEBREW_OPTIONS,
@@ -84,6 +95,51 @@ function RowCropPreview({ warpedImageData, questionIndex }: RowCropPreviewProps)
   );
 }
 
+/**
+ * Renders a zoomed-in crop of the "סמן טור:" version bubble row from the warped sheet
+ * so the teacher can immediately inspect blank/double-marked/ambiguous version marks.
+ */
+function VersionRowCropPreview({ warpedImageData }: { warpedImageData: ImageData }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const vr = SHEET_LAYOUT.versionRow;
+    const px = SHEET_LAYOUT.warpPxPerMm;
+    const sx = Math.max(0, Math.floor((vr.optionXFrameMm[3] - 6) * px));
+    const sy = Math.max(0, Math.floor((vr.yFrameMm - 6) * px));
+    const sw = Math.min(
+      warpedImageData.width - sx,
+      Math.ceil((vr.promptXFrameMm - vr.optionXFrameMm[3] + 9) * px)
+    );
+    const sh = Math.min(warpedImageData.height - sy, Math.ceil(12 * px));
+
+    canvas.width = sw;
+    canvas.height = sh;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const crop = ctx.createImageData(sw, sh);
+    for (let y = 0; y < sh; y++) {
+      const srcOff = ((sy + y) * warpedImageData.width + sx) * 4;
+      const dstOff = y * sw * 4;
+      crop.data.set(warpedImageData.data.subarray(srcOff, srcOff + sw * 4), dstOff);
+    }
+    ctx.putImageData(crop, 0, 0);
+  }, [warpedImageData]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="h-auto w-full max-w-[360px] rounded-lg border border-amber-300 bg-white"
+      aria-label="תקריב שורת בחירת הטור"
+    />
+  );
+}
+
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
 
 function formatTimeHe(epochMs: number): string {
@@ -104,6 +160,18 @@ export function ResultsView({
   onSavedAndViewResults,
   onDiscardAndScanAnother,
 }: ResultsViewProps) {
+  const isMultiVersion = isMultiVersionPayload(scan.payload);
+  const versionCount = getPayloadVersionCount(scan.payload);
+  const activeVersionIndices = useMemo(
+    () => OPTION_INDICES.slice(0, versionCount),
+    [versionCount]
+  );
+
+  const [selectedVersionIndex, setSelectedVersionIndex] = useState<OptionIndex | null>(
+    () => (isMultiVersion ? (scan.versionDetection?.detectedVersionIndex ?? null) : null)
+  );
+  const [isVersionManuallyChosen, setIsVersionManuallyChosen] = useState(false);
+
   const [overrides, setOverrides] = useState<ManualOverrides>({});
   const [showOverlay, setShowOverlay] = useState(true);
   const [highlightedQ, setHighlightedQ] = useState<number | null>(null);
@@ -117,6 +185,9 @@ export function ResultsView({
 
   // Reset per-scan state whenever a brand-new scan arrives
   useEffect(() => {
+    const multi = isMultiVersionPayload(scan.payload);
+    setSelectedVersionIndex(multi ? (scan.versionDetection?.detectedVersionIndex ?? null) : null);
+    setIsVersionManuallyChosen(false);
     setOverrides({});
     setHighlightedQ(null);
     setIsScoreSummaryOffscreen(false);
@@ -147,15 +218,19 @@ export function ResultsView({
     return () => observer.disconnect();
   }, [scan]);
 
-  const graded = useMemo(
-    () => applyManualOverrides(scan.questions, overrides),
-    [scan.questions, overrides]
-  );
+  const isAwaitingVersionChoice = isMultiVersion && selectedVersionIndex === null;
 
-  const safeQuizUrl = useMemo(
-    () => (scan.payload.u ? sanitizeExternalUrl(scan.payload.u) : null),
-    [scan.payload.u]
-  );
+  const graded = useMemo(() => {
+    if (isMultiVersion && selectedVersionIndex !== null) {
+      return regradeScanForVersion(scan, selectedVersionIndex, overrides);
+    }
+    return applyManualOverrides(scan.questions, overrides);
+  }, [scan, isMultiVersion, selectedVersionIndex, overrides]);
+
+  const safeQuizUrl = useMemo(() => {
+    const raw = getPayloadUrlForVersion(scan.payload, selectedVersionIndex);
+    return raw ? sanitizeExternalUrl(raw) : null;
+  }, [scan.payload, selectedVersionIndex]);
 
   const flaggedQuestions = useMemo(
     () => graded.questions.filter((q) => q.needsReview),
@@ -175,6 +250,16 @@ export function ResultsView({
   const overrideCount = Object.keys(overrides).length;
   const defaultStudentName = `תלמיד #${existingSessionScanCount + 1}`;
   const hasQrStudentName = Boolean(scan.payload.s && scan.payload.s.trim().length > 0);
+  const activeVersionLabel =
+    isMultiVersion && selectedVersionIndex !== null
+      ? getVersionLabel(selectedVersionIndex)
+      : scan.payload.v;
+
+  function handleSelectVersion(versionIdx: OptionIndex) {
+    setSelectedVersionIndex(versionIdx);
+    setIsVersionManuallyChosen(true);
+    setSaveError(null);
+  }
 
   function setQuestionOverride(questionIndex: number, value: OptionIndex | null) {
     setOverrides((prev) => ({
@@ -198,6 +283,10 @@ export function ResultsView({
     action: 'scan_next' | 'view_results',
     replaceRecordId?: string
   ) {
+    if (isAwaitingVersionChoice) {
+      setSaveError('יש לבחור את הטור של התלמיד/ה לפני השמירה.');
+      return;
+    }
     setIsSaving(true);
     setSaveError(null);
     try {
@@ -205,6 +294,12 @@ export function ResultsView({
         payload: scan.payload,
         studentName: resolvedName,
         fromQrStudent: hasQrStudentName && resolvedName === scan.payload.s?.trim(),
+        detectedVersionIndex:
+          isMultiVersion && selectedVersionIndex !== null ? selectedVersionIndex : undefined,
+        versionLabel:
+          isMultiVersion && selectedVersionIndex !== null
+            ? getVersionLabel(selectedVersionIndex)
+            : undefined,
         answers: graded.questions.map((q) => q.detectedOption),
         statuses: graded.questions.map((q) => q.status),
         correctCount: graded.correctCount,
@@ -229,7 +324,7 @@ export function ResultsView({
   }
 
   async function handleSaveAction(action: 'scan_next' | 'view_results') {
-    if (isSaving) return;
+    if (isSaving || isAwaitingVersionChoice) return;
     setSaveError(null);
 
     const resolvedName = studentNameInput.trim().replace(/\s+/g, ' ') || defaultStudentName;
@@ -252,15 +347,17 @@ export function ResultsView({
     await commitSave(resolvedName, action);
   }
 
-  const scoreTone =
-    graded.scorePercent >= 80
+  const scoreTone = isAwaitingVersionChoice
+    ? 'text-amber-900 bg-amber-50 border-amber-300'
+    : graded.scorePercent >= 80
       ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
       : graded.scorePercent >= 60
         ? 'text-blue-700 bg-blue-50 border-blue-200'
         : 'text-red-700 bg-red-50 border-red-200';
 
-  const barColor =
-    graded.scorePercent >= 80
+  const barColor = isAwaitingVersionChoice
+    ? 'bg-amber-400'
+    : graded.scorePercent >= 80
       ? 'bg-emerald-600'
       : graded.scorePercent >= 60
         ? 'bg-blue-600'
@@ -298,7 +395,7 @@ export function ResultsView({
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
       {/* Compact Sticky Top Score Bar (live-synced on manual overrides while scrolling) */}
-      {isScoreSummaryOffscreen && (
+      {isScoreSummaryOffscreen && !isAwaitingVersionChoice && (
         <div
           role="status"
           aria-live="polite"
@@ -357,6 +454,41 @@ export function ResultsView({
         </div>
       )}
 
+      {/* Prominent One-Tap Version Selector when multi-version detection needs review */}
+      {isAwaitingVersionChoice && (
+        <section
+          role="alert"
+          aria-label="בחירת טור לבדיקה"
+          className="space-y-3 rounded-2xl border-2 border-amber-400 bg-amber-50 p-5 shadow-sm"
+        >
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1.5">
+              <h3 className="text-base font-extrabold text-amber-950">
+                לא זוהה טור — בחר טור:
+              </h3>
+              <p className="text-xs font-medium text-amber-900">
+                {scan.versionDetection?.reviewMessageHe ??
+                  'בחר את הטור של התלמיד/ה לחישוב מיידי של הציון ועדכון שכבת הבדיקה.'}
+              </p>
+              <VersionRowCropPreview warpedImageData={scan.warpedImageData} />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {activeVersionIndices.map((vIdx) => (
+                <button
+                  key={vIdx}
+                  type="button"
+                  onClick={() => handleSelectVersion(vIdx)}
+                  className="min-w-[74px] rounded-xl border-2 border-amber-400 bg-white px-4 py-3 text-sm font-extrabold text-amber-950 shadow-2xs transition hover:border-blue-600 hover:bg-blue-700 hover:text-white"
+                >
+                  {getVersionLabel(vIdx)}
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Top Score & Metadata Summary Card */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div
@@ -366,9 +498,14 @@ export function ResultsView({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-xl font-extrabold text-slate-900">{scan.payload.t}</h2>
-              {scan.payload.v && (
+              {activeVersionLabel && (
                 <span className="rounded-lg bg-slate-900 px-2.5 py-0.5 text-xs font-bold text-white">
-                  {scan.payload.v}
+                  {activeVersionLabel}
+                </span>
+              )}
+              {isMultiVersion && selectedVersionIndex !== null && (
+                <span className="rounded-lg bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                  {isVersionManuallyChosen ? 'נבחר ידנית' : 'טור זוהה אוטומטית'}
                 </span>
               )}
               {scan.rotated180 && (
@@ -378,25 +515,58 @@ export function ResultsView({
               )}
             </div>
 
+            {/* Compact 1-tap version switcher for multi-version quizzes */}
+            {isMultiVersion && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-xs font-bold text-slate-600">החלפת טור:</span>
+                {activeVersionIndices.map((vIdx) => {
+                  const isActive = selectedVersionIndex === vIdx;
+                  return (
+                    <button
+                      key={vIdx}
+                      type="button"
+                      onClick={() => handleSelectVersion(vIdx)}
+                      aria-pressed={isActive}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-extrabold transition ${
+                        isActive
+                          ? 'bg-blue-700 text-white shadow-2xs'
+                          : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {getVersionLabel(vIdx)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-semibold">
-              <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-emerald-800">
-                נכון: {graded.correctCount}
-              </span>
-              <span className="rounded-full bg-red-50 px-2.5 py-1 text-red-800">
-                שגוי: {wrongCount}
-              </span>
-              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
-                ריק: {blankCount}
-              </span>
-              {graded.flaggedCount > 0 && (
+              {isAwaitingVersionChoice ? (
                 <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-900">
-                  לבדיקה ידנית: {graded.flaggedCount}
+                  ממתין לבחירת טור לחישוב הציון
                 </span>
-              )}
-              {overrideCount > 0 && (
-                <span className="rounded-full bg-indigo-50 px-2.5 py-1 text-indigo-800">
-                  תיקונים ידניים: {overrideCount}
-                </span>
+              ) : (
+                <>
+                  <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-emerald-800">
+                    נכון: {graded.correctCount}
+                  </span>
+                  <span className="rounded-full bg-red-50 px-2.5 py-1 text-red-800">
+                    שגוי: {wrongCount}
+                  </span>
+                  <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
+                    ריק: {blankCount}
+                  </span>
+                  {graded.flaggedCount > 0 && (
+                    <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-900">
+                      לבדיקה ידנית: {graded.flaggedCount}
+                    </span>
+                  )}
+                  {overrideCount > 0 && (
+                    <span className="rounded-full bg-indigo-50 px-2.5 py-1 text-indigo-800">
+                      תיקונים ידניים: {overrideCount}
+                    </span>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -406,17 +576,26 @@ export function ResultsView({
             aria-live="polite"
             className={`flex items-center gap-4 rounded-2xl border px-5 py-3 ${scoreTone}`}
           >
-            <div className="text-center">
-              <div className="text-3xl font-black leading-none">{graded.scorePercent}</div>
-              <div className="mt-1 text-[11px] font-bold opacity-80">ציון</div>
-            </div>
-            <div className="h-10 w-px bg-current opacity-20" />
-            <div className="text-center">
-              <div dir="ltr" className="text-xl font-extrabold leading-none">
-                {graded.correctCount} / {graded.totalCount}
+            {isAwaitingVersionChoice ? (
+              <div className="text-center">
+                <div className="text-2xl font-black leading-none">—</div>
+                <div className="mt-1 text-[11px] font-bold opacity-85">בחר טור לחישוב</div>
               </div>
-              <div className="mt-1 text-[11px] font-bold opacity-80">תשובות נכונות</div>
-            </div>
+            ) : (
+              <>
+                <div className="text-center">
+                  <div className="text-3xl font-black leading-none">{graded.scorePercent}</div>
+                  <div className="mt-1 text-[11px] font-bold opacity-80">ציון</div>
+                </div>
+                <div className="h-10 w-px bg-current opacity-20" />
+                <div className="text-center">
+                  <div dir="ltr" className="text-xl font-extrabold leading-none">
+                    {graded.correctCount} / {graded.totalCount}
+                  </div>
+                  <div className="mt-1 text-[11px] font-bold opacity-80">תשובות נכונות</div>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
@@ -424,7 +603,7 @@ export function ResultsView({
         <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
           <div
             className={`h-full rounded-full transition-all duration-300 ${barColor}`}
-            style={{ width: `${graded.scorePercent}%` }}
+            style={{ width: `${isAwaitingVersionChoice ? 0 : graded.scorePercent}%` }}
           />
         </div>
 
@@ -527,17 +706,21 @@ export function ResultsView({
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={isSaving}
+            disabled={isSaving || isAwaitingVersionChoice}
             onClick={() => void handleSaveAction('scan_next')}
             className="rounded-xl bg-emerald-600 px-6 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
           >
-            {isSaving ? 'שומר...' : 'שמור וסרוק הבא'}
+            {isSaving
+              ? 'שומר...'
+              : isAwaitingVersionChoice
+                ? 'בחר טור לפני השמירה'
+                : 'שמור וסרוק הבא'}
           </button>
 
           {onSavedAndViewResults && (
             <button
               type="button"
-              disabled={isSaving}
+              disabled={isSaving || isAwaitingVersionChoice}
               onClick={() => void handleSaveAction('view_results')}
               className="rounded-xl bg-blue-700 px-4 py-3 text-sm font-bold text-white shadow-2xs transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
             >
@@ -552,7 +735,11 @@ export function ResultsView({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm font-bold text-blue-800 transition hover:bg-blue-100"
             >
-              <span>פתיחת מסמך המבחן</span>
+              <span>
+                {isMultiVersion && activeVersionLabel
+                  ? `פתיחת מסמך ${activeVersionLabel}`
+                  : 'פתיחת מסמך המבחן'}
+              </span>
               <span aria-hidden="true">↗</span>
             </a>
           )}
@@ -579,7 +766,7 @@ export function ResultsView({
       </section>
 
       {/* Manual Review Flags Alert Section */}
-      {flaggedQuestions.length > 0 && (
+      {!isAwaitingVersionChoice && flaggedQuestions.length > 0 && (
         <section
           aria-label="שאלות לבדיקה ידנית"
           className="rounded-2xl border-2 border-amber-300 bg-amber-50/80 p-5 shadow-xs"
@@ -672,6 +859,9 @@ export function ResultsView({
             showOverlay={showOverlay}
             highlightedQuestionIndex={highlightedQ}
             onSelectQuestion={(idx) => setHighlightedQ(idx)}
+            versionDetection={scan.versionDetection}
+            selectedVersionIndex={selectedVersionIndex}
+            onSelectVersion={isMultiVersion ? handleSelectVersion : undefined}
           />
         </section>
 

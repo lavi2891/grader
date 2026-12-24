@@ -150,4 +150,77 @@ describe('GraderStore (rosters, sessions, scans, duplicate guard)', () => {
     expect(await store.listSessions()).toHaveLength(0);
     expect(await store.listScansForSession(first.session.signature)).toHaveLength(0);
   });
+
+  it('groups all versions of a multi-version quiz into ONE unified QuizSession and regrades on version edit', async () => {
+    const store = createMemoryStore();
+    const multiPayload = {
+      t: 'מבחן רב-טורי בגאוגרפיה',
+      ks: ['0123', '3210', '1111'],
+      us: [
+        'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view',
+        '',
+        'https://docs.google.com/document/d/9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD/edit',
+      ],
+    };
+
+    const sig1 = computeQuizSignature(multiPayload);
+    const sig2 = computeQuizSignature({ t: ' מבחן רב-טורי בגאוגרפיה ', ks: ['0123', '3210', '1111'] });
+    const sigSingle = computeQuizSignature({ t: 'מבחן רב-טורי בגאוגרפיה', v: 'טור א', k: '0123' });
+    expect(sig1).toBe(sig2);
+    expect(sig1).not.toBe(sigSingle);
+
+    // Save Student 1 on טור א (index 0) and Student 2 on טור ב (index 1)
+    const scanA = await store.saveScan({
+      payload: { ...multiPayload, s: 'נועה ישראלי' },
+      studentName: 'נועה ישראלי',
+      fromQrStudent: true,
+      detectedVersionIndex: 0,
+      versionLabel: 'טור א',
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    const scanB = await store.saveScan({
+      payload: { ...multiPayload, s: 'יוסי כהן' },
+      studentName: 'יוסי כהן',
+      fromQrStudent: true,
+      detectedVersionIndex: 1,
+      versionLabel: 'טור ב',
+      answers: [3, 2, 1, 0],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    expect(scanA.session.signature).toBe(scanB.session.signature);
+    expect(scanA.session.version).toBe('טורים א–ג');
+    expect(scanA.session.answerKeys).toEqual(['0123', '3210', '1111']);
+    expect(scanA.session.quizUrls).toEqual(multiPayload.us);
+    expect(scanA.record.detectedVersionIndex).toBe(0);
+    expect(scanA.record.versionLabel).toBe('טור א');
+    expect(scanB.record.detectedVersionIndex).toBe(1);
+    expect(scanB.record.versionLabel).toBe('טור ב');
+
+    // Only ONE unified session exists
+    const sessions = await store.listSessions();
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.scanCount).toBe(2);
+
+    // Changing Student 2's version to טור ג ('1111') automatically regrades against ks[2]
+    const updatedB = await store.updateScanRecord(scanB.record.id, {
+      detectedVersionIndex: 2,
+    });
+    expect(updatedB.detectedVersionIndex).toBe(2);
+    expect(updatedB.versionLabel).toBe('טור ג');
+    expect(updatedB.correctCount).toBe(1); // only Q3 ('1') matches '1111'
+    expect(updatedB.scorePercent).toBe(25);
+  });
 });

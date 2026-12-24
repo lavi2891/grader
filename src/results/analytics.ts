@@ -22,7 +22,8 @@ export interface QuestionItemStats {
   questionNumber: number;
   /** 0-based question index */
   questionIndex: number;
-  correctOption: OptionIndex;
+  /** Correct option index (null when aggregating multiple versions that have different keys for this question) */
+  correctOption: OptionIndex | null;
   totalResponses: number;
   correctCount: number;
   correctPercent: number;
@@ -124,6 +125,97 @@ export function computeItemAnalysis(
           count,
           percent: optionPercents[optIdx],
         };
+      }
+    }
+
+    result.push({
+      questionNumber: qIdx + 1,
+      questionIndex: qIdx,
+      correctOption,
+      totalResponses,
+      correctCount,
+      correctPercent,
+      isWeak,
+      optionCounts,
+      optionPercents,
+      blankCount,
+      blankPercent,
+      topDistractor,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Computes aggregated per-question accuracy across all versions of a multi-version quiz
+ * using each student's own version answer key. Where versions disagree on the correct letter,
+ * `correctOption` and `topDistractor` are set to null so teacher is guided to filter by version.
+ */
+export function computeMultiVersionItemAnalysis(
+  answerKeys: readonly string[],
+  records: readonly StoredScanRecord[]
+): QuestionItemStats[] {
+  if (answerKeys.length === 0) return [];
+  if (answerKeys.length === 1) {
+    return computeItemAnalysis(answerKeys[0]!, records);
+  }
+
+  const totalResponses = records.length;
+  const questionCount = answerKeys[0]!.length;
+  const result: QuestionItemStats[] = [];
+
+  for (let qIdx = 0; qIdx < questionCount; qIdx++) {
+    const optionCounts: [number, number, number, number] = [0, 0, 0, 0];
+    let blankCount = 0;
+    let correctCount = 0;
+
+    for (const rec of records) {
+      const vIdx =
+        rec.detectedVersionIndex !== undefined &&
+        rec.detectedVersionIndex >= 0 &&
+        rec.detectedVersionIndex < answerKeys.length
+          ? rec.detectedVersionIndex
+          : 0;
+      const expectedOpt = Number(answerKeys[vIdx]![qIdx]) as OptionIndex;
+      const ans = qIdx < rec.answers.length ? (rec.answers[qIdx] ?? null) : null;
+      if (ans === 0 || ans === 1 || ans === 2 || ans === 3) {
+        optionCounts[ans] += 1;
+        if (ans === expectedOpt) {
+          correctCount += 1;
+        }
+      } else {
+        blankCount += 1;
+      }
+    }
+
+    const toPct = (n: number) => (totalResponses > 0 ? Math.round((n / totalResponses) * 100) : 0);
+    const optionPercents: [number, number, number, number] = [
+      toPct(optionCounts[0]),
+      toPct(optionCounts[1]),
+      toPct(optionCounts[2]),
+      toPct(optionCounts[3]),
+    ];
+    const blankPercent = toPct(blankCount);
+    const correctPercent = toPct(correctCount);
+    const isWeak = totalResponses > 0 && correctPercent < WEAK_QUESTION_THRESHOLD_PERCENT;
+
+    const firstKeyOpt = Number(answerKeys[0]![qIdx]) as OptionIndex;
+    const allVersionsSameKey = answerKeys.every((k) => Number(k[qIdx]) === firstKeyOpt);
+    const correctOption: OptionIndex | null = allVersionsSameKey ? firstKeyOpt : null;
+
+    let topDistractor: TopDistractor | null = null;
+    if (correctOption !== null) {
+      for (const optIdx of [0, 1, 2, 3] as OptionIndex[]) {
+        if (optIdx === correctOption) continue;
+        const count = optionCounts[optIdx];
+        if (count > 0 && (!topDistractor || count > topDistractor.count)) {
+          topDistractor = {
+            optionIndex: optIdx,
+            count,
+            percent: optionPercents[optIdx],
+          };
+        }
       }
     }
 

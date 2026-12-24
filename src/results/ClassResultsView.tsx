@@ -1,12 +1,18 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { optionIndexToHebrew } from '../shared/answerKey';
-import { MAX_STUDENT_NAME_LENGTH, sanitizeExternalUrl } from '../shared/qrCodec';
+import {
+  MAX_STUDENT_NAME_LENGTH,
+  getVersionLabel,
+  sanitizeExternalUrl,
+} from '../shared/qrCodec';
 import { HEBREW_OPTIONS, type OptionIndex, type StoredScanRecord } from '../shared/types';
 import { getGraderStore, type SessionSummary } from '../storage/db';
+import { getSessionKeyForVersion } from '../storage/signature';
 import {
   WEAK_QUESTION_THRESHOLD_PERCENT,
   computeClassSummary,
   computeItemAnalysis,
+  computeMultiVersionItemAnalysis,
   sortScanRecords,
   type GradesSortMode,
 } from './analytics';
@@ -47,6 +53,7 @@ export function ClassResultsView({
 
   const [sortMode, setSortMode] = useState<GradesSortMode>('name_asc');
   const [showWeakOnly, setShowWeakOnly] = useState(false);
+  const [itemVersionFilter, setItemVersionFilter] = useState<'all' | OptionIndex>('all');
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
 
@@ -54,6 +61,7 @@ export function ClassResultsView({
   const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
   const [editStudentName, setEditStudentName] = useState('');
   const [editAnswers, setEditAnswers] = useState<(OptionIndex | null)[]>([]);
+  const [editVersionIndex, setEditVersionIndex] = useState<OptionIndex | undefined>(undefined);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const loadSessionsAndRecords = useCallback(
@@ -96,22 +104,71 @@ export function ClassResultsView({
     void loadSessionsAndRecords(selectedSessionSignature);
   }, [selectedSessionSignature, loadSessionsAndRecords]);
 
+  // Reset version filter whenever active session changes
+  useEffect(() => {
+    setItemVersionFilter('all');
+  }, [selectedSessionSignature]);
+
   const activeSession = useMemo(
     () => sessions.find((s) => s.signature === selectedSessionSignature) ?? sessions[0] ?? null,
     [sessions, selectedSessionSignature]
   );
+
+  const isMultiVersion = Boolean(
+    activeSession?.answerKeys && activeSession.answerKeys.length > 1
+  );
+  const versionCount = isMultiVersion ? activeSession!.answerKeys!.length : 1;
 
   const safeQuizUrl = useMemo(
     () => (activeSession?.quizUrl ? sanitizeExternalUrl(activeSession.quizUrl) : null),
     [activeSession?.quizUrl]
   );
 
+  const safeVersionUrls = useMemo(() => {
+    if (!isMultiVersion || !activeSession?.quizUrls) return [];
+    const list: { versionIndex: OptionIndex; label: string; url: string }[] = [];
+    for (let i = 0; i < Math.min(activeSession.quizUrls.length, versionCount); i++) {
+      const raw = activeSession.quizUrls[i];
+      const safe = raw ? sanitizeExternalUrl(raw) : null;
+      if (safe) {
+        list.push({
+          versionIndex: i as OptionIndex,
+          label: getVersionLabel(i as OptionIndex),
+          url: safe,
+        });
+      }
+    }
+    return list;
+  }, [isMultiVersion, activeSession?.quizUrls, versionCount]);
+
   const summary = useMemo(() => computeClassSummary(records), [records]);
 
-  const itemStats = useMemo(
-    () => (activeSession ? computeItemAnalysis(activeSession.answerKey, records) : []),
-    [activeSession, records]
-  );
+  const versionRecordCounts = useMemo(() => {
+    const counts = [0, 0, 0, 0];
+    for (const r of records) {
+      if (r.detectedVersionIndex !== undefined && r.detectedVersionIndex < 4) {
+        counts[r.detectedVersionIndex] = (counts[r.detectedVersionIndex] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [records]);
+
+  const itemAnalysisRecords = useMemo(() => {
+    if (!isMultiVersion || itemVersionFilter === 'all') return records;
+    return records.filter((r) => r.detectedVersionIndex === itemVersionFilter);
+  }, [isMultiVersion, itemVersionFilter, records]);
+
+  const itemStats = useMemo(() => {
+    if (!activeSession) return [];
+    if (isMultiVersion && activeSession.answerKeys) {
+      if (itemVersionFilter === 'all') {
+        return computeMultiVersionItemAnalysis(activeSession.answerKeys, records);
+      }
+      const key = activeSession.answerKeys[itemVersionFilter] ?? activeSession.answerKey;
+      return computeItemAnalysis(key, itemAnalysisRecords);
+    }
+    return computeItemAnalysis(activeSession.answerKey, records);
+  }, [activeSession, isMultiVersion, itemVersionFilter, records, itemAnalysisRecords]);
 
   const weakItemsCount = useMemo(
     () => itemStats.filter((item) => item.isWeak).length,
@@ -129,12 +186,14 @@ export function ClassResultsView({
     setEditingRecordId(rec.id);
     setEditStudentName(rec.studentName);
     setEditAnswers([...rec.answers]);
+    setEditVersionIndex(rec.detectedVersionIndex);
   }
 
   function cancelEditingRow() {
     setEditingRecordId(null);
     setEditStudentName('');
     setEditAnswers([]);
+    setEditVersionIndex(undefined);
   }
 
   async function saveEditingRow() {
@@ -145,6 +204,7 @@ export function ClassResultsView({
       await getGraderStore().updateScanRecord(editingRecordId, {
         studentName: editStudentName,
         answers: editAnswers,
+        detectedVersionIndex: isMultiVersion ? editVersionIndex : undefined,
       });
       cancelEditingRow();
       await loadSessionsAndRecords(activeSession.signature);
@@ -331,6 +391,19 @@ export function ClassResultsView({
             </a>
           )}
 
+          {safeVersionUrls.map((item) => (
+            <a
+              key={item.versionIndex}
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-bold text-blue-800 transition hover:bg-blue-100"
+            >
+              <span>מסמך {item.label}</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          ))}
+
           <div className="mr-auto">
             {!confirmDeleteSession ? (
               <button
@@ -462,9 +535,57 @@ export function ClassResultsView({
           </div>
         </div>
 
-        {records.length === 0 ? (
+        {/* Multi-version filter bar so per-question stats remain meaningful per version */}
+        {isMultiVersion && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+            <div
+              role="tablist"
+              aria-label="סינון ניתוח שאלות לפי טור"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={itemVersionFilter === 'all'}
+                onClick={() => setItemVersionFilter('all')}
+                className={`rounded-lg px-2.5 py-1 text-xs font-extrabold transition ${
+                  itemVersionFilter === 'all'
+                    ? 'bg-blue-700 text-white shadow-2xs'
+                    : 'bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                כל הטורים ({records.length})
+              </button>
+              {OPTION_INDICES.slice(0, versionCount).map((vIdx) => (
+                <button
+                  key={vIdx}
+                  type="button"
+                  role="tab"
+                  aria-selected={itemVersionFilter === vIdx}
+                  onClick={() => setItemVersionFilter(vIdx)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-extrabold transition ${
+                    itemVersionFilter === vIdx
+                      ? 'bg-blue-700 text-white shadow-2xs'
+                      : 'bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {getVersionLabel(vIdx)} ({versionRecordCounts[vIdx] ?? 0})
+                </button>
+              ))}
+            </div>
+            {itemVersionFilter === 'all' && (
+              <span className="text-[11px] text-slate-500">
+                בחר טור ספציפי לניתוח מסיחים מדויק לפי מפתח הטור
+              </span>
+            )}
+          </div>
+        )}
+
+        {itemAnalysisRecords.length === 0 ? (
           <p className="mt-4 rounded-xl bg-slate-50 p-4 text-center text-xs text-slate-500">
-            אין סריקות בסשן זה עדיין.
+            {isMultiVersion && itemVersionFilter !== 'all'
+              ? `אין עדיין סריקות עבור ${getVersionLabel(itemVersionFilter)}.`
+              : 'אין סריקות בסשן זה עדיין.'}
           </p>
         ) : visibleItems.length === 0 ? (
           <p className="mt-4 rounded-xl bg-emerald-50 p-4 text-center text-xs font-semibold text-emerald-800">
@@ -517,9 +638,15 @@ export function ClassResultsView({
                       </td>
 
                       <td className="px-2.5 py-2.5">
-                        <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-100 text-xs font-extrabold text-emerald-800">
-                          {optionIndexToHebrew(item.correctOption)}
-                        </span>
+                        {item.correctOption !== null ? (
+                          <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-100 text-xs font-extrabold text-emerald-800">
+                            {optionIndexToHebrew(item.correctOption)}
+                          </span>
+                        ) : (
+                          <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                            לפי טור
+                          </span>
+                        )}
                       </td>
 
                       <td className="px-3 py-2.5">
@@ -539,7 +666,8 @@ export function ClassResultsView({
                       {OPTION_INDICES.map((optIdx) => {
                         const count = item.optionCounts[optIdx];
                         const pct = item.optionPercents[optIdx];
-                        const isCorrect = optIdx === item.correctOption;
+                        const isCorrect =
+                          item.correctOption !== null && optIdx === item.correctOption;
                         const isTopDistractor =
                           !isCorrect && item.topDistractor?.optionIndex === optIdx && count > 0;
 
@@ -631,6 +759,7 @@ export function ClassResultsView({
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
                   <th className="px-3 py-2.5 font-bold">#</th>
                   <th className="px-3 py-2.5 font-bold">שם תלמיד/ה</th>
+                  {isMultiVersion && <th className="px-3 py-2.5 font-bold">טור</th>}
                   <th className="px-3 py-2.5 font-bold">ציון</th>
                   <th className="px-3 py-2.5 font-bold">תשובות נכונות</th>
                   <th className="px-3 py-2.5 font-bold">נסרק ב-</th>
@@ -646,6 +775,12 @@ export function ClassResultsView({
                       : rec.scorePercent >= 60
                         ? 'bg-blue-100 text-blue-800'
                         : 'bg-red-100 text-red-800';
+                  const rowVersionLabel =
+                    rec.versionLabel ??
+                    (rec.detectedVersionIndex !== undefined
+                      ? getVersionLabel(rec.detectedVersionIndex)
+                      : '—');
+                  const editAnswerKey = getSessionKeyForVersion(activeSession, editVersionIndex);
 
                   return (
                     <Fragment key={rec.id}>
@@ -669,6 +804,13 @@ export function ClassResultsView({
                             )}
                           </div>
                         </td>
+                        {isMultiVersion && (
+                          <td className="px-3 py-3">
+                            <span className="inline-flex rounded-md bg-slate-100 px-2 py-0.5 text-xs font-bold text-slate-800">
+                              {rowVersionLabel}
+                            </span>
+                          </td>
+                        )}
                         <td className="px-3 py-3">
                           <span
                             className={`inline-flex min-w-[44px] justify-center rounded-lg px-2.5 py-1 text-xs font-extrabold ${scoreBadgeCls}`}
@@ -706,10 +848,10 @@ export function ClassResultsView({
                         </td>
                       </tr>
 
-                      {/* Inline Row Editor for Student Name & Per-Question Answers */}
+                      {/* Inline Row Editor for Student Name, Version & Per-Question Answers */}
                       {isEditing && (
                         <tr className="bg-blue-50/40">
-                          <td colSpan={6} className="p-4">
+                          <td colSpan={isMultiVersion ? 7 : 6} className="p-4">
                             <div className="space-y-3 rounded-xl border border-blue-200 bg-white p-4">
                               <div className="flex flex-wrap items-center gap-3">
                                 <label
@@ -726,6 +868,25 @@ export function ClassResultsView({
                                   onChange={(e) => setEditStudentName(e.target.value)}
                                   className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
                                 />
+                                {isMultiVersion && (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-bold text-slate-700">טור:</span>
+                                    {OPTION_INDICES.slice(0, versionCount).map((vIdx) => (
+                                      <button
+                                        key={vIdx}
+                                        type="button"
+                                        onClick={() => setEditVersionIndex(vIdx)}
+                                        className={`rounded-lg px-2.5 py-1 text-xs font-extrabold transition ${
+                                          editVersionIndex === vIdx
+                                            ? 'bg-blue-700 text-white'
+                                            : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-200'
+                                        }`}
+                                      >
+                                        {getVersionLabel(vIdx)}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
 
                               <div>
@@ -734,10 +895,10 @@ export function ClassResultsView({
                                 </div>
                                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
                                   {Array.from(
-                                    { length: activeSession.answerKey.length },
+                                    { length: editAnswerKey.length },
                                     (_, qIdx) => {
                                       const correctOpt = Number(
-                                        activeSession.answerKey[qIdx]
+                                        editAnswerKey[qIdx]
                                       ) as OptionIndex;
                                       const currentAns = editAnswers[qIdx] ?? null;
 

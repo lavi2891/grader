@@ -1,10 +1,14 @@
 import { useId, useMemo } from 'react';
+import { getMultiVersionSummaryLabel } from '../shared/qrCodec';
 import {
   SHEET_LAYOUT,
   getBubblePageMm,
   getColumnHeaderNumPageMm,
   getColumnHeaderOptionPageMm,
   getQuestionRowGeometry,
+  getVersionBubblePageMm,
+  getVersionLabelPageMm,
+  getVersionPromptPageMm,
 } from '../shared/sheetLayout';
 import { HEBREW_OPTIONS, type OptionIndex } from '../shared/types';
 import { buildQrSvgData, type QrSvgData } from './qrSvg';
@@ -14,6 +18,8 @@ export interface PrintableSheetProps {
   version: string;
   questionCount: number;
   qrText: string;
+  /** Number of quiz versions (1 = single-version sheet; 2..4 = multi-version sheet with versionRow bubbles) */
+  versionCount?: number;
   /** Optional pre-printed student name (named class printing mode) */
   studentName?: string;
   /** Optional pre-printed saved class roster name on the "כיתה:" header line */
@@ -29,6 +35,7 @@ export function PrintableSheet({
   version,
   questionCount,
   qrText,
+  versionCount = 1,
   studentName,
   classNameLabel,
   className,
@@ -39,6 +46,13 @@ export function PrintableSheet({
   const classClipId = `class-clip-${uniqueId}`;
 
   const clampedCount = Math.max(1, Math.min(SHEET_LAYOUT.maxQuestions, questionCount));
+  const clampedVersionCount = Math.max(
+    1,
+    Math.min(SHEET_LAYOUT.versionRow.maxVersions, Math.round(versionCount))
+  );
+  const isMultiVersion = clampedVersionCount > 1;
+  const activeVersionIndices = OPTION_INDICES.slice(0, clampedVersionCount);
+
   const hasSecondColumn = clampedCount > SHEET_LAYOUT.rowsPerColumn;
   const activeColumns: readonly (0 | 1)[] = hasSecondColumn ? [0, 1] : [0];
 
@@ -57,6 +71,7 @@ export function PrintableSheet({
     qrPageMm,
     headerBlockPageMm,
     headerDividerPageMm,
+    versionRow,
     columnSeparatorPageMm,
     bubbleRadiusMm,
     bubbleStrokeMm,
@@ -69,9 +84,12 @@ export function PrintableSheet({
   const displayTitle = title.trim() || 'דף תשובות למבחן';
   const titleFontSize = displayTitle.length > 34 ? 4.4 : displayTitle.length > 24 ? 5.2 : 6.0;
   const subtitleParts = [
-    version.trim(),
+    isMultiVersion ? getMultiVersionSummaryLabel(clampedVersionCount) : version.trim(),
     `${clampedCount} ${clampedCount === 1 ? 'שאלה' : 'שאלות'}`,
   ].filter(Boolean);
+
+  const versionPromptPt = getVersionPromptPageMm();
+  const dividerYPageMm = isMultiVersion ? versionRow.dividerYPageMm : headerDividerPageMm.y;
 
   const trimmedStudent = studentName?.trim() ?? '';
   const trimmedClass = classNameLabel?.trim() ?? '';
@@ -314,12 +332,55 @@ export function PrintableSheet({
         />
       </g>
 
-      {/* Horizontal header divider line */}
+      {/* Dedicated Multi-Version Selection Row (printed ONLY when versionCount > 1) */}
+      {isMultiVersion && (
+        <g data-section="version-row">
+          <text
+            x={versionPromptPt.x}
+            y={versionPromptPt.y + 1.4}
+            fontSize={3.8}
+            fontWeight={700}
+            fill="#0F172A"
+            direction="rtl"
+            textAnchor="start"
+          >
+            סמן טור:
+          </text>
+          {activeVersionIndices.map((vIdx) => {
+            const bubblePt = getVersionBubblePageMm(vIdx);
+            const labelPt = getVersionLabelPageMm(vIdx);
+            return (
+              <g key={`ver-${vIdx}`}>
+                <text
+                  x={labelPt.x}
+                  y={labelPt.y + 1.5}
+                  fontSize={4.2}
+                  fontWeight={700}
+                  fill="#334155"
+                  textAnchor="middle"
+                >
+                  {HEBREW_OPTIONS[vIdx]}
+                </text>
+                <circle
+                  cx={bubblePt.x}
+                  cy={bubblePt.y}
+                  r={bubbleRadiusMm}
+                  fill={bubbleFillColorHex}
+                  stroke={bubbleStrokeColorHex}
+                  strokeWidth={bubbleStrokeMm}
+                />
+              </g>
+            );
+          })}
+        </g>
+      )}
+
+      {/* Horizontal header divider line (sits cleanly below versionRow on multi-version sheets) */}
       <line
         x1={headerDividerPageMm.x1}
-        y1={headerDividerPageMm.y}
+        y1={dividerYPageMm}
         x2={headerDividerPageMm.x2}
-        y2={headerDividerPageMm.y}
+        y2={dividerYPageMm}
         stroke="#CBD5E1"
         strokeWidth={0.35}
       />
