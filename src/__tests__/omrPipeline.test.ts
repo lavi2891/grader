@@ -1,11 +1,19 @@
 import QRCode from 'qrcode';
 import { describe, expect, it } from 'vitest';
-import { OMR_THRESHOLDS, classifyQuestion } from '../omr/bubbleReader';
+import { OMR_THRESHOLDS, classifyQuestion, classifyVersionRow } from '../omr/bubbleReader';
 import { areFiducialsStable, probeLiveCameraFrame } from '../omr/livePreview';
 import { loadOpenCv, type OpenCv, type RawRgbaImage } from '../omr/opencvLoader';
-import { applyManualOverrides, gradeAnswerSheetImage } from '../omr/pipeline';
+import {
+  applyManualOverrides,
+  gradeAnswerSheetImage,
+  regradeScanForVersion,
+} from '../omr/pipeline';
 import { encodeQrPayload } from '../shared/qrCodec';
-import { SHEET_LAYOUT, getBubblePageMm } from '../shared/sheetLayout';
+import {
+  SHEET_LAYOUT,
+  getBubblePageMm,
+  getVersionBubblePageMm,
+} from '../shared/sheetLayout';
 import type { BubbleScore, OptionIndex } from '../shared/types';
 
 interface BubbleMark {
@@ -16,6 +24,13 @@ interface BubbleMark {
   /** Fraction of bubble radius filled (e.g. 0.75 for solid fill) */
   radiusRatio: number;
   /** Optional mark style: solid circle (default) or realistic light pencil zigzag (~25–35% coverage) */
+  style?: 'solid' | 'zigzag';
+}
+
+interface VersionMark {
+  versionIndex: OptionIndex;
+  intensity: number;
+  radiusRatio: number;
   style?: 'solid' | 'zigzag';
 }
 
@@ -168,6 +183,8 @@ function renderSyntheticPhoto(
     rotate180?: boolean;
     addPerspectiveSkew?: boolean;
     addShadowGradient?: boolean;
+    versionCount?: number;
+    versionMarks?: VersionMark[];
   } = {}
 ): RawRgbaImage {
   const pxPerMm = 6;
@@ -215,6 +232,42 @@ function renderSyntheticPhoto(
   // Empty #888888 bubble rings with pure white interiors
   const bubbleR = SHEET_LAYOUT.bubbleRadiusMm * pxPerMm;
   const strokePx = Math.max(1.5, SHEET_LAYOUT.bubbleStrokeMm * pxPerMm);
+
+  // Multi-version selection row bubbles (when versionCount > 1)
+  if (options.versionCount && options.versionCount > 1) {
+    for (let v = 0; v < options.versionCount; v++) {
+      const pt = getVersionBubblePageMm(v as OptionIndex);
+      drawCircle(pageRgba, pageW, pageH, pt.x * pxPerMm, pt.y * pxPerMm, bubbleR, strokePx, 255, 136);
+    }
+    for (const vMark of options.versionMarks ?? []) {
+      const pt = getVersionBubblePageMm(vMark.versionIndex);
+      if (vMark.style === 'zigzag') {
+        drawPencilZigzag(
+          pageRgba,
+          pageW,
+          pageH,
+          pt.x * pxPerMm,
+          pt.y * pxPerMm,
+          bubbleR,
+          vMark.radiusRatio,
+          vMark.intensity
+        );
+      } else {
+        drawCircle(
+          pageRgba,
+          pageW,
+          pageH,
+          pt.x * pxPerMm,
+          pt.y * pxPerMm,
+          bubbleR * vMark.radiusRatio,
+          0,
+          vMark.intensity,
+          null
+        );
+      }
+    }
+  }
+
   for (let q = 0; q < questionCount; q++) {
     for (const o of [0, 1, 2, 3] as OptionIndex[]) {
       const pt = getBubblePageMm(q, o);
@@ -704,4 +757,130 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
     expect(overridden.totalCount).toBe(5);
     expect(overridden.scorePercent).toBe(60);
   });
+
+  it(
+    'detects student-marked versionRow (solid ink & pencil zigzag, skewed & 180° rotated) and grades against matching ks[version]',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const ks = [
+        '0123012301', // טור א
+        '1230123012', // טור ב
+        '2301230123', // טור ג
+      ];
+      const encoded = await encodeQrPayload({
+        t: 'מבחן רב-טורי',
+        ks,
+        s: 'נועה ישראלי',
+      });
+
+      // Student bubbles טור ג (index 2) with pencil zigzag + answers matching טור ג (1 wrong on Q10)
+      const marks: BubbleMark[] = Array.from({ length: 10 }, (_, q) => ({
+        questionIndex: q,
+        optionIndex: (q === 9 ? 0 : Number(ks[2]![q])) as OptionIndex,
+        intensity: 30,
+        radiusRatio: 0.78,
+      }));
+
+      const photo = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        rotate180: true,
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+        versionCount: 3,
+        versionMarks: [{ versionIndex: 2, intensity: 100, radiusRatio: 0.74, style: 'zigzag' }],
+      });
+
+      const result = await gradeAnswerSheetImage(photo);
+      expect(result.rotated180).toBe(true);
+      expect(result.versionNeedsReview).toBe(false);
+      expect(result.versionDetection?.detectedVersionIndex).toBe(2);
+      expect(result.versionDetection?.needsReview).toBe(false);
+      expect(result.correctCount).toBe(9);
+      expect(result.scorePercent).toBe(90);
+
+      // Instant manual version switch via regradeScanForVersion recalculates score immediately
+      const switchedToA = regradeScanForVersion(result, 0);
+      expect(switchedToA.correctCount).toBe(0);
+      expect(switchedToA.scorePercent).toBe(0);
+
+      const switchedBackToCWithOverride = regradeScanForVersion(result, 2, {
+        9: Number(ks[2]![9]) as OptionIndex,
+      });
+      expect(switchedBackToCWithOverride.correctCount).toBe(10);
+      expect(switchedBackToCWithOverride.scorePercent).toBe(100);
+    },
+    30_000
+  );
+
+  it(
+    'flags versionNeedsReview for blank, double-marked, and out-of-range version marks',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const ks = ['01230123', '32103210']; // 2 versions (א, ב)
+      const encoded = await encodeQrPayload({ t: 'בוחן דו-טורי', ks });
+
+      // Answers match טור ב (index 1)
+      const marks: BubbleMark[] = Array.from({ length: 8 }, (_, q) => ({
+        questionIndex: q,
+        optionIndex: Number(ks[1]![q]) as OptionIndex,
+        intensity: 30,
+        radiusRatio: 0.78,
+      }));
+
+      // 1. Blank versionRow -> version_blank + teacher selects טור ב to recover 100%
+      const blankVerPhoto = renderSyntheticPhoto(cv, encoded.qrText, 8, marks, {
+        versionCount: 2,
+        versionMarks: [],
+      });
+      const blankVerResult = await gradeAnswerSheetImage(blankVerPhoto);
+      expect(blankVerResult.versionNeedsReview).toBe(true);
+      expect(blankVerResult.versionDetection?.detectedVersionIndex).toBeNull();
+      expect(blankVerResult.versionDetection?.reviewReason).toBe('version_blank');
+
+      const recovered = regradeScanForVersion(blankVerResult, 1);
+      expect(recovered.correctCount).toBe(8);
+      expect(recovered.scorePercent).toBe(100);
+
+      // 2. Double-marked versionRow (א + ב) -> version_multiple_marks
+      const doubleVerPhoto = renderSyntheticPhoto(cv, encoded.qrText, 8, marks, {
+        versionCount: 2,
+        versionMarks: [
+          { versionIndex: 0, intensity: 30, radiusRatio: 0.78 },
+          { versionIndex: 1, intensity: 30, radiusRatio: 0.78 },
+        ],
+      });
+      const doubleVerResult = await gradeAnswerSheetImage(doubleVerPhoto);
+      expect(doubleVerResult.versionNeedsReview).toBe(true);
+      expect(doubleVerResult.versionDetection?.reviewReason).toBe('version_multiple_marks');
+
+      // 3. Out-of-range mark (student marked ד on a 2-version quiz) -> version_out_of_range
+      const outOfRangePhoto = renderSyntheticPhoto(cv, encoded.qrText, 8, marks, {
+        versionCount: 2,
+        versionMarks: [{ versionIndex: 3, intensity: 30, radiusRatio: 0.78 }],
+      });
+      const outOfRangeResult = await gradeAnswerSheetImage(outOfRangePhoto);
+      expect(outOfRangeResult.versionNeedsReview).toBe(true);
+      expect(outOfRangeResult.versionDetection?.detectedVersionIndex).toBeNull();
+      expect(outOfRangeResult.versionDetection?.reviewReason).toBe('version_out_of_range');
+
+      // 4. Direct unit boundary check for faint / ambiguous version marks
+      const makeScores = (
+        fills: [number, number, number, number]
+      ): [BubbleScore, BubbleScore, BubbleScore, BubbleScore] =>
+        fills.map((fillScore, i) => ({
+          optionIndex: i as OptionIndex,
+          fillScore,
+          innerMean: Math.round(240 * (1 - fillScore)),
+          bgMean: 240,
+          darkFraction: fillScore,
+        })) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
+
+      expect(classifyVersionRow(3, makeScores([0.01, 0.11, 0.01, 0.0])).reviewReason).toBe(
+        'version_faint_mark'
+      );
+      expect(classifyVersionRow(3, makeScores([0.21, 0.09, 0.01, 0.0])).reviewReason).toBe(
+        'version_ambiguous'
+      );
+    },
+    30_000
+  );
 });

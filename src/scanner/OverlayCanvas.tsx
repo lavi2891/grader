@@ -4,8 +4,9 @@ import {
   SHEET_LAYOUT,
   getBubbleWarpPx,
   getQuestionRowGeometry,
+  getVersionBubbleWarpPx,
 } from '../shared/sheetLayout';
-import type { OptionIndex, QuestionResult } from '../shared/types';
+import type { OptionIndex, QuestionResult, VersionDetectionResult } from '../shared/types';
 
 export interface OverlayCanvasProps {
   warpedImageData: ImageData;
@@ -13,6 +14,12 @@ export interface OverlayCanvasProps {
   showOverlay: boolean;
   highlightedQuestionIndex: number | null;
   onSelectQuestion?: (questionIndex: number) => void;
+  /** Present for multi-version (2..4) scans */
+  versionDetection?: VersionDetectionResult;
+  /** Active/selected version index (null while awaiting manual version selection) */
+  selectedVersionIndex?: OptionIndex | null;
+  /** Optional callback when teacher clicks a version bubble directly on the canvas */
+  onSelectVersion?: (versionIndex: OptionIndex) => void;
 }
 
 export function OverlayCanvas({
@@ -21,6 +28,9 @@ export function OverlayCanvas({
   showOverlay,
   highlightedQuestionIndex,
   onSelectQuestion,
+  versionDetection,
+  selectedVersionIndex,
+  onSelectVersion,
 }: OverlayCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -43,6 +53,53 @@ export function OverlayCanvas({
     const r = SHEET_LAYOUT.bubbleRadiusWarpPx;
     const outerR = r * 1.18;
 
+    // 1b. Draw versionRow overlay when multi-version scan is active
+    if (versionDetection) {
+      const vr = SHEET_LAYOUT.versionRow;
+      const px = SHEET_LAYOUT.warpPxPerMm;
+      const lastBubbleX = vr.optionXFrameMm[Math.max(0, versionDetection.versionCount - 1) as OptionIndex];
+      const vx0 = (lastBubbleX - 5.2) * px;
+      const vx1 = (vr.promptXFrameMm + 1.5) * px;
+      const vy0 = (vr.yFrameMm - 5.0) * px;
+      const vh = 10.0 * px;
+
+      if (selectedVersionIndex !== null && selectedVersionIndex !== undefined) {
+        // Highlight selected/detected version bubble in crisp royal blue
+        const pt = getVersionBubbleWarpPx(selectedVersionIndex);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, outerR, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.24)';
+        ctx.fill();
+        ctx.lineWidth = 7;
+        ctx.strokeStyle = '#2563EB';
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        // Unresolved version review: amber box around versionRow + amber rings on candidate dark bubbles
+        ctx.save();
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
+        ctx.fillRect(vx0, vy0, vx1 - vx0, vh);
+        ctx.strokeStyle = '#D97706';
+        ctx.lineWidth = 5;
+        ctx.strokeRect(vx0, vy0, vx1 - vx0, vh);
+        ctx.restore();
+
+        for (const score of versionDetection.bubbleScores) {
+          if (score.fillScore >= OMR_THRESHOLDS.blankThreshold) {
+            const pt = getVersionBubbleWarpPx(score.optionIndex);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, outerR, 0, Math.PI * 2);
+            ctx.lineWidth = 7;
+            ctx.strokeStyle = '#D97706';
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+    }
+
     // 2. Highlight currently focused question row (if any)
     if (highlightedQuestionIndex !== null && highlightedQuestionIndex < questions.length) {
       const row = getQuestionRowGeometry(highlightedQuestionIndex);
@@ -62,6 +119,13 @@ export function OverlayCanvas({
     }
 
     // 3. Draw color-coded circles directly from SHEET_LAYOUT coordinates
+    //    (When multi-version is unresolved, skip misleading right/wrong question rings until version is chosen)
+    const suppressQuestionGrading =
+      Boolean(versionDetection) &&
+      (selectedVersionIndex === null || selectedVersionIndex === undefined);
+
+    if (suppressQuestionGrading) return;
+
     for (const q of questions) {
       const correctPt = getBubbleWarpPx(q.questionIndex, q.correctOption);
 
@@ -150,17 +214,44 @@ export function OverlayCanvas({
         ctx.restore();
       }
     }
-  }, [warpedImageData, questions, showOverlay, highlightedQuestionIndex]);
+  }, [
+    warpedImageData,
+    questions,
+    showOverlay,
+    highlightedQuestionIndex,
+    versionDetection,
+    selectedVersionIndex,
+  ]);
 
   function handleCanvasClick(event: React.MouseEvent<HTMLCanvasElement>) {
-    if (!onSelectQuestion || !canvasRef.current) return;
+    if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const scaleX = warpedImageData.width / rect.width;
     const scaleY = warpedImageData.height / rect.height;
     const clickX = (event.clientX - rect.left) * scaleX;
     const clickY = (event.clientY - rect.top) * scaleY;
 
-    // Find nearest question row within hit threshold
+    // 1. Check versionRow bubbles first on multi-version sheets
+    if (versionDetection && onSelectVersion) {
+      let bestV: OptionIndex | null = null;
+      let bestVDist = SHEET_LAYOUT.bubbleRadiusWarpPx * 2.6;
+      for (let v = 0; v < versionDetection.versionCount; v++) {
+        const pt = getVersionBubbleWarpPx(v as OptionIndex);
+        const d = Math.hypot(clickX - pt.x, clickY - pt.y);
+        if (d < bestVDist) {
+          bestVDist = d;
+          bestV = v as OptionIndex;
+        }
+      }
+      if (bestV !== null) {
+        onSelectVersion(bestV);
+        return;
+      }
+    }
+
+    if (!onSelectQuestion) return;
+
+    // 2. Find nearest question row within hit threshold
     let bestQ: number | null = null;
     let bestDist = SHEET_LAYOUT.bubbleRadiusWarpPx * 2.4;
 
@@ -192,6 +283,12 @@ export function OverlayCanvas({
       </div>
 
       <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs font-medium text-slate-600">
+        {versionDetection && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-3 w-3 rounded-full border-2 border-blue-600 bg-blue-600/20" />
+            טור נבחר
+          </span>
+        )}
         <span className="inline-flex items-center gap-1.5">
           <span className="h-3 w-3 rounded-full border-2 border-emerald-600 bg-emerald-600/20" />
           נכון

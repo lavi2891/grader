@@ -1,11 +1,18 @@
 import { compactKeyToAnswers } from '../shared/answerKey';
-import { SHEET_LAYOUT, getBubbleWarpPx } from '../shared/sheetLayout';
-import type {
-  BubbleScore,
-  ManualReviewReason,
-  OptionIndex,
-  QuestionResult,
-  QuestionStatus,
+import {
+  SHEET_LAYOUT,
+  getBubbleWarpPx,
+  getVersionBubbleWarpPx,
+} from '../shared/sheetLayout';
+import {
+  HEBREW_OPTIONS,
+  type BubbleScore,
+  type ManualReviewReason,
+  type OptionIndex,
+  type QuestionResult,
+  type QuestionStatus,
+  type VersionDetectionResult,
+  type VersionReviewReason,
 } from '../shared/types';
 import type { OpenCv } from './opencvLoader';
 
@@ -219,6 +226,150 @@ export function classifyQuestion(
 }
 
 /**
+ * Classifies the multi-version selection row (א, ב, ג, ד) using the exact same
+ * illumination-invariant Single-Clear-Mark Dominance logic as question rows.
+ * Any blank, double-marked, faint, ambiguous, or out-of-range mark sets needsReview=true.
+ */
+export function classifyVersionRow(
+  versionCount: number,
+  scores: [BubbleScore, BubbleScore, BubbleScore, BubbleScore]
+): VersionDetectionResult {
+  const sorted = [...scores].sort((a, b) => b.fillScore - a.fillScore);
+  const top1 = sorted[0]!;
+  const top2 = sorted[1]!;
+  const top1Score = top1.fillScore;
+  const top2Score = top2.fillScore;
+
+  let detectedVersionIndex: OptionIndex | null = null;
+  let needsReview = false;
+  let reviewReason: VersionReviewReason | undefined;
+  let reviewMessageHe: string | undefined;
+
+  const acceptCandidate = (candidate: OptionIndex) => {
+    if (candidate >= versionCount) {
+      detectedVersionIndex = null;
+      needsReview = true;
+      reviewReason = 'version_out_of_range';
+      reviewMessageHe = `סומן טור ${HEBREW_OPTIONS[candidate]} שאינו קיים במבחן (${versionCount} טורים) — יש לבחור טור ידנית`;
+    } else {
+      detectedVersionIndex = candidate;
+      needsReview = false;
+    }
+  };
+
+  if (top1Score < OMR_THRESHOLDS.blankThreshold) {
+    detectedVersionIndex = null;
+    needsReview = true;
+    reviewReason = 'version_blank';
+    reviewMessageHe = 'לא זוהה סימון טור על הדף — יש לבחור טור ידנית';
+  } else if (
+    top1Score >= OMR_THRESHOLDS.scribbleThreshold &&
+    top2Score >= OMR_THRESHOLDS.multiMarkThreshold
+  ) {
+    detectedVersionIndex = null;
+    needsReview = true;
+    reviewReason = 'version_multiple_marks';
+    reviewMessageHe = 'זוהה סימון כפול בשורת הטור — יש לבחור טור ידנית';
+  } else if (top1Score >= OMR_THRESHOLDS.fillThreshold) {
+    if (top1Score - top2Score < OMR_THRESHOLDS.marginThreshold) {
+      detectedVersionIndex = null;
+      needsReview = true;
+      reviewReason = 'version_ambiguous';
+      reviewMessageHe = 'סימון טור לא ברור — יש לבחור טור ידנית';
+    } else {
+      acceptCandidate(top1.optionIndex);
+    }
+  } else if (isSingleClearMarkDominant(top1Score, top2Score)) {
+    acceptCandidate(top1.optionIndex);
+  } else if (top1Score >= OMR_THRESHOLDS.scribbleThreshold) {
+    detectedVersionIndex = null;
+    needsReview = true;
+    reviewReason = 'version_ambiguous';
+    reviewMessageHe = 'סימון טור לא ברור — יש לבחור טור ידנית';
+  } else {
+    detectedVersionIndex = null;
+    needsReview = true;
+    reviewReason = 'version_faint_mark';
+    reviewMessageHe = 'סימון טור חלש או חלקי — יש לבחור טור ידנית';
+  }
+
+  return {
+    versionCount,
+    detectedVersionIndex,
+    needsReview,
+    reviewReason,
+    reviewMessageHe,
+    bubbleScores: scores,
+  };
+}
+
+export function gradeScoresWithAnswerKey(
+  questionScores: readonly [BubbleScore, BubbleScore, BubbleScore, BubbleScore][],
+  compactAnswerKey: string
+): QuestionResult[] {
+  const answers = compactKeyToAnswers(compactAnswerKey);
+  const count = Math.min(answers.length, questionScores.length);
+  const results: QuestionResult[] = [];
+  for (let qIdx = 0; qIdx < count; qIdx++) {
+    results.push(classifyQuestion(qIdx, answers[qIdx]!, questionScores[qIdx]!));
+  }
+  return results;
+}
+
+export interface SheetBubbleSamples {
+  questionScores: [BubbleScore, BubbleScore, BubbleScore, BubbleScore][];
+  versionDetection?: VersionDetectionResult;
+}
+
+/**
+ * Performs a single grayscale + Gaussian blur OpenCV pass (strict try/finally WASM cleanup)
+ * to sample all active question bubbles and, when versionCount > 1, the versionRow bubbles.
+ */
+export function readSheetBubbles(
+  cv: OpenCv,
+  orientedRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: { questionCount: number; versionCount?: number }
+): SheetBubbleSamples {
+  const srcRgba = new cv.Mat(height, width, cv.CV_8UC4);
+  const gray = new cv.Mat();
+  const blurred = new cv.Mat();
+
+  try {
+    srcRgba.data.set(orientedRgba);
+    cv.cvtColor(srcRgba, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, blurred, new cv.Size(3, 3), 0);
+
+    const grayBytes = blurred.data;
+    let versionDetection: VersionDetectionResult | undefined;
+
+    if (options.versionCount && options.versionCount > 1) {
+      const versionScores = OPTION_INDICES.map((vIdx) => {
+        const pt = getVersionBubbleWarpPx(vIdx);
+        return sampleSingleBubble(grayBytes, width, height, pt.x, pt.y, vIdx);
+      }) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
+      versionDetection = classifyVersionRow(options.versionCount, versionScores);
+    }
+
+    const questionScores: [BubbleScore, BubbleScore, BubbleScore, BubbleScore][] = [];
+    for (let qIdx = 0; qIdx < options.questionCount; qIdx++) {
+      const scores = OPTION_INDICES.map((optIdx) => {
+        const pt = getBubbleWarpPx(qIdx, optIdx);
+        return sampleSingleBubble(grayBytes, width, height, pt.x, pt.y, optIdx);
+      }) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
+      questionScores.push(scores);
+    }
+
+    return { questionScores, versionDetection };
+  } finally {
+    srcRgba.delete();
+    gray.delete();
+    blurred.delete();
+  }
+}
+
+/**
  * Samples every active question's 4 pure-white bubbles from the oriented canonical warp
  * using coordinates derived exclusively from SHEET_LAYOUT, and classifies each question.
  */
@@ -230,32 +381,8 @@ export function readAndGradeBubbles(
   compactAnswerKey: string
 ): QuestionResult[] {
   const answers = compactKeyToAnswers(compactAnswerKey);
-  const srcRgba = new cv.Mat(height, width, cv.CV_8UC4);
-  const gray = new cv.Mat();
-  const blurred = new cv.Mat();
-
-  try {
-    srcRgba.data.set(orientedRgba);
-    cv.cvtColor(srcRgba, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, blurred, new cv.Size(3, 3), 0);
-
-    const grayBytes = blurred.data;
-    const results: QuestionResult[] = [];
-
-    for (let qIdx = 0; qIdx < answers.length; qIdx++) {
-      const correctOption = answers[qIdx]!;
-      const scores = OPTION_INDICES.map((optIdx) => {
-        const pt = getBubbleWarpPx(qIdx, optIdx);
-        return sampleSingleBubble(grayBytes, width, height, pt.x, pt.y, optIdx);
-      }) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
-
-      results.push(classifyQuestion(qIdx, correctOption, scores));
-    }
-
-    return results;
-  } finally {
-    srcRgba.delete();
-    gray.delete();
-    blurred.delete();
-  }
+  const { questionScores } = readSheetBubbles(cv, orientedRgba, width, height, {
+    questionCount: answers.length,
+  });
+  return gradeScoresWithAnswerKey(questionScores, compactAnswerKey);
 }
