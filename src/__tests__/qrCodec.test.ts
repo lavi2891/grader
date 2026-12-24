@@ -334,4 +334,27 @@ describe('QR obfuscated payload codec', () => {
       encodeQrPayload({ t: 'בוחן', v: 'א', k: '0123', b: [4] })
     ).rejects.toThrow();
   });
+
+  it('supports single-version sheets with empty or omitted v while staying backward-compatible with legacy v', async () => {
+    const emptyV = await encodeQrPayload({ t: 'בוחן כיתה ז׳', v: '', k: '0123' });
+    expect(await decodeQrPayload(emptyV.qrText)).toEqual({
+      t: 'בוחן כיתה ז׳',
+      v: '',
+      k: '0123',
+    });
+
+    const omittedV = await encodeQrPayload({ t: 'בוחן כיתה ז׳', k: '0123' });
+    expect(await decodeQrPayload(omittedV.qrText)).toEqual({
+      t: 'בוחן כיתה ז׳',
+      v: '',
+      k: '0123',
+    });
+
+    const legacyV = await encodeQrPayload({ t: 'בוחן כיתה ז׳', v: 'טור א', k: '0123' });
+    expect(await decodeQrPayload(legacyV.qrText)).toEqual({
+      t: 'בוחן כיתה ז׳',
+      v: 'טור א',
+      k: '0123',
+    });
+  });
 });
