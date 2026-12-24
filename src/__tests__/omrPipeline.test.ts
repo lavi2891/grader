@@ -183,6 +183,15 @@ function renderSyntheticPhoto(
     rotate180?: boolean;
     addPerspectiveSkew?: boolean;
     addShadowGradient?: boolean;
+    /** Optional heavy shadow band cast across a vertical slice of the A4 sheet (in page mm) */
+    pageShadowBand?: {
+      yStartMm: number;
+      yEndMm: number;
+      /** Brightness multiplier (e.g. 0.55 for a heavy shadow) */
+      factor: number;
+      /** Optional deterministic +/- gray noise amplitude to test empty-bubble noise immunity */
+      noiseAmplitude?: number;
+    };
     versionCount?: number;
     versionMarks?: VersionMark[];
   } = {}
@@ -301,6 +310,29 @@ function renderSyntheticPhoto(
         mark.intensity,
         null
       );
+    }
+  }
+
+  // Optional heavy shadow band cast over specific rows on the A4 sheet (e.g. ~0.55x brightness)
+  if (options.pageShadowBand) {
+    const { yStartMm, yEndMm, factor, noiseAmplitude = 0 } = options.pageShadowBand;
+    const y0 = Math.max(0, Math.floor(yStartMm * pxPerMm));
+    const y1 = Math.min(pageH, Math.ceil(yEndMm * pxPerMm));
+    for (let y = y0; y < y1; y++) {
+      for (let x = 0; x < pageW; x++) {
+        const idx = (y * pageW + x) * 4;
+        const hash = ((x * 73856093) ^ (y * 19349663)) & 0xff;
+        const noise = noiseAmplitude > 0 ? ((hash / 255) * 2 - 1) * noiseAmplitude : 0;
+        pageRgba[idx] = Math.max(0, Math.min(255, Math.round(pageRgba[idx]! * factor + noise)));
+        pageRgba[idx + 1] = Math.max(
+          0,
+          Math.min(255, Math.round(pageRgba[idx + 1]! * factor + noise))
+        );
+        pageRgba[idx + 2] = Math.max(
+          0,
+          Math.min(255, Math.round(pageRgba[idx + 2]! * factor + noise))
+        );
+      }
     }
   }
 
@@ -880,6 +912,110 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
       expect(classifyVersionRow(3, makeScores([0.21, 0.09, 0.01, 0.0])).reviewReason).toBe(
         'version_ambiguous'
       );
+    },
+    30_000
+  );
+
+  it(
+    'grades light pencil marks under heavy (~0.55x) shadow with same relative score and no false positives on shadowed blank rows',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const answerKey = '0123012301'; // 10 questions (Q1-Q10 in Column 0)
+      const encoded = await encodeQrPayload({
+        t: 'בוחן בצל כבד',
+        v: 'טור א',
+        k: answerKey,
+      });
+
+      // Q1-Q3 sit in bright light; Q5-Q9 sit inside a heavy 0.55x shadow band (with +/-5 sensor noise)
+      // Q1 & Q5 use the exact same light graphite pencil fill (intensity 196 on 248 paper -> ~21% contrast)
+      // Q2 & Q6 use the exact same light graphite pencil zigzag (intensity 165 -> ~33% stroke contrast)
+      const marks: BubbleMark[] = [
+        // Bright reference rows
+        { questionIndex: 0, optionIndex: 0, intensity: 196, radiusRatio: 0.72 },
+        { questionIndex: 1, optionIndex: 1, intensity: 165, radiusRatio: 0.72, style: 'zigzag' },
+        // Q3 (index 2): bright blank row
+        // Q4 (index 3): bright solid ink
+        { questionIndex: 3, optionIndex: 3, intensity: 30, radiusRatio: 0.78 },
+        // Heavily shadowed rows (0.55x brightness + diagonal gradient -> bgMean ~110..130)
+        // Q5 (index 4): light graphite pencil fill matching Q1 (other 3 bubbles clean)
+        { questionIndex: 4, optionIndex: 0, intensity: 196, radiusRatio: 0.72 },
+        // Q6 (index 5): light graphite pencil zigzag matching Q2 (other 3 bubbles clean)
+        { questionIndex: 5, optionIndex: 1, intensity: 165, radiusRatio: 0.72, style: 'zigzag' },
+        // Q7 (index 6): wrong answer with light graphite pencil fill (correct is 2, student marks 3)
+        { questionIndex: 6, optionIndex: 3, intensity: 196, radiusRatio: 0.72 },
+        // Q8 (index 7) & Q9 (index 8): shadowed blank rows with noise -> must remain cleanly blank
+        // Q10 (index 9): bright solid ink
+        { questionIndex: 9, optionIndex: 1, intensity: 30, radiusRatio: 0.78 },
+      ];
+
+      const shadowYStartMm = getBubblePageMm(4, 0).y - 8;
+      const shadowYEndMm = getBubblePageMm(8, 0).y + 8;
+
+      const photo = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+        pageShadowBand: {
+          yStartMm: shadowYStartMm,
+          yEndMm: shadowYEndMm,
+          factor: 0.55,
+          noiseAmplitude: 5,
+        },
+      });
+
+      const result = await gradeAnswerSheetImage(photo);
+
+      const q1BrightLight = result.questions[0]!;
+      const q2BrightZigzag = result.questions[1]!;
+      const q5ShadowLight = result.questions[4]!;
+      const q6ShadowZigzag = result.questions[5]!;
+      const q7ShadowWrong = result.questions[6]!;
+      const q8ShadowBlank = result.questions[7]!;
+      const q9ShadowBlank = result.questions[8]!;
+
+      // Confirm Q5-Q9 genuinely experienced heavy shadow (bgMean well below the old 133px absolute cutoff)
+      const q5MarkedScore = q5ShadowLight.bubbleScores[0]!;
+      const q1MarkedScore = q1BrightLight.bubbleScores[0]!;
+      expect(q1MarkedScore.bgMean).toBeGreaterThan(200);
+      expect(q5MarkedScore.bgMean).toBeLessThan(135);
+      expect(q5MarkedScore.bgMean).toBeGreaterThan(95);
+
+      // Light pencil fill under heavy shadow grades cleanly and matches bright lighting fillScore
+      expect(q1BrightLight.status).toBe('correct');
+      expect(q1BrightLight.needsReview).toBe(false);
+      expect(q5ShadowLight.status).toBe('correct');
+      expect(q5ShadowLight.needsReview).toBe(false);
+      expect(q5ShadowLight.detectedOption).toBe(0);
+      expect(Math.abs(q5MarkedScore.fillScore - q1MarkedScore.fillScore)).toBeLessThan(0.08);
+
+      // Light pencil zigzag under heavy shadow grades cleanly via Single-Clear-Mark Dominance
+      const q2MarkedScore = q2BrightZigzag.bubbleScores[1]!;
+      const q6MarkedScore = q6ShadowZigzag.bubbleScores[1]!;
+      expect(q2BrightZigzag.status).toBe('correct');
+      expect(q2BrightZigzag.needsReview).toBe(false);
+      expect(q6ShadowZigzag.status).toBe('correct');
+      expect(q6ShadowZigzag.needsReview).toBe(false);
+      expect(q6ShadowZigzag.detectedOption).toBe(1);
+      expect(Math.abs(q6MarkedScore.fillScore - q2MarkedScore.fillScore)).toBeLessThan(0.08);
+
+      // Shadowed wrong light pencil answer grades cleanly as wrong without manual review
+      expect(q7ShadowWrong.status).toBe('wrong');
+      expect(q7ShadowWrong.needsReview).toBe(false);
+      expect(q7ShadowWrong.detectedOption).toBe(3);
+
+      // Shadowed blank rows with sensor noise produce zero false positives
+      for (const blankRow of [q8ShadowBlank, q9ShadowBlank]) {
+        expect(blankRow.status).toBe('blank');
+        expect(blankRow.detectedOption).toBeNull();
+        expect(blankRow.needsReview).toBe(false);
+        for (const b of blankRow.bubbleScores) {
+          expect(b.bgMean).toBeLessThan(135);
+          expect(b.fillScore).toBeLessThan(OMR_THRESHOLDS.blankThreshold);
+        }
+      }
+
+      expect(result.flaggedCount).toBe(0);
+      expect(result.correctCount).toBe(6);
     },
     30_000
   );

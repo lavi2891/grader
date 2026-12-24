@@ -43,6 +43,13 @@ export const OMR_THRESHOLDS = {
   multiMarkThreshold: 0.2,
   /** Minimum fillScore separation between top-1 and top-2 when not in clean-single-mark mode */
   marginThreshold: 0.15,
+  /**
+   * Minimum relative contrast ratio `(bgMean - pixel) / Math.max(bgMean, minBgLuminance)`
+   * for a pixel inside a bubble to count toward `darkFraction`.
+   */
+  darkPixelContrastRatio: 0.18,
+  /** Floor on local paper luminance denominator to prevent noise amplification in near-black regions */
+  minBgLuminance: 40,
 } as const;
 
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
@@ -110,8 +117,10 @@ function sampleSingleBubble(
   const iy0 = Math.max(0, Math.floor(cy - rInner));
   const iy1 = Math.min(height - 1, Math.ceil(cy + rInner));
 
-  // Tuned to capture light graphite pencil strokes while staying far below clean white paper noise
-  const darkCutoff = bgMean - Math.max(24, bgMean * 0.18);
+  // Scale both the per-pixel dark cutoff and mean darkness proportionally to local paper luminance:
+  // a pixel counts as dark iff (bgMean - val) / Math.max(bgMean, minBgLuminance) > darkPixelContrastRatio.
+  const effectiveBg = Math.max(bgMean, OMR_THRESHOLDS.minBgLuminance);
+  const darkCutoff = bgMean - effectiveBg * OMR_THRESHOLDS.darkPixelContrastRatio;
   let innerSum = 0;
   let innerCount = 0;
   let darkCount = 0;
@@ -135,7 +144,7 @@ function sampleSingleBubble(
 
   const innerMean = innerCount > 0 ? innerSum / innerCount : bgMean;
   const darkFraction = innerCount > 0 ? darkCount / innerCount : 0;
-  const normalizedDarkness = clamp01((bgMean - innerMean) / Math.max(bgMean, 45));
+  const normalizedDarkness = clamp01((bgMean - innerMean) / effectiveBg);
   const fillScore = clamp01(0.55 * darkFraction + 0.45 * normalizedDarkness);
 
   return {
