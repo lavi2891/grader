@@ -13,12 +13,21 @@ import {
   isMultiVersionPayload,
   sanitizeExternalUrl,
 } from '../shared/qrCodec';
-import { SHEET_LAYOUT, getQuestionRowGeometry } from '../shared/sheetLayout';
+import {
+  SHEET_LAYOUT,
+  getQuestionRowGeometry,
+} from '../shared/sheetLayout';
+import {
+  countVersionAdjustments,
+  formatPoints,
+  hasCustomScoringConfig,
+} from '../shared/scoring';
 import {
   HEBREW_OPTIONS,
   type OptionIndex,
   type QuestionResult,
   type ScanResult,
+  type SessionQuestionAdjustments,
   type StoredScanRecord,
 } from '../shared/types';
 import { getGraderStore } from '../storage/db';
@@ -29,6 +38,8 @@ export interface ResultsViewProps {
   scan: ScanResult;
   /** Number of already-saved scans in this quiz session (for default "תלמיד #N" numbering) */
   existingSessionScanCount: number;
+  /** Existing retroactive question adjustments saved on this session (if any) */
+  existingSessionAdjustments?: SessionQuestionAdjustments;
   /** Called after saving final (post-override) results and returning to scanner for next sheet */
   onSavedAndScanNext: (sessionSignature: string, record: StoredScanRecord) => void;
   /** Called after saving final results when teacher wants to open Class Results immediately */
@@ -156,6 +167,7 @@ function formatTimeHe(epochMs: number): string {
 export function ResultsView({
   scan,
   existingSessionScanCount,
+  existingSessionAdjustments,
   onSavedAndScanNext,
   onSavedAndViewResults,
   onDiscardAndScanAnother,
@@ -219,13 +231,39 @@ export function ResultsView({
   }, [scan]);
 
   const isAwaitingVersionChoice = isMultiVersion && selectedVersionIndex === null;
+  const effectiveVersionKey: OptionIndex =
+    isMultiVersion && selectedVersionIndex !== null ? selectedVersionIndex : 0;
+  const activeVersionAdjustments = existingSessionAdjustments?.[effectiveVersionKey];
+  const activeAdjustmentsCount = countVersionAdjustments(
+    existingSessionAdjustments,
+    effectiveVersionKey
+  );
 
   const graded = useMemo(() => {
     if (isMultiVersion && selectedVersionIndex !== null) {
-      return regradeScanForVersion(scan, selectedVersionIndex, overrides);
+      return regradeScanForVersion(
+        scan,
+        selectedVersionIndex,
+        overrides,
+        activeVersionAdjustments
+      );
     }
-    return applyManualOverrides(scan.questions, overrides);
-  }, [scan, isMultiVersion, selectedVersionIndex, overrides]);
+    return applyManualOverrides(scan.questions, overrides, {
+      baseWeights: scan.payload.w,
+      baseBonusIndices: scan.payload.b,
+      versionAdjustments: activeVersionAdjustments,
+    });
+  }, [scan, isMultiVersion, selectedVersionIndex, overrides, activeVersionAdjustments]);
+
+  const hasCustomPoints = useMemo(
+    () =>
+      hasCustomScoringConfig({
+        weights: scan.payload.w,
+        bonusQuestions: scan.payload.b,
+        adjustments: existingSessionAdjustments,
+      }),
+    [scan.payload.w, scan.payload.b, existingSessionAdjustments]
+  );
 
   const safeQuizUrl = useMemo(() => {
     const raw = getPayloadUrlForVersion(scan.payload, selectedVersionIndex);
@@ -244,6 +282,11 @@ export function ResultsView({
 
   const blankCount = useMemo(
     () => graded.questions.filter((q) => q.status === 'blank').length,
+    [graded.questions]
+  );
+
+  const droppedCount = useMemo(
+    () => graded.questions.filter((q) => q.status === 'dropped').length,
     [graded.questions]
   );
 
@@ -305,6 +348,9 @@ export function ResultsView({
         correctCount: graded.correctCount,
         totalCount: graded.totalCount,
         scorePercent: graded.scorePercent,
+        earnedPoints: graded.earnedPoints,
+        baseMaxPoints: graded.baseMaxPoints,
+        bonusMaxPoints: graded.bonusMaxPoints,
         flaggedCount: graded.flaggedCount,
         overrideCount,
         replaceRecordId,
@@ -347,6 +393,8 @@ export function ResultsView({
     await commitSave(resolvedName, action);
   }
 
+  const clampedBarPercent = Math.min(100, Math.max(0, graded.scorePercent));
+
   const scoreTone = isAwaitingVersionChoice
     ? 'text-amber-900 bg-amber-50 border-amber-300'
     : graded.scorePercent >= 80
@@ -364,6 +412,20 @@ export function ResultsView({
         : 'bg-red-600';
 
   function statusBadge(q: QuestionResult) {
+    if (q.status === 'dropped') {
+      return (
+        <span className="rounded-full bg-slate-200 px-2 py-0.5 text-xs font-bold text-slate-600">
+          בוטלה
+        </span>
+      );
+    }
+    if (q.adjustmentMode === 'full_credit') {
+      return (
+        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800">
+          ניקוד מלא
+        </span>
+      );
+    }
     switch (q.status) {
       case 'correct':
         return (
@@ -410,7 +472,9 @@ export function ResultsView({
                 <span className="text-lg font-black leading-none">{graded.scorePercent}</span>
                 <span className="h-4 w-px bg-current opacity-25" />
                 <span dir="ltr" className="text-xs font-extrabold leading-none">
-                  {graded.correctCount} / {graded.totalCount}
+                  {hasCustomPoints
+                    ? `${formatPoints(graded.earnedPoints)} / ${formatPoints(graded.baseMaxPoints)}`
+                    : `${graded.correctCount} / ${graded.totalCount}`}
                 </span>
               </div>
 
@@ -424,6 +488,11 @@ export function ResultsView({
                 <span className="rounded-full bg-slate-100 px-2 py-0.5 text-slate-700">
                   ריק: {blankCount}
                 </span>
+                {droppedCount > 0 && (
+                  <span className="rounded-full bg-slate-200 px-2 py-0.5 text-slate-700">
+                    בוטלו: {droppedCount}
+                  </span>
+                )}
                 {graded.flaggedCount > 0 && (
                   <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900">
                     לבדיקה: {graded.flaggedCount}
@@ -448,7 +517,7 @@ export function ResultsView({
           <div className="h-1 w-full bg-slate-100">
             <div
               className={`h-full transition-all duration-300 ${barColor}`}
-              style={{ width: `${graded.scorePercent}%` }}
+              style={{ width: `${clampedBarPercent}%` }}
             />
           </div>
         </div>
@@ -513,6 +582,13 @@ export function ResultsView({
                   זוהה דף הפוך (180°) ותוקן אוטומטית
                 </span>
               )}
+              {activeAdjustmentsCount > 0 && !isAwaitingVersionChoice && (
+                <span className="rounded-lg bg-indigo-100 px-2 py-0.5 text-xs font-bold text-indigo-800">
+                  {activeAdjustmentsCount === 1
+                    ? 'חלה התאמת שאלה אחת מהסשן'
+                    : `חלות ${activeAdjustmentsCount} התאמות שאלה מהסשן`}
+                </span>
+              )}
             </div>
 
             {/* Compact 1-tap version switcher for multi-version quizzes */}
@@ -556,6 +632,11 @@ export function ResultsView({
                   <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
                     ריק: {blankCount}
                   </span>
+                  {droppedCount > 0 && (
+                    <span className="rounded-full bg-slate-200 px-2.5 py-1 text-slate-700">
+                      בוטלו: {droppedCount}
+                    </span>
+                  )}
                   {graded.flaggedCount > 0 && (
                     <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-900">
                       לבדיקה ידנית: {graded.flaggedCount}
@@ -588,12 +669,26 @@ export function ResultsView({
                   <div className="mt-1 text-[11px] font-bold opacity-80">ציון</div>
                 </div>
                 <div className="h-10 w-px bg-current opacity-20" />
-                <div className="text-center">
-                  <div dir="ltr" className="text-xl font-extrabold leading-none">
-                    {graded.correctCount} / {graded.totalCount}
+                {hasCustomPoints ? (
+                  <div className="text-center">
+                    <div dir="ltr" className="text-xl font-extrabold leading-none">
+                      {formatPoints(graded.earnedPoints)} / {formatPoints(graded.baseMaxPoints)}
+                    </div>
+                    <div className="mt-1 text-[11px] font-bold opacity-80">
+                      נקודות
+                      {graded.bonusMaxPoints > 0
+                        ? ` (+${formatPoints(graded.bonusMaxPoints)} בונוס)`
+                        : ''}
+                    </div>
                   </div>
-                  <div className="mt-1 text-[11px] font-bold opacity-80">תשובות נכונות</div>
-                </div>
+                ) : (
+                  <div className="text-center">
+                    <div dir="ltr" className="text-xl font-extrabold leading-none">
+                      {graded.correctCount} / {graded.totalCount}
+                    </div>
+                    <div className="mt-1 text-[11px] font-bold opacity-80">תשובות נכונות</div>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -603,7 +698,7 @@ export function ResultsView({
         <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
           <div
             className={`h-full rounded-full transition-all duration-300 ${barColor}`}
-            style={{ width: `${isAwaitingVersionChoice ? 0 : graded.scorePercent}%` }}
+            style={{ width: `${isAwaitingVersionChoice ? 0 : clampedBarPercent}%` }}
           />
         </div>
 
@@ -876,6 +971,11 @@ export function ResultsView({
             {graded.questions.map((q) => {
               const isOverridden = Object.prototype.hasOwnProperty.call(overrides, q.questionIndex);
               const isHighlighted = highlightedQ === q.questionIndex;
+              const acceptedOpts =
+                q.acceptedOptions && q.acceptedOptions.length > 0
+                  ? q.acceptedOptions
+                  : [q.correctOption];
+              const keyLabel = acceptedOpts.map((opt) => optionIndexToHebrew(opt)).join(' / ');
 
               return (
                 <div
@@ -886,19 +986,29 @@ export function ResultsView({
                       ? 'border-blue-400 bg-blue-50/50'
                       : q.needsReview
                         ? 'border-amber-300 bg-amber-50/50'
-                        : 'border-slate-200 bg-white'
+                        : q.status === 'dropped'
+                          ? 'border-slate-200 bg-slate-50/80 opacity-80'
+                          : 'border-slate-200 bg-white'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="w-7 text-sm font-extrabold text-slate-700">
                       {q.questionNumber}.
                     </span>
                     {statusBadge(q)}
+                    {hasCustomPoints && q.weight !== undefined && (
+                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
+                        {formatPoints(q.weight)} נק׳
+                      </span>
+                    )}
+                    {q.isBonus && (
+                      <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[11px] font-bold text-indigo-800">
+                        בונוס
+                      </span>
+                    )}
                     <span className="text-xs text-slate-500">
                       מפתח:{' '}
-                      <strong className="text-slate-800">
-                        {optionIndexToHebrew(q.correctOption)}
-                      </strong>
+                      <strong className="text-slate-800">{keyLabel}</strong>
                     </span>
                     {isOverridden && (
                       <button
@@ -917,7 +1027,7 @@ export function ResultsView({
                   <div className="flex items-center gap-1">
                     {OPTION_INDICES.map((optIdx) => {
                       const isSelected = q.detectedOption === optIdx;
-                      const isCorrectOpt = q.correctOption === optIdx;
+                      const isCorrectOpt = acceptedOpts.includes(optIdx);
                       let btnStyle = 'bg-slate-100 text-slate-700 hover:bg-slate-200';
                       if (isSelected && q.status === 'correct') {
                         btnStyle = 'bg-emerald-600 text-white';
@@ -925,7 +1035,9 @@ export function ResultsView({
                         btnStyle = 'bg-red-600 text-white';
                       } else if (isSelected && q.status === 'uncertain') {
                         btnStyle = 'bg-amber-500 text-white';
-                      } else if (isCorrectOpt) {
+                      } else if (isSelected && q.status === 'dropped') {
+                        btnStyle = 'bg-slate-500 text-white';
+                      } else if (isCorrectOpt && q.status !== 'dropped') {
                         btnStyle =
                           'border border-emerald-400 bg-emerald-50 text-emerald-800 hover:bg-emerald-100';
                       }

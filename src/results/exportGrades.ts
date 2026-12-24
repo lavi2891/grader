@@ -1,7 +1,13 @@
 import { getVersionLabel } from '../shared/qrCodec';
+import { formatPoints, hasCustomScoringConfig } from '../shared/scoring';
 import { HEBREW_OPTIONS, type OptionIndex, type QuizSession, type StoredScanRecord } from '../shared/types';
 
 export const UTF8_BOM = '\uFEFF';
+
+type ExportSessionShape = Pick<
+  QuizSession,
+  'answerKey' | 'answerKeys' | 'questionWeights' | 'bonusQuestions' | 'questionAdjustments'
+>;
 
 function formatAnswerCell(ans: OptionIndex | null | undefined): string {
   if (ans === 0 || ans === 1 || ans === 2 || ans === 3) {
@@ -20,6 +26,14 @@ function formatVersionCell(rec: StoredScanRecord): string {
 
 function isMultiVersionSession(session: Pick<QuizSession, 'answerKeys'>): boolean {
   return Boolean(session.answerKeys && session.answerKeys.length > 1);
+}
+
+function hasCustomPointsColumns(session: ExportSessionShape): boolean {
+  return hasCustomScoringConfig({
+    weights: session.questionWeights,
+    bonusQuestions: session.bonusQuestions,
+    adjustments: session.questionAdjustments,
+  });
 }
 
 function formatScanTimestamp(epochMs: number): string {
@@ -61,18 +75,21 @@ function sanitizeTsvCell(raw: string | number): string {
 /**
  * Builds an Excel-ready CSV string with a leading UTF-8 BOM (`\uFEFF`) so Microsoft Excel
  * displays Hebrew student names and option letters cleanly without mojibake.
- * Includes a "טור" column ONLY for multi-version sessions (100% backward compatible for single-version).
+ * - Includes "טור" column ONLY for multi-version sessions.
+ * - Includes "נקודות" and "מקסימום בסיס" columns ONLY when custom weights or bonus are active.
  */
 export function buildExcelCsv(
-  session: Pick<QuizSession, 'answerKey' | 'answerKeys'>,
+  session: ExportSessionShape,
   records: readonly StoredScanRecord[]
 ): string {
   const questionCount = session.answerKey.length;
   const multi = isMultiVersionSession(session);
+  const withPoints = hasCustomPointsColumns(session);
   const header = [
     'שם תלמיד/ה',
     ...(multi ? ['טור'] : []),
     'ציון',
+    ...(withPoints ? ['נקודות', 'מקסימום בסיס'] : []),
     'תשובות נכונות',
     'סה״כ שאלות',
     'זמן סריקה',
@@ -86,6 +103,12 @@ export function buildExcelCsv(
       rec.studentName,
       ...(multi ? [formatVersionCell(rec)] : []),
       rec.scorePercent,
+      ...(withPoints
+        ? [
+            formatPoints(rec.earnedPoints ?? rec.correctCount),
+            formatPoints(rec.baseMaxPoints ?? rec.totalCount),
+          ]
+        : []),
       rec.correctCount,
       rec.totalCount,
       formatScanTimestamp(rec.scannedAt),
@@ -102,18 +125,21 @@ export function buildExcelCsv(
 /**
  * Builds a clean tab-separated (TSV) table for instant clipboard paste into
  * Microsoft Excel, Google Sheets, or Mashov.
- * Includes a "טור" column ONLY for multi-version sessions.
+ * - Includes "טור" column ONLY for multi-version sessions.
+ * - Includes "נקודות" and "מקסימום בסיס" columns ONLY when custom weights or bonus are active.
  */
 export function buildClipboardTsv(
-  session: Pick<QuizSession, 'answerKey' | 'answerKeys'>,
+  session: ExportSessionShape,
   records: readonly StoredScanRecord[]
 ): string {
   const questionCount = session.answerKey.length;
   const multi = isMultiVersionSession(session);
+  const withPoints = hasCustomPointsColumns(session);
   const header = [
     'שם תלמיד/ה',
     ...(multi ? ['טור'] : []),
     'ציון',
+    ...(withPoints ? ['נקודות', 'מקסימום בסיס'] : []),
     'תשובות נכונות',
     'סה״כ שאלות',
     ...Array.from({ length: questionCount }, (_, idx) => `ש${idx + 1}`),
@@ -126,6 +152,12 @@ export function buildClipboardTsv(
       rec.studentName,
       ...(multi ? [formatVersionCell(rec)] : []),
       rec.scorePercent,
+      ...(withPoints
+        ? [
+            formatPoints(rec.earnedPoints ?? rec.correctCount),
+            formatPoints(rec.baseMaxPoints ?? rec.totalCount),
+          ]
+        : []),
       rec.correctCount,
       rec.totalCount,
     ];
@@ -139,7 +171,7 @@ export function buildClipboardTsv(
 }
 
 export function downloadExcelCsv(
-  session: Pick<QuizSession, 'title' | 'version' | 'answerKey' | 'answerKeys'>,
+  session: Pick<QuizSession, 'title' | 'version'> & ExportSessionShape,
   records: readonly StoredScanRecord[]
 ): void {
   const csv = buildExcelCsv(session, records);

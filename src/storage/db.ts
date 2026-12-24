@@ -4,17 +4,21 @@ import {
   isMultiVersionPayload,
   sanitizeExternalUrl,
 } from '../shared/qrCodec';
+import { areAllWeightsOne, pruneSessionAdjustments } from '../shared/scoring';
 import type {
   ClassRoster,
   OptionIndex,
   QrPayload,
+  QuestionAdjustment,
   QuestionStatus,
   QuizSession,
+  SessionQuestionAdjustments,
   StoredScanRecord,
 } from '../shared/types';
 import {
   computeQuizSignature,
   getSessionKeyForVersion,
+  getSessionVersionAdjustments,
   normalizeStudentName,
   recomputeScanGrading,
 } from './signature';
@@ -50,6 +54,9 @@ export interface SaveScanInput {
   correctCount: number;
   totalCount: number;
   scorePercent: number;
+  earnedPoints?: number;
+  baseMaxPoints?: number;
+  bonusMaxPoints?: number;
   flaggedCount: number;
   overrideCount: number;
   /** If provided, replaces an existing scan record in-place instead of inserting a duplicate row */
@@ -73,6 +80,10 @@ export interface GraderStore {
   findDuplicateScans(sessionSignature: string, studentName: string): Promise<StoredScanRecord[]>;
   saveScan(input: SaveScanInput): Promise<{ session: QuizSession; record: StoredScanRecord }>;
   updateScanRecord(id: string, patch: UpdateScanPatch): Promise<StoredScanRecord>;
+  updateSessionAdjustments(
+    signature: string,
+    adjustments: SessionQuestionAdjustments | undefined
+  ): Promise<{ session: QuizSession; records: StoredScanRecord[] }>;
   deleteScanRecord(id: string): Promise<void>;
   deleteSession(signature: string): Promise<void>;
 }
@@ -84,12 +95,62 @@ function generateId(): string {
   return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function cloneAdjustments(
+  adjustments: SessionQuestionAdjustments | undefined
+): SessionQuestionAdjustments | undefined {
+  if (!adjustments) return undefined;
+  const copy: SessionQuestionAdjustments = {};
+  for (const [vKey, qMap] of Object.entries(adjustments)) {
+    if (!qMap) continue;
+    const nextMap: Record<number, QuestionAdjustment> = {};
+    for (const [qKey, adj] of Object.entries(qMap)) {
+      if (!adj) continue;
+      nextMap[Number(qKey)] = {
+        ...adj,
+        acceptedOptions: adj.acceptedOptions ? [...adj.acceptedOptions] : undefined,
+      };
+    }
+    copy[Number(vKey) as OptionIndex] = nextMap;
+  }
+  return copy;
+}
+
+function cloneSession(session: QuizSession): QuizSession {
+  return {
+    ...session,
+    answerKeys: session.answerKeys ? [...session.answerKeys] : undefined,
+    quizUrls: session.quizUrls ? [...session.quizUrls] : undefined,
+    questionWeights: session.questionWeights ? [...session.questionWeights] : undefined,
+    bonusQuestions: session.bonusQuestions ? [...session.bonusQuestions] : undefined,
+    questionAdjustments: cloneAdjustments(session.questionAdjustments),
+  };
+}
+
+function cloneRecord(record: StoredScanRecord): StoredScanRecord {
+  return {
+    ...record,
+    answers: [...record.answers],
+    statuses: [...record.statuses],
+  };
+}
+
 function buildSessionFromPayload(
   signature: string,
   payload: QrPayload,
   existingSession: QuizSession | undefined,
   now: number
 ): QuizSession {
+  const payloadWeights =
+    Array.isArray(payload.w) && payload.w.length > 0 && !areAllWeightsOne(payload.w)
+      ? [...payload.w]
+      : undefined;
+  const payloadBonus =
+    Array.isArray(payload.b) && payload.b.length > 0 ? [...payload.b] : undefined;
+
+  const questionWeights = payloadWeights ?? existingSession?.questionWeights;
+  const bonusQuestions = payloadBonus ?? existingSession?.bonusQuestions;
+  const questionAdjustments = existingSession?.questionAdjustments;
+
   if (isMultiVersionPayload(payload)) {
     const answerKeys = payload.ks!.map((k) => k.trim());
     let quizUrls: string[] | undefined;
@@ -112,6 +173,9 @@ function buildSessionFromPayload(
       answerKey: answerKeys[0]!,
       answerKeys,
       quizUrls: quizUrls ?? existingSession?.quizUrls,
+      ...(questionWeights ? { questionWeights } : {}),
+      ...(bonusQuestions ? { bonusQuestions } : {}),
+      ...(questionAdjustments ? { questionAdjustments } : {}),
       createdAt: existingSession?.createdAt ?? now,
       updatedAt: now,
     };
@@ -124,6 +188,9 @@ function buildSessionFromPayload(
     version: (payload.v ?? '').trim(),
     answerKey: (payload.k ?? '').trim(),
     quizUrl: safeUrl ?? existingSession?.quizUrl,
+    ...(questionWeights ? { questionWeights } : {}),
+    ...(bonusQuestions ? { bonusQuestions } : {}),
+    ...(questionAdjustments ? { questionAdjustments } : {}),
     createdAt: existingSession?.createdAt ?? now,
     updatedAt: now,
   };
@@ -147,6 +214,9 @@ function buildStoredRecord(
     correctCount: input.correctCount,
     totalCount: input.totalCount,
     scorePercent: input.scorePercent,
+    ...(input.earnedPoints !== undefined ? { earnedPoints: input.earnedPoints } : {}),
+    ...(input.baseMaxPoints !== undefined ? { baseMaxPoints: input.baseMaxPoints } : {}),
+    ...(input.bonusMaxPoints !== undefined ? { bonusMaxPoints: input.bonusMaxPoints } : {}),
     flaggedCount: input.flaggedCount,
     overrideCount: input.overrideCount,
     scannedAt: existingRecord?.scannedAt ?? now,
@@ -161,6 +231,41 @@ function buildStoredRecord(
   }
 
   return record;
+}
+
+function recalculateRecordForSession(
+  existing: StoredScanRecord,
+  session: QuizSession,
+  now: number
+): StoredScanRecord {
+  const key = getSessionKeyForVersion(session, existing.detectedVersionIndex);
+  const uncertainIndices = new Set<number>();
+  for (let i = 0; i < existing.statuses.length; i++) {
+    if (existing.statuses[i] === 'uncertain') {
+      uncertainIndices.add(i);
+    }
+  }
+
+  const graded = recomputeScanGrading(key, existing.answers, {
+    baseWeights: session.questionWeights,
+    baseBonusIndices: session.bonusQuestions,
+    versionAdjustments: getSessionVersionAdjustments(session, existing.detectedVersionIndex),
+    uncertainIndices: uncertainIndices.size > 0 ? uncertainIndices : undefined,
+  });
+
+  return {
+    ...existing,
+    answers: graded.answers,
+    statuses: graded.statuses,
+    correctCount: graded.correctCount,
+    totalCount: graded.totalCount,
+    scorePercent: graded.scorePercent,
+    earnedPoints: graded.earnedPoints,
+    baseMaxPoints: graded.baseMaxPoints,
+    bonusMaxPoints: graded.bonusMaxPoints,
+    flaggedCount: graded.flaggedCount,
+    updatedAt: now,
+  };
 }
 
 function applyScanRecordPatch(
@@ -196,7 +301,11 @@ function applyScanRecordPatch(
 
   if ((patch.answers !== undefined || patch.detectedVersionIndex !== undefined) && session) {
     const key = getSessionKeyForVersion(session, nextVersionIndex);
-    const graded = recomputeScanGrading(key, patch.answers ?? existing.answers);
+    const graded = recomputeScanGrading(key, patch.answers ?? existing.answers, {
+      baseWeights: session.questionWeights,
+      baseBonusIndices: session.bonusQuestions,
+      versionAdjustments: getSessionVersionAdjustments(session, nextVersionIndex),
+    });
     updated = {
       ...updated,
       answers: graded.answers,
@@ -204,6 +313,9 @@ function applyScanRecordPatch(
       correctCount: graded.correctCount,
       totalCount: graded.totalCount,
       scorePercent: graded.scorePercent,
+      earnedPoints: graded.earnedPoints,
+      baseMaxPoints: graded.baseMaxPoints,
+      bonusMaxPoints: graded.bonusMaxPoints,
       flaggedCount: 0,
     };
   }
@@ -455,6 +567,56 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       return updated;
     },
 
+    async updateSessionAdjustments(
+      signature: string,
+      adjustments: SessionQuestionAdjustments | undefined
+    ): Promise<{ session: QuizSession; records: StoredScanRecord[] }> {
+      const db = await getDb();
+      const tx = db.transaction([STORE_SESSIONS, STORE_SCANS], 'readwrite');
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const scanStore = tx.objectStore(STORE_SCANS);
+
+      const existingSession = (await idbRequest(sessionStore.get(signature))) as
+        | QuizSession
+        | undefined;
+      if (!existingSession) {
+        throw new Error('סשן המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const answerKeys = existingSession.answerKeys ?? [existingSession.answerKey];
+      const pruned = pruneSessionAdjustments(
+        answerKeys,
+        adjustments,
+        existingSession.questionWeights,
+        existingSession.bonusQuestions
+      );
+
+      const updatedSession: QuizSession = {
+        ...existingSession,
+        updatedAt: now,
+      };
+      if (pruned) {
+        updatedSession.questionAdjustments = pruned;
+      } else {
+        delete updatedSession.questionAdjustments;
+      }
+      sessionStore.put(updatedSession);
+
+      const idx = scanStore.index('by_session');
+      const existingScans = (await idbRequest(idx.getAll(signature))) as StoredScanRecord[];
+      const recalculated = existingScans
+        .map((rec) => {
+          const next = recalculateRecordForSession(rec, updatedSession, now);
+          scanStore.put(next);
+          return next;
+        })
+        .sort((a, b) => a.scannedAt - b.scannedAt);
+
+      await idbTransactionDone(tx);
+      return { session: updatedSession, records: recalculated };
+    },
+
     async deleteScanRecord(id: string): Promise<void> {
       const db = await getDb();
       const tx = db.transaction([STORE_SESSIONS, STORE_SCANS], 'readwrite');
@@ -533,18 +695,21 @@ export function createMemoryStore(): GraderStore {
     },
 
     async listSessions(): Promise<SessionSummary[]> {
-      return buildSessionSummaries([...sessions.values()], [...scans.values()]);
+      return buildSessionSummaries(
+        [...sessions.values()].map(cloneSession),
+        [...scans.values()].map(cloneRecord)
+      );
     },
 
     async getSession(signature: string): Promise<QuizSession | null> {
       const found = sessions.get(signature);
-      return found ? { ...found } : null;
+      return found ? cloneSession(found) : null;
     },
 
     async listScansForSession(sessionSignature: string): Promise<StoredScanRecord[]> {
       return [...scans.values()]
         .filter((s) => s.sessionSignature === sessionSignature)
-        .map((s) => ({ ...s, answers: [...s.answers], statuses: [...s.statuses] }))
+        .map(cloneRecord)
         .sort((a, b) => a.scannedAt - b.scannedAt);
     },
 
@@ -558,7 +723,7 @@ export function createMemoryStore(): GraderStore {
         .filter(
           (s) => s.sessionSignature === sessionSignature && s.normalizedStudentName === norm
         )
-        .map((s) => ({ ...s, answers: [...s.answers], statuses: [...s.statuses] }))
+        .map(cloneRecord)
         .sort((a, b) => b.updatedAt - a.updatedAt);
     },
 
@@ -577,12 +742,8 @@ export function createMemoryStore(): GraderStore {
       scans.set(record.id, record);
 
       return {
-        session: {
-          ...session,
-          answerKeys: session.answerKeys ? [...session.answerKeys] : undefined,
-          quizUrls: session.quizUrls ? [...session.quizUrls] : undefined,
-        },
-        record: { ...record, answers: [...record.answers], statuses: [...record.statuses] },
+        session: cloneSession(session),
+        record: cloneRecord(record),
       };
     },
 
@@ -597,7 +758,52 @@ export function createMemoryStore(): GraderStore {
       if (session) {
         sessions.set(session.signature, { ...session, updatedAt: now });
       }
-      return { ...updated, answers: [...updated.answers], statuses: [...updated.statuses] };
+      return cloneRecord(updated);
+    },
+
+    async updateSessionAdjustments(
+      signature: string,
+      adjustments: SessionQuestionAdjustments | undefined
+    ): Promise<{ session: QuizSession; records: StoredScanRecord[] }> {
+      const existingSession = sessions.get(signature);
+      if (!existingSession) {
+        throw new Error('סשן המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const answerKeys = existingSession.answerKeys ?? [existingSession.answerKey];
+      const pruned = pruneSessionAdjustments(
+        answerKeys,
+        adjustments,
+        existingSession.questionWeights,
+        existingSession.bonusQuestions
+      );
+
+      const updatedSession: QuizSession = {
+        ...existingSession,
+        updatedAt: now,
+      };
+      if (pruned) {
+        updatedSession.questionAdjustments = pruned;
+      } else {
+        delete updatedSession.questionAdjustments;
+      }
+      sessions.set(signature, updatedSession);
+
+      const recalculated: StoredScanRecord[] = [];
+      for (const [id, rec] of scans.entries()) {
+        if (rec.sessionSignature === signature) {
+          const next = recalculateRecordForSession(rec, updatedSession, now);
+          scans.set(id, next);
+          recalculated.push(cloneRecord(next));
+        }
+      }
+      recalculated.sort((a, b) => a.scannedAt - b.scannedAt);
+
+      return {
+        session: cloneSession(updatedSession),
+        records: recalculated,
+      };
     },
 
     async deleteScanRecord(id: string): Promise<void> {

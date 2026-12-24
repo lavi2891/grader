@@ -223,4 +223,127 @@ describe('GraderStore (rosters, sessions, scans, duplicate guard)', () => {
     expect(updatedB.correctCount).toBe(1); // only Q3 ('1') matches '1111'
     expect(updatedB.scorePercent).toBe(25);
   });
+
+  it('persists retroactive question adjustments and immediately recalculates all scanned students across versions', async () => {
+    const store = createMemoryStore();
+    // Weighted + bonus single-version quiz: Q1..Q3 = 20, 30, 50 (baseMax=100), Q4 = 10 bonus
+    const weightedPayload = {
+      t: 'מבחן בפיזיקה',
+      v: 'טור א',
+      k: '0123',
+      w: [20, 30, 50, 10],
+      b: [3],
+    };
+
+    // Equal-weight signature vs weighted signature remain distinct; equal-weight stays unchanged
+    expect(computeQuizSignature({ t: 'מבחן בפיזיקה', v: 'טור א', k: '0123' })).toBe(
+      JSON.stringify(['מבחן בפיזיקה', 'טור א', '0123'])
+    );
+    expect(computeQuizSignature(weightedPayload)).not.toBe(
+      computeQuizSignature({ t: 'מבחן בפיזיקה', v: 'טור א', k: '0123' })
+    );
+
+    const s1 = await store.saveScan({
+      payload: weightedPayload,
+      studentName: 'אבי',
+      fromQrStudent: false,
+      answers: [0, 2, 2, 3], // Q1 ok (20), Q2 wrong (marked ג=2), Q3 ok (50), Q4 bonus ok (10) -> 80/100
+      statuses: ['correct', 'wrong', 'correct', 'correct'],
+      correctCount: 3,
+      totalCount: 4,
+      scorePercent: 80,
+      earnedPoints: 80,
+      baseMaxPoints: 100,
+      bonusMaxPoints: 10,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    const s2 = await store.saveScan({
+      payload: weightedPayload,
+      studentName: 'דנה',
+      fromQrStudent: false,
+      answers: [0, 1, null, 3], // Q1 ok (20), Q2 ok (30), Q3 blank (0), Q4 bonus ok (10) -> 60/100
+      statuses: ['correct', 'correct', 'blank', 'correct'],
+      correctCount: 3,
+      totalCount: 4,
+      scorePercent: 60,
+      earnedPoints: 60,
+      baseMaxPoints: 100,
+      bonusMaxPoints: 10,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    const sig = s1.session.signature;
+    expect(s1.session.questionWeights).toEqual([20, 30, 50, 10]);
+    expect(s1.session.bonusQuestions).toEqual([3]);
+
+    // 1. Accept both ב(1) and ג(2) on Q2 + give full credit on Q3
+    // Now baseMax=100, bonusMax=10.
+    // אבי: Q1(20) + Q2(30 via multi-answer ג) + Q3(50 via full_credit) + Q4(10 bonus) = 110 / 100 -> 110%
+    // דנה: Q1(20) + Q2(30) + Q3(50 via full_credit even though blank!) + Q4(10 bonus) = 110 / 100 -> 110%
+    const adj1 = await store.updateSessionAdjustments(sig, {
+      0: {
+        1: { mode: 'normal', acceptedOptions: [1, 2] },
+        2: { mode: 'full_credit' },
+      },
+    });
+    expect(adj1.records).toHaveLength(2);
+    const avi1 = adj1.records.find((r) => r.id === s1.record.id)!;
+    const dana1 = adj1.records.find((r) => r.id === s2.record.id)!;
+    expect(avi1.scorePercent).toBe(110);
+    expect(avi1.earnedPoints).toBe(110);
+    expect(avi1.baseMaxPoints).toBe(100);
+    expect(dana1.scorePercent).toBe(110);
+    expect(dana1.statuses[2]).toBe('correct');
+
+    // 2. Drop Q3 instead (baseMax becomes Q1=20 + Q2=30 = 50; bonus=10)
+    // אבי: Q1(20) + Q2(30) + Q4(10) = 60 / 50 -> 120%, totalCount=3
+    // דנה: Q1(20) + Q2(30) + Q4(10) = 60 / 50 -> 120%, statuses[2]='dropped'
+    const adj2 = await store.updateSessionAdjustments(sig, {
+      0: {
+        1: { mode: 'normal', acceptedOptions: [1, 2] },
+        2: { mode: 'dropped' },
+      },
+    });
+    const dana2 = adj2.records.find((r) => r.id === s2.record.id)!;
+    expect(dana2.statuses[2]).toBe('dropped');
+    expect(dana2.totalCount).toBe(3);
+    expect(dana2.baseMaxPoints).toBe(50);
+    expect(dana2.earnedPoints).toBe(60);
+    expect(dana2.scorePercent).toBe(120);
+
+    // 3. Scanning a new student preserves existing session adjustments!
+    const s3 = await store.saveScan({
+      payload: weightedPayload,
+      studentName: 'גיל',
+      fromQrStudent: false,
+      answers: [0, 2, 0, null],
+      statuses: ['correct', 'correct', 'dropped', 'blank'],
+      correctCount: 2,
+      totalCount: 3,
+      scorePercent: 100,
+      earnedPoints: 50,
+      baseMaxPoints: 50,
+      bonusMaxPoints: 10,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(s3.session.questionAdjustments).toEqual({
+      0: {
+        1: { mode: 'normal', acceptedOptions: [1, 2] },
+        2: { mode: 'dropped' },
+      },
+    });
+
+    // 4. Resetting all adjustments restores original QR weighted+bonus grading for all 3 students
+    const reset = await store.updateSessionAdjustments(sig, undefined);
+    expect(reset.session.questionAdjustments).toBeUndefined();
+    const aviReset = reset.records.find((r) => r.id === s1.record.id)!;
+    const danaReset = reset.records.find((r) => r.id === s2.record.id)!;
+    expect(aviReset.scorePercent).toBe(80);
+    expect(danaReset.scorePercent).toBe(60);
+    expect(danaReset.statuses[2]).toBe('blank');
+  });
 });
