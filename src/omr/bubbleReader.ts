@@ -1,0 +1,218 @@
+import { compactKeyToAnswers } from '../shared/answerKey';
+import { SHEET_LAYOUT, getBubbleWarpPx } from '../shared/sheetLayout';
+import type {
+  BubbleScore,
+  ManualReviewReason,
+  OptionIndex,
+  QuestionResult,
+  QuestionStatus,
+} from '../shared/types';
+import type { OpenCv } from './opencvLoader';
+
+export const OMR_THRESHOLDS = {
+  /** Clearly inked bubble (solid pen/pencil typically scores 0.55..0.95) */
+  fillThreshold: 0.44,
+  /** Noticeable ink/smudge threshold (below this = clean blank bubble) */
+  lowThreshold: 0.16,
+  /** Second bubble above this alongside a filled bubble => multiple marks */
+  multiMarkThreshold: 0.28,
+  /** Minimum fillScore separation between top-1 and top-2 for confident decision */
+  marginThreshold: 0.15,
+} as const;
+
+const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function sampleSingleBubble(
+  grayData: Uint8Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  optionIndex: OptionIndex
+): BubbleScore {
+  const r = SHEET_LAYOUT.bubbleRadiusWarpPx;
+  const rInner = r * SHEET_LAYOUT.innerSampleRatio;
+  const rInnerSq = rInner * rInner;
+
+  const rBgIn = r * SHEET_LAYOUT.bgRingInnerRatio;
+  const rBgOut = r * SHEET_LAYOUT.bgRingOuterRatio;
+  const rBgInSq = rBgIn * rBgIn;
+  const rBgOutSq = rBgOut * rBgOut;
+
+  // 1. Sample local white-paper annulus around bubble to normalize uneven lighting/shadows
+  const bx0 = Math.max(0, Math.floor(cx - rBgOut));
+  const bx1 = Math.min(width - 1, Math.ceil(cx + rBgOut));
+  const by0 = Math.max(0, Math.floor(cy - rBgOut));
+  const by1 = Math.min(height - 1, Math.ceil(cy + rBgOut));
+
+  const bgSamples: number[] = [];
+  for (let y = by0; y <= by1; y += 2) {
+    const dy = y - cy;
+    const dySq = dy * dy;
+    const rowOff = y * width;
+    for (let x = bx0; x <= bx1; x += 2) {
+      const dx = x - cx;
+      const distSq = dx * dx + dySq;
+      if (distSq >= rBgInSq && distSq <= rBgOutSq) {
+        bgSamples.push(grayData[rowOff + x]!);
+      }
+    }
+  }
+
+  let bgMean = 240;
+  if (bgSamples.length > 0) {
+    bgSamples.sort((a, b) => a - b);
+    // 75th percentile ignores any stray ink or nearby printed text touching one side of the ring
+    bgMean = bgSamples[Math.floor(bgSamples.length * 0.75)]!;
+  }
+
+  // 2. Sample strictly inside the pure #FFFFFF bubble interior (excluding #888888 border ring)
+  const ix0 = Math.max(0, Math.floor(cx - rInner));
+  const ix1 = Math.min(width - 1, Math.ceil(cx + rInner));
+  const iy0 = Math.max(0, Math.floor(cy - rInner));
+  const iy1 = Math.min(height - 1, Math.ceil(cy + rInner));
+
+  const darkCutoff = bgMean - Math.max(28, bgMean * 0.22);
+  let innerSum = 0;
+  let innerCount = 0;
+  let darkCount = 0;
+
+  for (let y = iy0; y <= iy1; y++) {
+    const dy = y - cy;
+    const dySq = dy * dy;
+    const rowOff = y * width;
+    for (let x = ix0; x <= ix1; x++) {
+      const dx = x - cx;
+      if (dx * dx + dySq <= rInnerSq) {
+        const val = grayData[rowOff + x]!;
+        innerSum += val;
+        innerCount++;
+        if (val < darkCutoff) {
+          darkCount++;
+        }
+      }
+    }
+  }
+
+  const innerMean = innerCount > 0 ? innerSum / innerCount : bgMean;
+  const darkFraction = innerCount > 0 ? darkCount / innerCount : 0;
+  const normalizedDarkness = clamp01((bgMean - innerMean) / Math.max(bgMean, 45));
+  const fillScore = clamp01(0.55 * darkFraction + 0.45 * normalizedDarkness);
+
+  return {
+    optionIndex,
+    fillScore,
+    innerMean,
+    bgMean,
+    darkFraction,
+  };
+}
+
+function classifyQuestion(
+  questionIndex: number,
+  correctOption: OptionIndex,
+  scores: [BubbleScore, BubbleScore, BubbleScore, BubbleScore]
+): QuestionResult {
+  const questionNumber = questionIndex + 1;
+  const sorted = [...scores].sort((a, b) => b.fillScore - a.fillScore);
+  const top1 = sorted[0]!;
+  const top2 = sorted[1]!;
+
+  let detectedOption: OptionIndex | null = null;
+  let status: QuestionStatus;
+  let needsReview = false;
+  let reviewReason: ManualReviewReason | undefined;
+  let reviewMessageHe: string | undefined;
+
+  if (top1.fillScore < OMR_THRESHOLDS.lowThreshold) {
+    // Cleanly unanswered
+    detectedOption = null;
+    status = 'blank';
+  } else if (
+    top1.fillScore >= OMR_THRESHOLDS.fillThreshold &&
+    top2.fillScore >= OMR_THRESHOLDS.multiMarkThreshold
+  ) {
+    // Multiple bubbles marked
+    detectedOption = null;
+    status = 'uncertain';
+    needsReview = true;
+    reviewReason = 'multiple_marks';
+    reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — זוהה סימון כפול`;
+  } else if (top1.fillScore < OMR_THRESHOLDS.fillThreshold) {
+    // Faint / partial fill or erasure smudge
+    detectedOption = top1.optionIndex;
+    status = 'uncertain';
+    needsReview = true;
+    reviewReason = 'faint_mark';
+    reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — סימון חלש או חלקי`;
+  } else if (top1.fillScore - top2.fillScore < OMR_THRESHOLDS.marginThreshold) {
+    // Ambiguous separation between top 2 bubbles
+    detectedOption = top1.optionIndex;
+    status = 'uncertain';
+    needsReview = true;
+    reviewReason = 'ambiguous_mark';
+    reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — הפרש נמוך בין שתי תשובות`;
+  } else {
+    // Confident single answer
+    detectedOption = top1.optionIndex;
+    status = detectedOption === correctOption ? 'correct' : 'wrong';
+  }
+
+  return {
+    questionNumber,
+    questionIndex,
+    correctOption,
+    detectedOption,
+    status,
+    needsReview,
+    reviewReason,
+    reviewMessageHe,
+    bubbleScores: scores,
+  };
+}
+
+/**
+ * Samples every active question's 4 pure-white bubbles from the oriented canonical warp
+ * using coordinates derived exclusively from SHEET_LAYOUT, and classifies each question.
+ */
+export function readAndGradeBubbles(
+  cv: OpenCv,
+  orientedRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  compactAnswerKey: string
+): QuestionResult[] {
+  const answers = compactKeyToAnswers(compactAnswerKey);
+  const srcRgba = new cv.Mat(height, width, cv.CV_8UC4);
+  const gray = new cv.Mat();
+  const blurred = new cv.Mat();
+
+  try {
+    srcRgba.data.set(orientedRgba);
+    cv.cvtColor(srcRgba, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, blurred, new cv.Size(3, 3), 0);
+
+    const grayBytes = blurred.data;
+    const results: QuestionResult[] = [];
+
+    for (let qIdx = 0; qIdx < answers.length; qIdx++) {
+      const correctOption = answers[qIdx]!;
+      const scores = OPTION_INDICES.map((optIdx) => {
+        const pt = getBubbleWarpPx(qIdx, optIdx);
+        return sampleSingleBubble(grayBytes, width, height, pt.x, pt.y, optIdx);
+      }) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
+
+      results.push(classifyQuestion(qIdx, correctOption, scores));
+    }
+
+    return results;
+  } finally {
+    srcRgba.delete();
+    gray.delete();
+    blurred.delete();
+  }
+}
