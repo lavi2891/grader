@@ -180,6 +180,26 @@ export const SHEET_LAYOUT = {
     y: FIDUCIAL_TL.y + 54,
   },
 
+  // Dedicated inline multi-version selector row ("סמן טור: א ◯ ב ◯ ג ◯ ד ◯")
+  // Sits at yFrame=54.0 mm (yPage=70.0 mm), strictly right of qrCropFrameMm (x<=54 mm)
+  // and cleanly separated from headerBlock (y<=48 mm) and column headers (y=63 mm).
+  versionRow: {
+    maxVersions: 4 as const,
+    yFrameMm: 54.0,
+    yPageMm: FIDUCIAL_TL.y + 54.0, // 70.0 mm
+    /** Bubble X centers in RTL order: [א, ב, ג, ד] (decreasing X from right to left, 20 mm pitch) */
+    optionXFrameMm: [136.0, 116.0, 96.0, 76.0] as readonly [number, number, number, number],
+    optionPitchMm: 20.0,
+    /** Horizontal offset from bubble center to its inline Hebrew letter (to the right of the bubble) */
+    labelOffsetXMm: 6.8,
+    /** Right-aligned RTL start X for "סמן טור:" prompt */
+    promptXFrameMm: 166.0,
+    promptXPageMm: FIDUCIAL_TL.x + 166.0, // 182.0 mm
+    /** Subtle horizontal divider below versionRow (replaces headerDivider on multi-version sheets) */
+    dividerYFrameMm: 59.8,
+    dividerYPageMm: FIDUCIAL_TL.y + 59.8, // 75.8 mm
+  },
+
   // Subtle vertical separator between Column 0 and Column 1
   columnSeparatorFrameMm: { x: 89, y1: 60, y2: 248 },
   columnSeparatorPageMm: {
@@ -233,6 +253,53 @@ function assertQuestionIndex(questionIndex: number): void {
       `questionIndex must be an integer in [0, ${SHEET_LAYOUT.maxQuestions - 1}], got ${questionIndex}`
     );
   }
+}
+
+function assertVersionIndex(versionIndex: number): void {
+  if (
+    !Number.isInteger(versionIndex) ||
+    versionIndex < 0 ||
+    versionIndex >= SHEET_LAYOUT.versionRow.maxVersions
+  ) {
+    throw new RangeError(
+      `versionIndex must be an integer in [0, ${SHEET_LAYOUT.versionRow.maxVersions - 1}], got ${versionIndex}`
+    );
+  }
+}
+
+export function getVersionBubbleFrameMm(versionIndex: OptionIndex): Point2D {
+  assertVersionIndex(versionIndex);
+  return {
+    x: SHEET_LAYOUT.versionRow.optionXFrameMm[versionIndex],
+    y: SHEET_LAYOUT.versionRow.yFrameMm,
+  };
+}
+
+export function getVersionBubbleNorm(versionIndex: OptionIndex): Point2D {
+  return frameMmToNorm(getVersionBubbleFrameMm(versionIndex));
+}
+
+export function getVersionBubblePageMm(versionIndex: OptionIndex): Point2D {
+  return frameMmToPageMm(getVersionBubbleFrameMm(versionIndex));
+}
+
+export function getVersionBubbleWarpPx(versionIndex: OptionIndex): Point2D {
+  return normToWarpPx(getVersionBubbleNorm(versionIndex));
+}
+
+export function getVersionLabelPageMm(versionIndex: OptionIndex): Point2D {
+  const pt = getVersionBubbleFrameMm(versionIndex);
+  return frameMmToPageMm({
+    x: pt.x + SHEET_LAYOUT.versionRow.labelOffsetXMm,
+    y: pt.y,
+  });
+}
+
+export function getVersionPromptPageMm(): Point2D {
+  return {
+    x: SHEET_LAYOUT.versionRow.promptXPageMm,
+    y: SHEET_LAYOUT.versionRow.yPageMm,
+  };
 }
 
 export function getQuestionRowGeometry(questionIndex: number): QuestionRowGeometry {

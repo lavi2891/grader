@@ -92,7 +92,7 @@ export async function gradeAnswerSheetImage(input: RawRgbaImage): Promise<ScanRe
     qr.orientedRgba,
     warped.width,
     warped.height,
-    qr.payload.k
+    qr.payload.k ?? qr.payload.ks?.[0] ?? ''
   );
 
   const summary = applyManualOverrides(questions, {});

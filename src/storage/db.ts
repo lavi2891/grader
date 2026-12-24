@@ -282,8 +282,8 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       const session: QuizSession = {
         signature,
         title: input.payload.t.trim(),
-        version: input.payload.v.trim(),
-        answerKey: input.payload.k.trim(),
+        version: (input.payload.v ?? '').trim(),
+        answerKey: (input.payload.k ?? input.payload.ks?.[0] ?? '').trim(),
         quizUrl: safeUrl ?? existingSession?.quizUrl,
         createdAt: existingSession?.createdAt ?? now,
         updatedAt: now,
@@ -488,8 +488,8 @@ export function createMemoryStore(): GraderStore {
       const session: QuizSession = {
         signature,
         title: input.payload.t.trim(),
-        version: input.payload.v.trim(),
-        answerKey: input.payload.k.trim(),
+        version: (input.payload.v ?? '').trim(),
+        answerKey: (input.payload.k ?? input.payload.ks?.[0] ?? '').trim(),
         quizUrl: safeUrl ?? existingSession?.quizUrl,
         createdAt: existingSession?.createdAt ?? now,
         updatedAt: now,

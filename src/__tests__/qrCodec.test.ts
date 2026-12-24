@@ -8,6 +8,13 @@ import {
   encodeBase45,
   encodeQrPayload,
   expandQuizUrl,
+  getMultiVersionSummaryLabel,
+  getPayloadKeyForVersion,
+  getPayloadQuestionCount,
+  getPayloadUrlForVersion,
+  getPayloadVersionCount,
+  getVersionLabel,
+  isMultiVersionPayload,
   sanitizeExternalUrl,
 } from '../shared/qrCodec';
 
@@ -169,5 +176,97 @@ describe('QR obfuscated payload codec', () => {
     // QR density should stay comfortably scannable (<= Version 10 at ECC M)
     const qr = QRCode.create(named.qrText, { errorCorrectionLevel: 'M' });
     expect(qr.version).toBeLessThanOrEqual(10);
+  });
+
+  it('round-trips multi-version (2-4) ks + compacted us + student name inside GR1:', async () => {
+    const urlA =
+      'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view?usp=sharing';
+    const urlC =
+      'https://docs.google.com/document/d/9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD/edit?usp=sharing';
+
+    const ks = [
+      '01230123012301230123',
+      '12301230123012301230',
+      '23012301230123012301',
+    ];
+
+    const encoded = await encodeQrPayload({
+      t: 'מבחן רב-טורי במתמטיקה',
+      ks,
+      us: [urlA, '', urlC],
+      s: 'נועה ישראלי',
+    });
+
+    expect(encoded.qrText.startsWith(QR_PREFIX)).toBe(true);
+    expect(encoded.qrText).not.toContain(ks[0]!);
+    expect(encoded.qrText).not.toContain('drive.google.com');
+    expect(encoded.compactedUrls).toEqual([
+      'gd:1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW',
+      '',
+      'gdoc:9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD',
+    ]);
+
+    const decoded = await decodeQrPayload(encoded.qrText);
+    expect(decoded).toEqual({
+      t: 'מבחן רב-טורי במתמטיקה',
+      ks,
+      us: [
+        'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view',
+        '',
+        'https://docs.google.com/document/d/9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD/edit',
+      ],
+      s: 'נועה ישראלי',
+    });
+    expect('k' in decoded).toBe(false);
+    expect('v' in decoded).toBe(false);
+
+    // Helper functions
+    expect(isMultiVersionPayload(decoded)).toBe(true);
+    expect(getPayloadVersionCount(decoded)).toBe(3);
+    expect(getPayloadQuestionCount(decoded)).toBe(20);
+    expect(getPayloadKeyForVersion(decoded, 0)).toBe(ks[0]);
+    expect(getPayloadKeyForVersion(decoded, 2)).toBe(ks[2]);
+    expect(getPayloadKeyForVersion(decoded, 3)).toBeUndefined();
+    expect(getPayloadUrlForVersion(decoded, 0)).toBe(
+      'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view'
+    );
+    expect(getPayloadUrlForVersion(decoded, 1)).toBeUndefined();
+    expect(getPayloadUrlForVersion(decoded, 2)).toBe(
+      'https://docs.google.com/document/d/9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD/edit'
+    );
+    expect(getVersionLabel(1)).toBe('טור ב');
+    expect(getMultiVersionSummaryLabel(3)).toBe('טורים א–ג');
+
+    // 4-version x 30-question named sheet without URLs stays comfortably scannable (<= Version 10)
+    const fourVersions = await encodeQrPayload({
+      t: 'מבחן מסכם במדעים — כיתה ט׳',
+      ks: [
+        '012301230123012301230123012301',
+        '123012301230123012301230123012',
+        '230123012301230123012301230123',
+        '301230123012301230123012301230',
+      ],
+      s: 'נועה ישראלי',
+    });
+    const qr = QRCode.create(fourVersions.qrText, { errorCorrectionLevel: 'M' });
+    expect(qr.version).toBeLessThanOrEqual(10);
+  });
+
+  it('rejects invalid multi-version payloads (mismatched lengths, <2 or >4 versions, XSS URLs)', async () => {
+    await expect(
+      encodeQrPayload({ t: 'בוחן', ks: ['0123'] })
+    ).rejects.toThrow();
+
+    await expect(
+      encodeQrPayload({ t: 'בוחן', ks: ['01', '10', '23', '32', '00'] })
+    ).rejects.toThrow();
+
+    await expect(
+      encodeQrPayload({ t: 'בוחן', ks: ['0123', '012'] })
+    ).rejects.toThrow(/אותו מספר שאלות/);
+
+    await expect(
+      encodeQrPayload({ t: 'בוחן', ks: ['0123', '1230'], us: ['javascript:alert(1)'] })
+    ).rejects.toThrow();
   });
 });

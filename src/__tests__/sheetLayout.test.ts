@@ -8,6 +8,12 @@ import {
   getBubbleWarpPx,
   getColumnHeaderOptionPageMm,
   getQuestionRowGeometry,
+  getVersionBubbleFrameMm,
+  getVersionBubbleNorm,
+  getVersionBubblePageMm,
+  getVersionBubbleWarpPx,
+  getVersionLabelPageMm,
+  getVersionPromptPageMm,
   normToFrameMm,
 } from '../shared/sheetLayout';
 import type { OptionIndex } from '../shared/types';
@@ -50,6 +56,75 @@ describe('sheetLayout single source of truth', () => {
         expect(pt.y).toBe(79.0);
       }
     }
+  });
+
+  it('places versionRow bubbles RTL with strict quiet zones clear of QR, header, divider, and question grid', () => {
+    const r = SHEET_LAYOUT.bubbleRadiusMm;
+    const bgOuterR = r * SHEET_LAYOUT.bgRingOuterRatio;
+    const vr = SHEET_LAYOUT.versionRow;
+
+    const ptsFrame = ([0, 1, 2, 3] as OptionIndex[]).map((v) => getVersionBubbleFrameMm(v));
+    const ptsNorm = ([0, 1, 2, 3] as OptionIndex[]).map((v) => getVersionBubbleNorm(v));
+    const ptsPage = ([0, 1, 2, 3] as OptionIndex[]).map((v) => getVersionBubblePageMm(v));
+    const ptsWarp = ([0, 1, 2, 3] as OptionIndex[]).map((v) => getVersionBubbleWarpPx(v));
+
+    // Strictly RTL: א > ב > ג > ד leftward
+    expect(ptsFrame[0]!.x).toBeGreaterThan(ptsFrame[1]!.x);
+    expect(ptsFrame[1]!.x).toBeGreaterThan(ptsFrame[2]!.x);
+    expect(ptsFrame[2]!.x).toBeGreaterThan(ptsFrame[3]!.x);
+
+    // Clear of QR crop ROI (x <= 54 mm) horizontally by > 15 mm
+    const qrCropRight = SHEET_LAYOUT.qrCropFrameMm.x + SHEET_LAYOUT.qrCropFrameMm.w;
+    expect(ptsFrame[3]!.x - bgOuterR).toBeGreaterThan(qrCropRight + 15);
+
+    // Clear of headerBlock bottom (y = 48 mm) vertically
+    const headerBottom = SHEET_LAYOUT.headerBlockFrameMm.y + SHEET_LAYOUT.headerBlockFrameMm.h;
+    expect(vr.yFrameMm - bgOuterR).toBeGreaterThan(headerBottom + 1);
+
+    // Clear of multi-version divider line & column headers below
+    expect(vr.dividerYFrameMm).toBeGreaterThan(vr.yFrameMm + bgOuterR + 1);
+    expect(SHEET_LAYOUT.columnHeaderYFrameMm - 1.5).toBeGreaterThan(vr.dividerYFrameMm);
+
+    // Clear of Q1 bubbles
+    const q1 = getBubbleFrameMm(0, 0);
+    expect(q1.y - bgOuterR).toBeGreaterThan(vr.yFrameMm + bgOuterR + 10);
+
+    // Prompt sits well to the right of א label
+    const promptPage = getVersionPromptPageMm();
+    const label0Page = getVersionLabelPageMm(0);
+    expect(promptPage.x).toBeGreaterThan(label0Page.x + 15);
+
+    for (let v = 0; v < 4; v++) {
+      const pf = ptsFrame[v]!;
+      const pn = ptsNorm[v]!;
+      const pp = ptsPage[v]!;
+      const pw = ptsWarp[v]!;
+      const lp = getVersionLabelPageMm(v as OptionIndex);
+
+      // Inside safe normalized frame bounds
+      expect(pn.x).toBeGreaterThan(0.1);
+      expect(pn.x).toBeLessThan(0.95);
+      expect(pn.y).toBeGreaterThan(0.15);
+      expect(pn.y).toBeLessThan(0.3);
+
+      // Page mm & warp px exact mapping
+      expect(pp.x).toBeCloseTo(SHEET_LAYOUT.fiducialCentersPageMm.tl.x + pf.x, 6);
+      expect(pp.y).toBeCloseTo(SHEET_LAYOUT.fiducialCentersPageMm.tl.y + pf.y, 6);
+      expect(pw.x).toBeCloseTo(pf.x * SHEET_LAYOUT.warpPxPerMm, 6);
+      expect(pw.y).toBeCloseTo(pf.y * SHEET_LAYOUT.warpPxPerMm, 6);
+
+      // Inline option letter sits outside own bgRing annulus (pure white ring)
+      expect(lp.x - pp.x).toBeGreaterThan(bgOuterR + 2);
+
+      // Adjacent version bubbles are well separated
+      if (v < 3) {
+        const dx = ptsFrame[v]!.x - ptsFrame[v + 1]!.x;
+        expect(dx - r).toBeGreaterThan(bgOuterR + 10);
+      }
+    }
+
+    expect(() => getVersionBubbleFrameMm(-1 as OptionIndex)).toThrow(RangeError);
+    expect(() => getVersionBubbleFrameMm(4 as OptionIndex)).toThrow(RangeError);
   });
 
   it('preserves RTL ordering for all 30 questions and keeps bubbles inside safe bounds', () => {

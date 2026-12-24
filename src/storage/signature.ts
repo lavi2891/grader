@@ -5,8 +5,8 @@ import { MAX_STUDENT_NAME_LENGTH } from '../shared/qrCodec';
  * Computes a deterministic, collision-free signature grouping scanned sheets
  * belonging to the same quiz (title + version + answerKey).
  */
-export function computeQuizSignature(payload: Pick<QrPayload, 't' | 'v' | 'k'>): string {
-  return JSON.stringify([payload.t.trim(), payload.v.trim(), payload.k.trim()]);
+export function computeQuizSignature(payload: Pick<QrPayload, 't' | 'v' | 'k' | 'ks'>): string {
+  return JSON.stringify([payload.t.trim(), (payload.v ?? '').trim(), (payload.k ?? '').trim()]);
 }
 
 /**
