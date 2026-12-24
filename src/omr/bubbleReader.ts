@@ -10,13 +10,31 @@ import type {
 import type { OpenCv } from './opencvLoader';
 
 export const OMR_THRESHOLDS = {
-  /** Clearly inked bubble (solid pen/pencil typically scores 0.55..0.95) */
-  fillThreshold: 0.44,
-  /** Noticeable ink/smudge threshold (below this = clean blank bubble) */
-  lowThreshold: 0.16,
-  /** Second bubble above this alongside a filled bubble => multiple marks */
-  multiMarkThreshold: 0.28,
-  /** Minimum fillScore separation between top-1 and top-2 for confident decision */
+  /** Clearly solid inked bubble (pen or heavy pencil typically scores 0.45..0.95) */
+  fillThreshold: 0.42,
+  /**
+   * Moderate scribble threshold for the Single-Clear-Mark Dominance Rule:
+   * a fast pencil zigzag (~25–35% stroke coverage) with 3 clean empty bubbles
+   * typically scores 0.16..0.38.
+   */
+  scribbleThreshold: 0.15,
+  /**
+   * Clean empty bubble noise-floor ceiling.
+   * Rows whose highest bubble is below this are classified as cleanly blank.
+   */
+  blankThreshold: 0.075,
+  /**
+   * Maximum fillScore for the 2nd-highest bubble to count as cleanly empty
+   * under the Single-Clear-Mark Dominance Rule.
+   */
+  cleanSecondMax: 0.08,
+  /** Minimum contrast ratio (top1 / top2) for Single-Clear-Mark Dominance */
+  dominanceRatio: 2.5,
+  /** Minimum absolute fillScore gap (top1 - top2) for Single-Clear-Mark Dominance */
+  dominanceGap: 0.1,
+  /** Second bubble above this alongside a clearly marked bubble => multiple marks */
+  multiMarkThreshold: 0.2,
+  /** Minimum fillScore separation between top-1 and top-2 when not in clean-single-mark mode */
   marginThreshold: 0.15,
 } as const;
 
@@ -24,6 +42,15 @@ const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function isSingleClearMarkDominant(top1Score: number, top2Score: number): boolean {
+  return (
+    top1Score >= OMR_THRESHOLDS.scribbleThreshold &&
+    top2Score <= OMR_THRESHOLDS.cleanSecondMax &&
+    top1Score - top2Score >= OMR_THRESHOLDS.dominanceGap &&
+    top1Score >= top2Score * OMR_THRESHOLDS.dominanceRatio
+  );
 }
 
 function sampleSingleBubble(
@@ -76,7 +103,8 @@ function sampleSingleBubble(
   const iy0 = Math.max(0, Math.floor(cy - rInner));
   const iy1 = Math.min(height - 1, Math.ceil(cy + rInner));
 
-  const darkCutoff = bgMean - Math.max(28, bgMean * 0.22);
+  // Tuned to capture light graphite pencil strokes while staying far below clean white paper noise
+  const darkCutoff = bgMean - Math.max(24, bgMean * 0.18);
   let innerSum = 0;
   let innerCount = 0;
   let darkCount = 0;
@@ -112,7 +140,7 @@ function sampleSingleBubble(
   };
 }
 
-function classifyQuestion(
+export function classifyQuestion(
   questionIndex: number,
   correctOption: OptionIndex,
   scores: [BubbleScore, BubbleScore, BubbleScore, BubbleScore]
@@ -121,6 +149,8 @@ function classifyQuestion(
   const sorted = [...scores].sort((a, b) => b.fillScore - a.fillScore);
   const top1 = sorted[0]!;
   const top2 = sorted[1]!;
+  const top1Score = top1.fillScore;
+  const top2Score = top2.fillScore;
 
   let detectedOption: OptionIndex | null = null;
   let status: QuestionStatus;
@@ -128,38 +158,51 @@ function classifyQuestion(
   let reviewReason: ManualReviewReason | undefined;
   let reviewMessageHe: string | undefined;
 
-  if (top1.fillScore < OMR_THRESHOLDS.lowThreshold) {
-    // Cleanly unanswered
+  if (top1Score < OMR_THRESHOLDS.blankThreshold) {
+    // Cleanly unanswered (all 4 bubbles near pure-white paper noise floor)
     detectedOption = null;
     status = 'blank';
   } else if (
-    top1.fillScore >= OMR_THRESHOLDS.fillThreshold &&
-    top2.fillScore >= OMR_THRESHOLDS.multiMarkThreshold
+    top1Score >= OMR_THRESHOLDS.scribbleThreshold &&
+    top2Score >= OMR_THRESHOLDS.multiMarkThreshold
   ) {
-    // Multiple bubbles marked
+    // Two or more bubbles clearly marked (solid ink or pencil scribbles)
     detectedOption = null;
     status = 'uncertain';
     needsReview = true;
     reviewReason = 'multiple_marks';
     reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — זוהה סימון כפול`;
-  } else if (top1.fillScore < OMR_THRESHOLDS.fillThreshold) {
-    // Faint / partial fill or erasure smudge
+  } else if (top1Score >= OMR_THRESHOLDS.fillThreshold) {
+    // Solid primary mark; verify decisive separation from #2
+    if (top1Score - top2Score < OMR_THRESHOLDS.marginThreshold) {
+      detectedOption = top1.optionIndex;
+      status = 'uncertain';
+      needsReview = true;
+      reviewReason = 'ambiguous_mark';
+      reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — הפרש נמוך בין שתי תשובות`;
+    } else {
+      detectedOption = top1.optionIndex;
+      status = detectedOption === correctOption ? 'correct' : 'wrong';
+    }
+  } else if (isSingleClearMarkDominant(top1Score, top2Score)) {
+    // Single-Clear-Mark Dominance Rule:
+    // Fast pencil scribble/zigzag clearly dominates 3 clean empty bubbles -> grade confidently
     detectedOption = top1.optionIndex;
-    status = 'uncertain';
-    needsReview = true;
-    reviewReason = 'faint_mark';
-    reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — סימון חלש או חלקי`;
-  } else if (top1.fillScore - top2.fillScore < OMR_THRESHOLDS.marginThreshold) {
-    // Ambiguous separation between top 2 bubbles
+    status = detectedOption === correctOption ? 'correct' : 'wrong';
+  } else if (top1Score >= OMR_THRESHOLDS.scribbleThreshold) {
+    // Primary bubble is marked, but #2 is not cleanly empty or contrast is inconclusive
     detectedOption = top1.optionIndex;
     status = 'uncertain';
     needsReview = true;
     reviewReason = 'ambiguous_mark';
     reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — הפרש נמוך בין שתי תשובות`;
   } else {
-    // Confident single answer
+    // Very faint single smudge or partial erasure (between blankThreshold and scribbleThreshold)
     detectedOption = top1.optionIndex;
-    status = detectedOption === correctOption ? 'correct' : 'wrong';
+    status = 'uncertain';
+    needsReview = true;
+    reviewReason = 'faint_mark';
+    reviewMessageHe = `שאלה ${questionNumber} לבדיקה ידנית — סימון חלש או חלקי`;
   }
 
   return {
