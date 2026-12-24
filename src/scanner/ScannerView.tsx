@@ -20,6 +20,14 @@ export interface ScannerViewProps {
 
 type CaptureSource = 'live' | 'native' | 'file';
 
+interface TorchTrackCapabilities extends MediaTrackCapabilities {
+  torch?: boolean;
+}
+
+interface TorchConstraintSet extends MediaTrackConstraintSet {
+  torch?: boolean;
+}
+
 const MAX_UPLOAD_DIMENSION = 2400;
 const LIVE_PREVIEW_MAX_WIDTH = 640;
 const LIVE_QR_MAX_DIM = 1440;
@@ -68,6 +76,24 @@ async function decodeFileToRgba(file: File): Promise<RawRgbaImage> {
   }
 }
 
+/**
+ * Computes the exact rendered image rectangle of a `<video class="object-contain">`
+ * element inside a container of size `containerW × containerH`.
+ */
+function computeContainedVideoRect(
+  containerW: number,
+  containerH: number,
+  videoW: number,
+  videoH: number
+) {
+  const scale = Math.min(containerW / videoW, containerH / videoH);
+  const drawW = videoW * scale;
+  const drawH = videoH * scale;
+  const offsetX = (containerW - drawW) / 2;
+  const offsetY = (containerH - drawH) / 2;
+  return { scale, drawW, drawH, offsetX, offsetY };
+}
+
 function drawLiveOverlay(
   canvas: HTMLCanvasElement,
   video: HTMLVideoElement,
@@ -75,30 +101,31 @@ function drawLiveOverlay(
   state: LiveDetectionState
 ) {
   const rect = video.getBoundingClientRect();
-  const elW = Math.round(rect.width);
-  const elH = Math.round(rect.height);
+  const elW = rect.width;
+  const elH = rect.height;
   if (elW <= 0 || elH <= 0) return;
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const targetW = Math.round(elW * dpr);
-  const targetH = Math.round(elH * dpr);
+  const targetW = Math.max(1, Math.round(elW * dpr));
+  const targetH = Math.max(1, Math.round(elH * dpr));
   if (canvas.width !== targetW) canvas.width = targetW;
   if (canvas.height !== targetH) canvas.height = targetH;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(targetW / elW, 0, 0, targetH / elH, 0, 0);
   ctx.clearRect(0, 0, elW, elH);
 
   if (!fiducialsNorm || video.videoWidth <= 0 || video.videoHeight <= 0) return;
 
-  // Match <video class="object-contain"> rendered image rect accurately
-  const scale = Math.min(elW / video.videoWidth, elH / video.videoHeight);
-  const drawW = video.videoWidth * scale;
-  const drawH = video.videoHeight * scale;
-  const offsetX = (elW - drawW) / 2;
-  const offsetY = (elH - drawH) / 2;
+  // Match <video class="h-full w-full object-contain"> rendered image rect pixel-for-pixel
+  const { drawW, drawH, offsetX, offsetY } = computeContainedVideoRect(
+    elW,
+    elH,
+    video.videoWidth,
+    video.videoHeight
+  );
 
   const mapPt = (p: { x: number; y: number }) => ({
     x: offsetX + p.x * drawW,
@@ -154,7 +181,11 @@ export function ScannerView({
   const [cvError, setCvError] = useState<string | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
+  const [isStartingCamera, setIsStartingCamera] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchEnabled, setTorchEnabled] = useState(false);
+
   const [isProcessing, setIsProcessing] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
@@ -175,6 +206,11 @@ export function ScannerView({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cameraStartTokenRef = useRef(0);
+  const lastOverlayRef = useRef<{ quad: FiducialQuad | null; state: LiveDetectionState }>({
+    quad: null,
+    state: 'searching',
+  });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
   const lastCaptureSourceRef = useRef<CaptureSource>('file');
@@ -233,6 +269,7 @@ export function ScannerView({
   }, []);
 
   const stopCamera = useCallback(() => {
+    cameraStartTokenRef.current += 1;
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -242,7 +279,11 @@ export function ScannerView({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    lastOverlayRef.current = { quad: null, state: 'searching' };
+    setIsStartingCamera(false);
     setCameraActive(false);
+    setTorchSupported(false);
+    setTorchEnabled(false);
     setLiveState('searching');
     setStableStreak(0);
   }, []);
@@ -258,6 +299,9 @@ export function ScannerView({
     setScanError(null);
     setLiveState('searching');
     setStableStreak(0);
+    setTorchSupported(false);
+    setTorchEnabled(false);
+    lastOverlayRef.current = { quad: null, state: 'searching' };
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError(
@@ -265,6 +309,17 @@ export function ScannerView({
       );
       return;
     }
+
+    // Stop any previous stream before requesting a new one
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+
+    const requestToken = ++cameraStartTokenRef.current;
+    setIsStartingCamera(true);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -276,26 +331,113 @@ export function ScannerView({
         audio: false,
       });
 
-      streamRef.current = stream;
-      setCameraActive(true);
-
-      // Attach stream once <video> mounts
-      requestAnimationFrame(() => {
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          video.play().catch(() => {
-            // Autoplay fallback handled by playsInline + muted
-          });
+      // If camera was closed or restarted while awaiting permission, release this stale stream
+      if (requestToken !== cameraStartTokenRef.current) {
+        for (const track of stream.getTracks()) {
+          track.stop();
         }
-      });
+        return;
+      }
+
+      const videoTrack = stream.getVideoTracks()[0];
+      const capabilities = videoTrack?.getCapabilities?.() as TorchTrackCapabilities | undefined;
+      setTorchSupported(Boolean(capabilities?.torch));
+      setTorchEnabled(false);
+
+      streamRef.current = stream;
+      setIsStartingCamera(false);
+      setCameraActive(true);
     } catch {
+      if (requestToken !== cameraStartTokenRef.current) return;
       setCameraError(
         'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונה).'
       );
       stopCamera();
     }
   }, [stopCamera]);
+
+  const toggleTorch = useCallback(async () => {
+    const videoTrack = streamRef.current?.getVideoTracks()[0];
+    if (!videoTrack || !torchSupported) return;
+
+    const nextEnabled = !torchEnabled;
+    try {
+      const torchConstraint: TorchConstraintSet = { torch: nextEnabled };
+      await videoTrack.applyConstraints({
+        advanced: [torchConstraint],
+      });
+      setTorchEnabled(nextEnabled);
+    } catch {
+      // Device reported torch capability but rejected runtime toggle
+      setTorchSupported(false);
+      setTorchEnabled(false);
+    }
+  }, [torchEnabled, torchSupported]);
+
+  // Attach active MediaStream reliably whenever the fullscreen <video> mounts
+  useEffect(() => {
+    if (!cameraActive || scanResult) return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video || !stream) return;
+
+    if (video.srcObject !== stream) {
+      video.srcObject = stream;
+    }
+    video.play().catch(() => {
+      // Autoplay fallback handled by playsInline + muted
+    });
+  }, [cameraActive, scanResult]);
+
+  // Lock background page scroll and allow Escape key to close while fullscreen camera is open
+  useEffect(() => {
+    if (!cameraActive || scanResult) return;
+
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isProcessingRef.current) {
+        stopCamera();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [cameraActive, scanResult, stopCamera]);
+
+  // Keep fiducial overlay aligned pixel-for-pixel across mobile orientation & viewport resizes
+  useEffect(() => {
+    if (!cameraActive || scanResult) return;
+
+    const redrawOverlay = () => {
+      const video = videoRef.current;
+      const overlay = overlayCanvasRef.current;
+      if (!video || !overlay) return;
+      drawLiveOverlay(overlay, video, lastOverlayRef.current.quad, lastOverlayRef.current.state);
+    };
+
+    const video = videoRef.current;
+    let resizeObserver: ResizeObserver | null = null;
+    if (video && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(redrawOverlay);
+      resizeObserver.observe(video);
+    }
+    window.addEventListener('resize', redrawOverlay);
+    window.addEventListener('orientationchange', redrawOverlay);
+
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', redrawOverlay);
+      window.removeEventListener('orientationchange', redrawOverlay);
+    };
+  }, [cameraActive, scanResult]);
 
   const processRgbaImage = useCallback(
     async (image: RawRgbaImage, source: CaptureSource) => {
@@ -328,6 +470,7 @@ export function ScannerView({
         setCurrentScanSessionCount(existingCount);
         setCurrentSessionAdjustments(existingAdjustments);
         setScanResult(result);
+        window.scrollTo({ top: 0 });
       } catch (err: unknown) {
         setScanError(
           err instanceof Error
@@ -454,6 +597,7 @@ export function ScannerView({
 
         if (cancelled) return;
 
+        lastOverlayRef.current = { quad: probe.fiducialsNorm, state: probe.state };
         drawLiveOverlay(overlay, video, probe.fiducialsNorm, probe.state);
         setLiveState(probe.state);
 
@@ -524,7 +668,7 @@ export function ScannerView({
     onSessionUpdated?.(sessionSignature);
     void refreshActiveSessionSummary(sessionSignature);
 
-    // Seamless continuous batch scanning: reopen live camera automatically if last scan came from live camera
+    // Seamless continuous batch scanning: reopen fullscreen live camera automatically
     if (lastCaptureSourceRef.current === 'live') {
       void startCamera();
     }
@@ -543,7 +687,7 @@ export function ScannerView({
     if (isProcessing) {
       return {
         text: 'מעבד ובודק תשובות...',
-        cls: 'bg-blue-600/90 text-white',
+        cls: 'bg-blue-600/90 text-white border-blue-400/40',
         dotCls: 'animate-ping bg-white',
       };
     }
@@ -551,22 +695,22 @@ export function ScannerView({
       return {
         text:
           autoCapture && stableStreak > 0
-            ? 'הטופס מזוהה ומוכן! מצלם אוטומטית...'
+            ? 'הטופס מזוהה ומוכן! מצלם...'
             : 'הטופס מזוהה ומוכן!',
-        cls: 'bg-emerald-600/95 text-white',
+        cls: 'bg-emerald-600/95 text-white border-emerald-300/50',
         dotCls: 'bg-white',
       };
     }
     if (liveState === 'fiducials_only') {
       return {
         text: '4 פינות זוהו — בודק QR...',
-        cls: 'bg-amber-500/95 text-slate-950',
+        cls: 'bg-amber-500/95 text-slate-950 border-amber-300/60',
         dotCls: 'animate-pulse bg-slate-950',
       };
     }
     return {
-      text: 'מחפש 4 פינות שחורות...',
-      cls: 'bg-slate-900/80 text-white',
+      text: 'מחפש 4 פינות...',
+      cls: 'bg-black/65 text-white border-white/20',
       dotCls: 'animate-pulse bg-slate-300',
     };
   })();
@@ -585,6 +729,210 @@ export function ScannerView({
           setScanError(null);
         }}
       />
+    );
+  }
+
+  if (cameraActive) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="מצלמה חיה לסריקת דף תשובות"
+        className="no-print fixed inset-0 z-50 h-[100dvh] w-screen overflow-hidden bg-black select-none"
+      >
+        {/* Pixel-aligned fullscreen video + fiducial quadrilateral overlay */}
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          onLoadedMetadata={() => {
+            const video = videoRef.current;
+            const overlay = overlayCanvasRef.current;
+            if (video && overlay) {
+              drawLiveOverlay(
+                overlay,
+                video,
+                lastOverlayRef.current.quad,
+                lastOverlayRef.current.state
+              );
+            }
+          }}
+          className="block h-full w-full object-contain"
+        />
+
+        <canvas
+          ref={overlayCanvasRef}
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          aria-hidden="true"
+        />
+
+        {/* Subtle corner framing guides while searching for the 4 black fiducials */}
+        {liveState === 'searching' && (
+          <div
+            className="pointer-events-none absolute inset-x-6 top-24 bottom-36 rounded-2xl border border-dashed border-white/30 sm:inset-x-12 sm:top-24 sm:bottom-40"
+            aria-hidden="true"
+          >
+            <span className="absolute top-2 right-2 h-7 w-7 border-t-4 border-r-4 border-white/80" />
+            <span className="absolute top-2 left-2 h-7 w-7 border-t-4 border-l-4 border-white/80" />
+            <span className="absolute bottom-2 right-2 h-7 w-7 border-b-4 border-r-4 border-white/80" />
+            <span className="absolute bottom-2 left-2 h-7 w-7 border-b-4 border-l-4 border-white/80" />
+          </div>
+        )}
+
+        {/* Top Floating Bar: Close button, Live Status Pill, Active Session Counter */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/80 via-black/45 to-transparent pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-8 pl-[max(1rem,env(safe-area-inset-left))]">
+          <div className="mx-auto grid max-w-3xl grid-cols-2 items-center gap-2 sm:grid-cols-[1fr_auto_1fr]">
+            <div className="justify-self-start">
+              <button
+                type="button"
+                onClick={stopCamera}
+                disabled={isProcessing}
+                className="pointer-events-auto inline-flex min-h-10 items-center gap-1.5 rounded-full border border-white/25 bg-black/55 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm backdrop-blur-sm transition hover:bg-black/75 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+              >
+                <span aria-hidden="true">✕</span>
+                <span>סגור</span>
+              </button>
+            </div>
+
+            <div className="col-span-2 order-3 flex justify-center sm:col-span-1 sm:order-2">
+              <span
+                role="status"
+                aria-live="polite"
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-extrabold shadow-md backdrop-blur-sm transition-colors sm:text-sm ${liveStatusBadge.cls}`}
+              >
+                <span className={`h-2 w-2 rounded-full ${liveStatusBadge.dotCls}`} />
+                <span>{liveStatusBadge.text}</span>
+              </span>
+            </div>
+
+            <div className="order-2 justify-self-end sm:order-3">
+              {activeSessionSummary && activeSessionSummary.scanCount > 0 && (
+                <span
+                  aria-label={`נסרקו בסשן הפעיל ${activeSessionSummary.scanCount} דפים`}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-950/75 px-3.5 py-2 text-xs font-extrabold text-emerald-100 shadow-sm backdrop-blur-sm sm:text-sm"
+                >
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                  <span>נסרקו: {activeSessionSummary.scanCount}</span>
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Bottom Floating Controls: Error toast (if any), Auto-capture, Shutter, Optional Torch */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/55 to-transparent pt-10 pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1.25rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]">
+          {scanError && (
+            <div
+              role="alert"
+              className="pointer-events-auto mx-auto mb-3 flex max-w-md items-center justify-between gap-2 rounded-xl border border-red-400/50 bg-red-950/90 px-3.5 py-2.5 text-xs font-semibold text-red-100 shadow-lg backdrop-blur-sm"
+            >
+              <span>{scanError}</span>
+              <button
+                type="button"
+                onClick={() => setScanError(null)}
+                className="shrink-0 rounded-md px-1.5 py-0.5 text-red-200 hover:bg-white/10 hover:text-white"
+                aria-label="סגור שגיאה"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          <div className="mx-auto grid max-w-md grid-cols-3 items-center gap-3">
+            {/* Compact Auto-Capture Toggle */}
+            <div className="justify-self-start">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoCapture}
+                onClick={() => setAutoCapture((prev) => !prev)}
+                className={`pointer-events-auto flex flex-col items-center justify-center gap-1.5 rounded-2xl border px-3 py-2 text-center shadow-sm backdrop-blur-sm transition active:scale-95 ${
+                  autoCapture
+                    ? 'border-emerald-400/60 bg-emerald-600/30 text-white'
+                    : 'border-white/20 bg-black/55 text-white/80 hover:bg-black/70'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`flex h-5 w-9 items-center rounded-full p-0.5 transition-colors ${
+                    autoCapture ? 'justify-end bg-emerald-500' : 'justify-start bg-white/30'
+                  }`}
+                >
+                  <span className="h-4 w-4 rounded-full bg-white shadow-xs" />
+                </span>
+                <span className="text-[11px] leading-tight font-extrabold">צילום אוטומטי</span>
+              </button>
+            </div>
+
+            {/* Large Centered Shutter Button */}
+            <div className="justify-self-center">
+              <button
+                type="button"
+                onClick={() => void handleCaptureLiveFrame()}
+                disabled={isProcessing || cvStatus !== 'ready'}
+                className="pointer-events-auto group flex flex-col items-center justify-center gap-1.5 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span
+                  className={`flex h-[72px] w-[72px] items-center justify-center rounded-full border-4 p-1 shadow-xl transition-transform active:scale-95 ${
+                    liveState === 'ready'
+                      ? 'border-emerald-400 bg-emerald-500/20'
+                      : 'border-white/95 bg-white/10'
+                  }`}
+                >
+                  <span
+                    className={`flex h-full w-full items-center justify-center rounded-full transition-colors ${
+                      isProcessing
+                        ? 'bg-blue-500'
+                        : liveState === 'ready'
+                          ? 'bg-emerald-500 group-hover:bg-emerald-400'
+                          : 'bg-white group-hover:bg-slate-100'
+                    }`}
+                  >
+                    {isProcessing && (
+                      <span className="h-6 w-6 animate-spin rounded-full border-[3px] border-white border-t-transparent" />
+                    )}
+                  </span>
+                </span>
+                <span className="text-xs font-extrabold tracking-tight text-white drop-shadow">
+                  {isProcessing ? 'בודק...' : 'צלם ובדוק'}
+                </span>
+              </button>
+            </div>
+
+            {/* Optional Torch / Flash Toggle when supported by camera track */}
+            <div className="justify-self-end">
+              {torchSupported ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleTorch()}
+                  aria-pressed={torchEnabled}
+                  aria-label={torchEnabled ? 'כבה פנס' : 'הדלק פנס'}
+                  className={`pointer-events-auto flex min-w-[74px] flex-col items-center justify-center gap-1 rounded-2xl border px-3 py-2 text-center shadow-sm backdrop-blur-sm transition active:scale-95 ${
+                    torchEnabled
+                      ? 'border-amber-300 bg-amber-400 text-slate-950'
+                      : 'border-white/20 bg-black/55 text-white hover:bg-black/70'
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                    className="h-5 w-5"
+                    aria-hidden="true"
+                  >
+                    <path d="M13 2 4.5 13.5h6L9.5 22l9-11.5h-6L13 2Z" />
+                  </svg>
+                  <span className="text-[11px] leading-tight font-extrabold">
+                    {torchEnabled ? 'פנס פועל' : 'פנס'}
+                  </span>
+                </button>
+              ) : (
+                <div aria-hidden="true" />
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -682,154 +1030,72 @@ export function ScannerView({
           </div>
         )}
 
-        {/* Live Camera Viewfinder with Real-Time Fiducial + QR Overlay */}
-        {cameraActive ? (
-          <div className="space-y-4">
-            <div className="relative overflow-hidden rounded-2xl bg-slate-950 shadow-inner">
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                autoPlay
-                className="block max-h-[70vh] w-full object-contain"
-              />
-
-              {/* Real-time detected fiducial quadrilateral canvas */}
-              <canvas
-                ref={overlayCanvasRef}
-                className="pointer-events-none absolute inset-0 h-full w-full"
-                aria-hidden="true"
-              />
-
-              {/* Static subtle corner guide brackets when still searching */}
-              {liveState === 'searching' && (
-                <div
-                  className="pointer-events-none absolute inset-4 rounded-xl border border-dashed border-white/35 sm:inset-8"
-                  aria-hidden="true"
-                >
-                  <span className="absolute top-2 right-2 h-6 w-6 border-t-4 border-r-4 border-white/80" />
-                  <span className="absolute top-2 left-2 h-6 w-6 border-t-4 border-l-4 border-white/80" />
-                  <span className="absolute bottom-2 right-2 h-6 w-6 border-b-4 border-r-4 border-white/80" />
-                  <span className="absolute bottom-2 left-2 h-6 w-6 border-b-4 border-l-4 border-white/80" />
-                </div>
-              )}
-
-              {/* Live Hebrew Detection Status Pill */}
-              <div className="pointer-events-none absolute top-3 right-0 left-0 flex justify-center px-3">
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-extrabold shadow-md backdrop-blur-xs transition-colors ${liveStatusBadge.cls}`}
-                >
-                  <span className={`h-2 w-2 rounded-full ${liveStatusBadge.dotCls}`} />
-                  {liveStatusBadge.text}
-                </span>
-              </div>
-            </div>
-
-            {/* Auto-capture toggle + manual shutter controls */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
-              <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm font-bold text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={autoCapture}
-                  onChange={(e) => setAutoCapture(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
-                />
-                <span>צילום אוטומטי</span>
-              </label>
-              <span className="text-xs text-slate-500">
-                {autoCapture
-                  ? 'מצלם אוטומטית כשהטופס יציב (4 פינות + QR)'
-                  : 'מצב ידני — לחץ על כפתור הצילום כשהמסגרת ירוקה'}
+        <div className="space-y-4">
+          {/* Capture / Upload Action Cards */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => void startCamera()}
+              disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
+              className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-blue-700 px-5 py-6 text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+            >
+              <span className="text-2xl" aria-hidden="true">
+                📷
               </span>
-            </div>
+              <span className="text-base font-extrabold">
+                {isStartingCamera ? 'פותח מצלמה...' : 'פתיחת מצלמה חיה'}
+              </span>
+              <span className="text-xs text-blue-100">
+                זיהוי חי של 4 פינות + QR וצילום אוטומטי
+              </span>
+            </button>
 
-            <div className="flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={() => void handleCaptureLiveFrame()}
-                disabled={isProcessing || cvStatus !== 'ready'}
-                className="flex-1 rounded-xl bg-emerald-600 px-5 py-3.5 text-base font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-              >
-                {isProcessing ? 'בודק את הדף...' : 'צלם ובדוק דף'}
-              </button>
-              <button
-                type="button"
-                onClick={stopCamera}
-                disabled={isProcessing}
-                className="rounded-xl border border-slate-300 bg-white px-4 py-3.5 text-sm font-bold text-slate-700 hover:bg-slate-50"
-              >
-                סגור מצלמה
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => cameraCaptureInputRef.current?.click()}
+              disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
+              className="flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-blue-200 bg-blue-50/70 px-5 py-6 text-blue-950 transition hover:bg-blue-100/70 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="text-2xl" aria-hidden="true">
+                📱
+              </span>
+              <span className="text-base font-extrabold">מצלמת הטלפון (חדות גבוהה)</span>
+              <span className="text-xs text-blue-800/80">
+                מומלץ באייפון / תאורה מאתגרת
+              </span>
+            </button>
           </div>
-        ) : (
-          <div className="space-y-4">
-            {/* Capture / Upload Action Cards */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => void startCamera()}
-                disabled={isProcessing || cvStatus === 'error'}
-                className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-blue-700 px-5 py-6 text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
-              >
-                <span className="text-2xl" aria-hidden="true">
-                  📷
-                </span>
-                <span className="text-base font-extrabold">פתיחת מצלמה חיה</span>
-                <span className="text-xs text-blue-100">
-                  זיהוי חי של 4 פינות + QR וצילום אוטומטי
-                </span>
-              </button>
 
-              <button
-                type="button"
-                onClick={() => cameraCaptureInputRef.current?.click()}
-                disabled={isProcessing || cvStatus === 'error'}
-                className="flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-blue-200 bg-blue-50/70 px-5 py-6 text-blue-950 transition hover:bg-blue-100/70 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <span className="text-2xl" aria-hidden="true">
-                  📱
-                </span>
-                <span className="text-base font-extrabold">מצלמת הטלפון (חדות גבוהה)</span>
-                <span className="text-xs text-blue-800/80">
-                  מומלץ באייפון / תאורה מאתגרת
-                </span>
-              </button>
-            </div>
-
-            <div className="flex items-center justify-center">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isProcessing || cvStatus === 'error'}
-                className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                בחירת תמונה קיימת מהגלריה / מחשב
-              </button>
-            </div>
-
-            {/* Hidden inputs for native camera capture and gallery upload */}
-            <input
-              ref={cameraCaptureInputRef}
-              id="scanner-camera-input"
-              type="file"
-              accept="image/*"
-              capture="environment"
-              onChange={(e) => void handleFileSelected(e, 'native')}
-              className="hidden"
-            />
-            <input
-              ref={fileInputRef}
-              id="scanner-file-input"
-              type="file"
-              accept="image/*"
-              onChange={(e) => void handleFileSelected(e, 'file')}
-              className="hidden"
-            />
+          <div className="flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
+              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              בחירת תמונה קיימת מהגלריה / מחשב
+            </button>
           </div>
-        )}
+
+          {/* Hidden inputs for native camera capture and gallery upload */}
+          <input
+            ref={cameraCaptureInputRef}
+            id="scanner-camera-input"
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={(e) => void handleFileSelected(e, 'native')}
+            className="hidden"
+          />
+          <input
+            ref={fileInputRef}
+            id="scanner-file-input"
+            type="file"
+            accept="image/*"
+            onChange={(e) => void handleFileSelected(e, 'file')}
+            className="hidden"
+          />
+        </div>
 
         {/* Processing Spinner */}
         {isProcessing && (
