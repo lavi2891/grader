@@ -6,7 +6,7 @@
   }
 }
 
-/* Exact A4 portrait printing rules */
+/* Exact single-page A4 portrait printing rules */
 @page {
   size: A4 portrait;
   margin: 0;
@@ -15,31 +15,59 @@
 @media print {
   html,
   body {
-    width: 210mm;
-    height: 297mm;
+    width: 210mm !important;
+    height: auto !important;
+    min-height: 0 !important;
     margin: 0 !important;
     padding: 0 !important;
+    overflow: visible !important;
     background: #ffffff !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
+  }
+
+  #root,
+  #root > *,
+  main {
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
   }
 
   .no-print {
     display: none !important;
   }
 
+  /* Static normal-flow single sheet (never position: fixed, which clones across pages on mobile) */
   .print-only-sheet {
     display: block !important;
-    position: fixed;
-    inset: 0;
+    position: static !important;
     width: 210mm !important;
-    height: 297mm !important;
+    height: 296.5mm !important;
+    max-height: 296.5mm !important;
     margin: 0 !important;
     padding: 0 !important;
+    overflow: hidden !important;
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
-    page-break-after: avoid;
-    break-after: avoid;
+    page-break-before: avoid !important;
+    break-before: avoid !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .print-only-sheet > svg {
+    display: block !important;
+    width: 210mm !important;
+    height: 296.5mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 }
