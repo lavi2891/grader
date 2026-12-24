@@ -270,9 +270,11 @@ async function tryDeflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
     const writer = cs.writable.getWriter();
     const copy = new Uint8Array(data.byteLength);
     copy.set(data);
+    // Start reading before writing/closing to avoid backpressure deadlock in Chromium
+    const readPromise = readStreamToUint8Array(cs.readable);
     await writer.write(copy);
     await writer.close();
-    return await readStreamToUint8Array(cs.readable);
+    return await readPromise;
   } catch {
     return null;
   }
@@ -286,9 +288,11 @@ async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
   const writer = ds.writable.getWriter();
   const copy = new Uint8Array(data.byteLength);
   copy.set(data);
+  // Start reading before writing/closing to avoid backpressure deadlock in Chromium
+  const readPromise = readStreamToUint8Array(ds.readable);
   await writer.write(copy);
   await writer.close();
-  return await readStreamToUint8Array(ds.readable);
+  return await readPromise;
 }
 
 export interface EncodedQrResult {
