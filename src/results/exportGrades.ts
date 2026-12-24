@@ -1,3 +1,4 @@
+import { getVersionLabel } from '../shared/qrCodec';
 import { HEBREW_OPTIONS, type OptionIndex, type QuizSession, type StoredScanRecord } from '../shared/types';
 
 export const UTF8_BOM = '\uFEFF';
@@ -7,6 +8,18 @@ function formatAnswerCell(ans: OptionIndex | null | undefined): string {
     return HEBREW_OPTIONS[ans];
   }
   return 'ריק';
+}
+
+function formatVersionCell(rec: StoredScanRecord): string {
+  if (rec.versionLabel) return rec.versionLabel;
+  if (rec.detectedVersionIndex !== undefined) {
+    return getVersionLabel(rec.detectedVersionIndex);
+  }
+  return '';
+}
+
+function isMultiVersionSession(session: Pick<QuizSession, 'answerKeys'>): boolean {
+  return Boolean(session.answerKeys && session.answerKeys.length > 1);
 }
 
 function formatScanTimestamp(epochMs: number): string {
@@ -48,14 +61,17 @@ function sanitizeTsvCell(raw: string | number): string {
 /**
  * Builds an Excel-ready CSV string with a leading UTF-8 BOM (`\uFEFF`) so Microsoft Excel
  * displays Hebrew student names and option letters cleanly without mojibake.
+ * Includes a "טור" column ONLY for multi-version sessions (100% backward compatible for single-version).
  */
 export function buildExcelCsv(
-  session: Pick<QuizSession, 'answerKey'>,
+  session: Pick<QuizSession, 'answerKey' | 'answerKeys'>,
   records: readonly StoredScanRecord[]
 ): string {
   const questionCount = session.answerKey.length;
+  const multi = isMultiVersionSession(session);
   const header = [
     'שם תלמיד/ה',
+    ...(multi ? ['טור'] : []),
     'ציון',
     'תשובות נכונות',
     'סה״כ שאלות',
@@ -68,6 +84,7 @@ export function buildExcelCsv(
   for (const rec of records) {
     const row: (string | number)[] = [
       rec.studentName,
+      ...(multi ? [formatVersionCell(rec)] : []),
       rec.scorePercent,
       rec.correctCount,
       rec.totalCount,
@@ -85,14 +102,17 @@ export function buildExcelCsv(
 /**
  * Builds a clean tab-separated (TSV) table for instant clipboard paste into
  * Microsoft Excel, Google Sheets, or Mashov.
+ * Includes a "טור" column ONLY for multi-version sessions.
  */
 export function buildClipboardTsv(
-  session: Pick<QuizSession, 'answerKey'>,
+  session: Pick<QuizSession, 'answerKey' | 'answerKeys'>,
   records: readonly StoredScanRecord[]
 ): string {
   const questionCount = session.answerKey.length;
+  const multi = isMultiVersionSession(session);
   const header = [
     'שם תלמיד/ה',
+    ...(multi ? ['טור'] : []),
     'ציון',
     'תשובות נכונות',
     'סה״כ שאלות',
@@ -104,6 +124,7 @@ export function buildClipboardTsv(
   for (const rec of records) {
     const row: (string | number)[] = [
       rec.studentName,
+      ...(multi ? [formatVersionCell(rec)] : []),
       rec.scorePercent,
       rec.correctCount,
       rec.totalCount,
@@ -118,7 +139,7 @@ export function buildClipboardTsv(
 }
 
 export function downloadExcelCsv(
-  session: Pick<QuizSession, 'title' | 'version' | 'answerKey'>,
+  session: Pick<QuizSession, 'title' | 'version' | 'answerKey' | 'answerKeys'>,
   records: readonly StoredScanRecord[]
 ): void {
   const csv = buildExcelCsv(session, records);

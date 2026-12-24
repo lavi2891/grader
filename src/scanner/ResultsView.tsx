@@ -294,6 +294,12 @@ export function ResultsView({
         payload: scan.payload,
         studentName: resolvedName,
         fromQrStudent: hasQrStudentName && resolvedName === scan.payload.s?.trim(),
+        detectedVersionIndex:
+          isMultiVersion && selectedVersionIndex !== null ? selectedVersionIndex : undefined,
+        versionLabel:
+          isMultiVersion && selectedVersionIndex !== null
+            ? getVersionLabel(selectedVersionIndex)
+            : undefined,
         answers: graded.questions.map((q) => q.detectedOption),
         statuses: graded.questions.map((q) => q.status),
         correctCount: graded.correctCount,

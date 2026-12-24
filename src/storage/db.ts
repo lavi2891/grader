@@ -1,4 +1,9 @@
-import { sanitizeExternalUrl } from '../shared/qrCodec';
+import {
+  getMultiVersionSummaryLabel,
+  getVersionLabel,
+  isMultiVersionPayload,
+  sanitizeExternalUrl,
+} from '../shared/qrCodec';
 import type {
   ClassRoster,
   OptionIndex,
@@ -9,6 +14,7 @@ import type {
 } from '../shared/types';
 import {
   computeQuizSignature,
+  getSessionKeyForVersion,
   normalizeStudentName,
   recomputeScanGrading,
 } from './signature';
@@ -35,6 +41,10 @@ export interface SaveScanInput {
   payload: QrPayload;
   studentName: string;
   fromQrStudent: boolean;
+  /** Version index 0..3 (א..ד) for multi-version quizzes */
+  detectedVersionIndex?: OptionIndex;
+  /** Human-readable version label (e.g. "טור ב") for multi-version quizzes */
+  versionLabel?: string;
   answers: (OptionIndex | null)[];
   statuses: QuestionStatus[];
   correctCount: number;
@@ -49,6 +59,7 @@ export interface SaveScanInput {
 export interface UpdateScanPatch {
   studentName?: string;
   answers?: (OptionIndex | null)[];
+  detectedVersionIndex?: OptionIndex;
 }
 
 export interface GraderStore {
@@ -71,6 +82,133 @@ function generateId(): string {
     return globalThis.crypto.randomUUID();
   }
   return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function buildSessionFromPayload(
+  signature: string,
+  payload: QrPayload,
+  existingSession: QuizSession | undefined,
+  now: number
+): QuizSession {
+  if (isMultiVersionPayload(payload)) {
+    const answerKeys = payload.ks!.map((k) => k.trim());
+    let quizUrls: string[] | undefined;
+    if (Array.isArray(payload.us) && payload.us.length > 0) {
+      const sanitized = payload.us
+        .slice(0, answerKeys.length)
+        .map((raw) => (raw.trim() ? (sanitizeExternalUrl(raw) ?? '') : ''));
+      while (sanitized.length > 0 && sanitized[sanitized.length - 1] === '') {
+        sanitized.pop();
+      }
+      if (sanitized.length > 0) {
+        quizUrls = sanitized;
+      }
+    }
+
+    return {
+      signature,
+      title: payload.t.trim(),
+      version: getMultiVersionSummaryLabel(answerKeys.length),
+      answerKey: answerKeys[0]!,
+      answerKeys,
+      quizUrls: quizUrls ?? existingSession?.quizUrls,
+      createdAt: existingSession?.createdAt ?? now,
+      updatedAt: now,
+    };
+  }
+
+  const safeUrl = payload.u ? (sanitizeExternalUrl(payload.u) ?? undefined) : undefined;
+  return {
+    signature,
+    title: payload.t.trim(),
+    version: (payload.v ?? '').trim(),
+    answerKey: (payload.k ?? '').trim(),
+    quizUrl: safeUrl ?? existingSession?.quizUrl,
+    createdAt: existingSession?.createdAt ?? now,
+    updatedAt: now,
+  };
+}
+
+function buildStoredRecord(
+  input: SaveScanInput,
+  signature: string,
+  displayName: string,
+  existingRecord: StoredScanRecord | undefined,
+  now: number
+): StoredScanRecord {
+  const record: StoredScanRecord = {
+    id: existingRecord?.id ?? generateId(),
+    sessionSignature: signature,
+    studentName: displayName,
+    normalizedStudentName: normalizeStudentName(displayName),
+    fromQrStudent: input.fromQrStudent,
+    answers: [...input.answers],
+    statuses: [...input.statuses],
+    correctCount: input.correctCount,
+    totalCount: input.totalCount,
+    scorePercent: input.scorePercent,
+    flaggedCount: input.flaggedCount,
+    overrideCount: input.overrideCount,
+    scannedAt: existingRecord?.scannedAt ?? now,
+    updatedAt: now,
+  };
+
+  if (input.detectedVersionIndex !== undefined) {
+    record.detectedVersionIndex = input.detectedVersionIndex;
+    record.versionLabel = input.versionLabel ?? getVersionLabel(input.detectedVersionIndex);
+  } else if (input.versionLabel) {
+    record.versionLabel = input.versionLabel;
+  }
+
+  return record;
+}
+
+function applyScanRecordPatch(
+  existing: StoredScanRecord,
+  session: QuizSession | undefined,
+  patch: UpdateScanPatch,
+  now: number
+): StoredScanRecord {
+  const nextName =
+    patch.studentName !== undefined
+      ? patch.studentName.trim().replace(/\s+/g, ' ')
+      : existing.studentName;
+  if (!nextName) {
+    throw new Error('שם התלמיד/ה אינו יכול להיות ריק.');
+  }
+
+  const nextVersionIndex =
+    patch.detectedVersionIndex !== undefined
+      ? patch.detectedVersionIndex
+      : existing.detectedVersionIndex;
+
+  let updated: StoredScanRecord = {
+    ...existing,
+    studentName: nextName,
+    normalizedStudentName: normalizeStudentName(nextName),
+    updatedAt: now,
+  };
+
+  if (patch.detectedVersionIndex !== undefined) {
+    updated.detectedVersionIndex = patch.detectedVersionIndex;
+    updated.versionLabel = getVersionLabel(patch.detectedVersionIndex);
+  }
+
+  if ((patch.answers !== undefined || patch.detectedVersionIndex !== undefined) && session) {
+    const key = getSessionKeyForVersion(session, nextVersionIndex);
+    const graded = recomputeScanGrading(key, patch.answers ?? existing.answers);
+    updated = {
+      ...updated,
+      answers: graded.answers,
+      statuses: graded.statuses,
+      correctCount: graded.correctCount,
+      totalCount: graded.totalCount,
+      scorePercent: graded.scorePercent,
+      flaggedCount: 0,
+    };
+  }
+
+  return updated;
 }
 
 function buildSessionSummaries(
@@ -277,39 +415,14 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       const existingSession = (await idbRequest(sessionStore.get(signature))) as
         | QuizSession
         | undefined;
-      const safeUrl = input.payload.u ? (sanitizeExternalUrl(input.payload.u) ?? undefined) : undefined;
-
-      const session: QuizSession = {
-        signature,
-        title: input.payload.t.trim(),
-        version: (input.payload.v ?? '').trim(),
-        answerKey: (input.payload.k ?? input.payload.ks?.[0] ?? '').trim(),
-        quizUrl: safeUrl ?? existingSession?.quizUrl,
-        createdAt: existingSession?.createdAt ?? now,
-        updatedAt: now,
-      };
+      const session = buildSessionFromPayload(signature, input.payload, existingSession, now);
       sessionStore.put(session);
 
       const existingRecord = input.replaceRecordId
         ? ((await idbRequest(scanStore.get(input.replaceRecordId))) as StoredScanRecord | undefined)
         : undefined;
 
-      const record: StoredScanRecord = {
-        id: existingRecord?.id ?? generateId(),
-        sessionSignature: signature,
-        studentName: displayName,
-        normalizedStudentName: normalizeStudentName(displayName),
-        fromQrStudent: input.fromQrStudent,
-        answers: [...input.answers],
-        statuses: [...input.statuses],
-        correctCount: input.correctCount,
-        totalCount: input.totalCount,
-        scorePercent: input.scorePercent,
-        flaggedCount: input.flaggedCount,
-        overrideCount: input.overrideCount,
-        scannedAt: existingRecord?.scannedAt ?? now,
-        updatedAt: now,
-      };
+      const record = buildStoredRecord(input, signature, displayName, existingRecord, now);
       scanStore.put(record);
 
       await idbTransactionDone(tx);
@@ -331,34 +444,7 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
         | QuizSession
         | undefined;
       const now = Date.now();
-
-      const nextName =
-        patch.studentName !== undefined
-          ? patch.studentName.trim().replace(/\s+/g, ' ')
-          : existing.studentName;
-      if (!nextName) {
-        throw new Error('שם התלמיד/ה אינו יכול להיות ריק.');
-      }
-
-      let updated: StoredScanRecord = {
-        ...existing,
-        studentName: nextName,
-        normalizedStudentName: normalizeStudentName(nextName),
-        updatedAt: now,
-      };
-
-      if (patch.answers !== undefined && session) {
-        const graded = recomputeScanGrading(session.answerKey, patch.answers);
-        updated = {
-          ...updated,
-          answers: graded.answers,
-          statuses: graded.statuses,
-          correctCount: graded.correctCount,
-          totalCount: graded.totalCount,
-          scorePercent: graded.scorePercent,
-          flaggedCount: 0,
-        };
-      }
+      const updated = applyScanRecordPatch(existing, session, patch, now);
 
       scanStore.put(updated);
       if (session) {
@@ -483,40 +569,19 @@ export function createMemoryStore(): GraderStore {
 
       const now = Date.now();
       const existingSession = sessions.get(signature);
-      const safeUrl = input.payload.u ? (sanitizeExternalUrl(input.payload.u) ?? undefined) : undefined;
-
-      const session: QuizSession = {
-        signature,
-        title: input.payload.t.trim(),
-        version: (input.payload.v ?? '').trim(),
-        answerKey: (input.payload.k ?? input.payload.ks?.[0] ?? '').trim(),
-        quizUrl: safeUrl ?? existingSession?.quizUrl,
-        createdAt: existingSession?.createdAt ?? now,
-        updatedAt: now,
-      };
+      const session = buildSessionFromPayload(signature, input.payload, existingSession, now);
       sessions.set(signature, session);
 
       const existingRecord = input.replaceRecordId ? scans.get(input.replaceRecordId) : undefined;
-      const record: StoredScanRecord = {
-        id: existingRecord?.id ?? generateId(),
-        sessionSignature: signature,
-        studentName: displayName,
-        normalizedStudentName: normalizeStudentName(displayName),
-        fromQrStudent: input.fromQrStudent,
-        answers: [...input.answers],
-        statuses: [...input.statuses],
-        correctCount: input.correctCount,
-        totalCount: input.totalCount,
-        scorePercent: input.scorePercent,
-        flaggedCount: input.flaggedCount,
-        overrideCount: input.overrideCount,
-        scannedAt: existingRecord?.scannedAt ?? now,
-        updatedAt: now,
-      };
+      const record = buildStoredRecord(input, signature, displayName, existingRecord, now);
       scans.set(record.id, record);
 
       return {
-        session: { ...session },
+        session: {
+          ...session,
+          answerKeys: session.answerKeys ? [...session.answerKeys] : undefined,
+          quizUrls: session.quizUrls ? [...session.quizUrls] : undefined,
+        },
         record: { ...record, answers: [...record.answers], statuses: [...record.statuses] },
       };
     },
@@ -526,32 +591,7 @@ export function createMemoryStore(): GraderStore {
       if (!existing) throw new Error('רשומת הסריקה לא נמצאה.');
       const session = sessions.get(existing.sessionSignature);
       const now = Date.now();
-
-      const nextName =
-        patch.studentName !== undefined
-          ? patch.studentName.trim().replace(/\s+/g, ' ')
-          : existing.studentName;
-      if (!nextName) throw new Error('שם התלמיד/ה אינו יכול להיות ריק.');
-
-      let updated: StoredScanRecord = {
-        ...existing,
-        studentName: nextName,
-        normalizedStudentName: normalizeStudentName(nextName),
-        updatedAt: now,
-      };
-
-      if (patch.answers !== undefined && session) {
-        const graded = recomputeScanGrading(session.answerKey, patch.answers);
-        updated = {
-          ...updated,
-          answers: graded.answers,
-          statuses: graded.statuses,
-          correctCount: graded.correctCount,
-          totalCount: graded.totalCount,
-          scorePercent: graded.scorePercent,
-          flaggedCount: 0,
-        };
-      }
+      const updated = applyScanRecordPatch(existing, session, patch, now);
 
       scans.set(id, updated);
       if (session) {

@@ -3,6 +3,7 @@ import {
   WEAK_QUESTION_THRESHOLD_PERCENT,
   computeClassSummary,
   computeItemAnalysis,
+  computeMultiVersionItemAnalysis,
   sortScanRecords,
 } from '../results/analytics';
 import { UTF8_BOM, buildClipboardTsv, buildExcelCsv, escapeCsvField } from '../results/exportGrades';
@@ -14,7 +15,8 @@ function makeRecord(
   answers: (OptionIndex | null)[],
   scorePercent: number,
   correctCount: number,
-  scannedAt: number
+  scannedAt: number,
+  extra?: Partial<Pick<StoredScanRecord, 'detectedVersionIndex' | 'versionLabel'>>
 ): StoredScanRecord {
   return {
     id,
@@ -31,6 +33,7 @@ function makeRecord(
     overrideCount: 0,
     scannedAt,
     updatedAt: scannedAt,
+    ...extra,
   };
 }
 
@@ -94,6 +97,36 @@ describe('Class analytics (KPIs, item/distractor breakdown, sorting)', () => {
     expect(items[2]?.topDistractor).toBeNull();
   });
 
+  it('computes cross-version accuracy cleanly when versions have different keys', () => {
+    // Q1 same key (0) in both versions; Q2 differs (1 in A, 2 in B)
+    const keys = ['01', '02'];
+    const records = [
+      makeRecord('1', 'אבי', [0, 1], 100, 2, 1000, { detectedVersionIndex: 0, versionLabel: 'טור א' }),
+      makeRecord('2', 'בני', [0, 2], 100, 2, 2000, { detectedVersionIndex: 1, versionLabel: 'טור ב' }),
+      makeRecord('3', 'גיל', [1, 0], 0, 0, 3000, { detectedVersionIndex: 1, versionLabel: 'טור ב' }),
+    ];
+
+    const allItems = computeMultiVersionItemAnalysis(keys, records);
+    // Q1: 2/3 correct (67%), shared key = 0, topDistractor = 1
+    expect(allItems[0]?.correctOption).toBe(0);
+    expect(allItems[0]?.correctPercent).toBe(67);
+    expect(allItems[0]?.topDistractor).toEqual({ optionIndex: 1, count: 1, percent: 33 });
+
+    // Q2: 2/3 correct (67%), differing keys -> correctOption=null, topDistractor=null
+    expect(allItems[1]?.correctOption).toBeNull();
+    expect(allItems[1]?.correctPercent).toBe(67);
+    expect(allItems[1]?.topDistractor).toBeNull();
+
+    // Filtering specifically to טור ב yields exact distractor stats against keys[1]
+    const verBOnly = computeItemAnalysis(
+      keys[1]!,
+      records.filter((r) => r.detectedVersionIndex === 1)
+    );
+    expect(verBOnly[1]?.correctOption).toBe(2);
+    expect(verBOnly[1]?.correctPercent).toBe(50);
+    expect(verBOnly[1]?.topDistractor).toEqual({ optionIndex: 0, count: 1, percent: 50 });
+  });
+
   it('sorts records cleanly by Hebrew alphabetical order (א–ת) and by score', () => {
     const records = [
       makeRecord('1', 'נועה', [0], 80, 1, 1000),
@@ -142,5 +175,23 @@ describe('Excel UTF-8 BOM CSV & TSV clipboard export', () => {
     expect(lines).toHaveLength(2);
     expect(lines[0]).toBe('שם תלמיד/ה\tציון\tתשובות נכונות\tסה״כ שאלות\tש1\tש2');
     expect(lines[1]).toBe('דנה לוי\t50\t1\t2\tא\tריק');
+  });
+
+  it('includes a "טור" column in CSV and TSV exports only for multi-version sessions', () => {
+    const records = [
+      makeRecord('1', 'נועה ישראלי', [0, 1], 100, 2, Date.UTC(2026, 4, 1, 9, 30), {
+        detectedVersionIndex: 1,
+        versionLabel: 'טור ב',
+      }),
+    ];
+
+    const multiSession = { answerKey: '01', answerKeys: ['01', '10'] };
+    const csvLines = buildExcelCsv(multiSession, records).slice(1).trim().split('\r\n');
+    expect(csvLines[0]).toBe('שם תלמיד/ה,טור,ציון,תשובות נכונות,סה״כ שאלות,זמן סריקה,ש1,ש2');
+    expect(csvLines[1]).toContain('נועה ישראלי,טור ב,100,2,2,');
+
+    const tsvLines = buildClipboardTsv(multiSession, records).split('\n');
+    expect(tsvLines[0]).toBe('שם תלמיד/ה\tטור\tציון\tתשובות נכונות\tסה״כ שאלות\tש1\tש2');
+    expect(tsvLines[1]).toBe('נועה ישראלי\tטור ב\t100\t2\t2\tא\tב');
   });
 });

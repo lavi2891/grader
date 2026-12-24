@@ -1,12 +1,36 @@
-import type { OptionIndex, QrPayload, QuestionStatus } from '../shared/types';
-import { MAX_STUDENT_NAME_LENGTH } from '../shared/qrCodec';
+import { MAX_STUDENT_NAME_LENGTH, isMultiVersionPayload } from '../shared/qrCodec';
+import type { OptionIndex, QrPayload, QuestionStatus, QuizSession } from '../shared/types';
 
 /**
  * Computes a deterministic, collision-free signature grouping scanned sheets
- * belonging to the same quiz (title + version + answerKey).
+ * belonging to the same quiz:
+ * - Single-version: [title, version, answerKey]
+ * - Multi-version (2..4): [title, [keyA, keyB, ...]] so all versions group into ONE unified session.
  */
 export function computeQuizSignature(payload: Pick<QrPayload, 't' | 'v' | 'k' | 'ks'>): string {
+  if (isMultiVersionPayload(payload)) {
+    return JSON.stringify([payload.t.trim(), payload.ks!.map((k) => k.trim())]);
+  }
   return JSON.stringify([payload.t.trim(), (payload.v ?? '').trim(), (payload.k ?? '').trim()]);
+}
+
+/**
+ * Resolves the compact answer key for a session and optional student version index.
+ */
+export function getSessionKeyForVersion(
+  session: Pick<QuizSession, 'answerKey' | 'answerKeys'>,
+  versionIndex?: OptionIndex
+): string {
+  if (
+    session.answerKeys &&
+    session.answerKeys.length > 1 &&
+    versionIndex !== undefined &&
+    versionIndex >= 0 &&
+    versionIndex < session.answerKeys.length
+  ) {
+    return session.answerKeys[versionIndex]!;
+  }
+  return session.answerKey;
 }
 
 /**
