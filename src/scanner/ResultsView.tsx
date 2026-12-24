@@ -1,14 +1,35 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { applyManualOverrides, type ManualOverrides } from '../omr/pipeline';
 import { optionIndexToHebrew } from '../shared/answerKey';
-import { sanitizeExternalUrl } from '../shared/qrCodec';
+import { MAX_STUDENT_NAME_LENGTH, sanitizeExternalUrl } from '../shared/qrCodec';
 import { SHEET_LAYOUT, getQuestionRowGeometry } from '../shared/sheetLayout';
-import { HEBREW_OPTIONS, type OptionIndex, type QuestionResult, type ScanResult } from '../shared/types';
+import {
+  HEBREW_OPTIONS,
+  type OptionIndex,
+  type QuestionResult,
+  type ScanResult,
+  type StoredScanRecord,
+} from '../shared/types';
+import { getGraderStore } from '../storage/db';
+import { computeQuizSignature } from '../storage/signature';
 import { OverlayCanvas } from './OverlayCanvas';
 
 export interface ResultsViewProps {
   scan: ScanResult;
-  onScanAnother: () => void;
+  /** Number of already-saved scans in this quiz session (for default "תלמיד #N" numbering) */
+  existingSessionScanCount: number;
+  /** Called after saving final (post-override) results and returning to scanner for next sheet */
+  onSavedAndScanNext: (sessionSignature: string, record: StoredScanRecord) => void;
+  /** Called after saving final results when teacher wants to open Class Results immediately */
+  onSavedAndViewResults?: (sessionSignature: string, record: StoredScanRecord) => void;
+  /** Stateless discard: scan another sheet without persisting to local IndexedDB */
+  onDiscardAndScanAnother: () => void;
+}
+
+interface DuplicatePromptState {
+  existing: StoredScanRecord;
+  resolvedName: string;
+  pendingAction: 'scan_next' | 'view_results';
 }
 
 interface RowCropPreviewProps {
@@ -33,7 +54,10 @@ function RowCropPreview({ warpedImageData, questionIndex }: RowCropPreviewProps)
 
     const sx = Math.max(0, Math.floor((col.colLeftFrameMm - 1) * px));
     const sy = Math.max(0, Math.floor((row.yFrameMm - 6.5) * px));
-    const sw = Math.min(warpedImageData.width - sx, Math.ceil((col.colRightFrameMm - col.colLeftFrameMm + 2) * px));
+    const sw = Math.min(
+      warpedImageData.width - sx,
+      Math.ceil((col.colRightFrameMm - col.colLeftFrameMm + 2) * px)
+    );
     const sh = Math.min(warpedImageData.height - sy, Math.ceil(13 * px));
 
     canvas.width = sw;
@@ -42,7 +66,6 @@ function RowCropPreview({ warpedImageData, questionIndex }: RowCropPreviewProps)
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Extract sub-rect into an ImageData and draw
     const crop = ctx.createImageData(sw, sh);
     for (let y = 0; y < sh; y++) {
       const srcOff = ((sy + y) * warpedImageData.width + sx) * 4;
@@ -63,15 +86,40 @@ function RowCropPreview({ warpedImageData, questionIndex }: RowCropPreviewProps)
 
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
 
-export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
+function formatTimeHe(epochMs: number): string {
+  try {
+    return new Date(epochMs).toLocaleTimeString('he-IL', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function ResultsView({
+  scan,
+  existingSessionScanCount,
+  onSavedAndScanNext,
+  onSavedAndViewResults,
+  onDiscardAndScanAnother,
+}: ResultsViewProps) {
   const [overrides, setOverrides] = useState<ManualOverrides>({});
   const [showOverlay, setShowOverlay] = useState(true);
   const [highlightedQ, setHighlightedQ] = useState<number | null>(null);
 
-  // Reset overrides when a brand-new scan arrives
+  const [studentNameInput, setStudentNameInput] = useState(scan.payload.s ?? '');
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptState | null>(null);
+
+  // Reset per-scan state whenever a brand-new scan arrives
   useEffect(() => {
     setOverrides({});
     setHighlightedQ(null);
+    setStudentNameInput(scan.payload.s ?? '');
+    setSaveError(null);
+    setDuplicatePrompt(null);
   }, [scan]);
 
   const graded = useMemo(
@@ -100,6 +148,8 @@ export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
   );
 
   const overrideCount = Object.keys(overrides).length;
+  const defaultStudentName = `תלמיד #${existingSessionScanCount + 1}`;
+  const hasQrStudentName = Boolean(scan.payload.s && scan.payload.s.trim().length > 0);
 
   function setQuestionOverride(questionIndex: number, value: OptionIndex | null) {
     setOverrides((prev) => ({
@@ -114,6 +164,65 @@ export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
       delete next[questionIndex];
       return next;
     });
+  }
+
+  async function commitSave(
+    resolvedName: string,
+    action: 'scan_next' | 'view_results',
+    replaceRecordId?: string
+  ) {
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const { session, record } = await getGraderStore().saveScan({
+        payload: scan.payload,
+        studentName: resolvedName,
+        fromQrStudent: hasQrStudentName && resolvedName === scan.payload.s?.trim(),
+        answers: graded.questions.map((q) => q.detectedOption),
+        statuses: graded.questions.map((q) => q.status),
+        correctCount: graded.correctCount,
+        totalCount: graded.totalCount,
+        scorePercent: graded.scorePercent,
+        flaggedCount: graded.flaggedCount,
+        overrideCount,
+        replaceRecordId,
+      });
+
+      setDuplicatePrompt(null);
+      if (action === 'view_results' && onSavedAndViewResults) {
+        onSavedAndViewResults(session.signature, record);
+      } else {
+        onSavedAndScanNext(session.signature, record);
+      }
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : 'שגיאה בשמירת תוצאת הסריקה.');
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  async function handleSaveAction(action: 'scan_next' | 'view_results') {
+    if (isSaving) return;
+    setSaveError(null);
+
+    const resolvedName = studentNameInput.trim().replace(/\s+/g, ' ') || defaultStudentName;
+    const sessionSignature = computeQuizSignature(scan.payload);
+
+    try {
+      const duplicates = await getGraderStore().findDuplicateScans(sessionSignature, resolvedName);
+      if (duplicates.length > 0) {
+        setDuplicatePrompt({
+          existing: duplicates[0]!,
+          resolvedName,
+          pendingAction: action,
+        });
+        return;
+      }
+    } catch {
+      // If duplicate check fails unexpectedly, proceed directly to save
+    }
+
+    await commitSave(resolvedName, action);
   }
 
   const scoreTone =
@@ -226,15 +335,122 @@ export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
           />
         </div>
 
+        {/* Student Name Bar (Auto-populated from QR `s` or optional manual entry) */}
+        <div className="mt-4 flex flex-col gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 sm:flex-row sm:items-center">
+          <label
+            htmlFor="scanned-student-name"
+            className="shrink-0 text-sm font-bold text-slate-800"
+          >
+            שם התלמיד/ה:
+          </label>
+          <input
+            id="scanned-student-name"
+            type="text"
+            value={studentNameInput}
+            onChange={(e) => {
+              setStudentNameInput(e.target.value);
+              setDuplicatePrompt(null);
+            }}
+            maxLength={MAX_STUDENT_NAME_LENGTH}
+            placeholder={`אופציונלי — ברירת מחדל: ${defaultStudentName}`}
+            className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+          />
+          {hasQrStudentName ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
+              <span>✓</span>
+              <span>זוהה אוטומטית מה-QR</span>
+            </span>
+          ) : (
+            <span className="shrink-0 text-xs text-slate-500">
+              ללא שם יישמר כ-<strong>{defaultStudentName}</strong>
+            </span>
+          )}
+        </div>
+
+        {/* Duplicate Guard Inline Confirmation */}
+        {duplicatePrompt && (
+          <div
+            role="alertdialog"
+            aria-label="זוהתה סריקה כפולה של תלמיד"
+            className="mt-4 space-y-3 rounded-xl border-2 border-amber-400 bg-amber-50 p-4"
+          >
+            <div className="space-y-1">
+              <p className="text-sm font-extrabold text-amber-950">
+                התלמיד כבר נסרק — להחליף את התוצאה או לשמור כרשומה נפרדת?
+              </p>
+              <p className="text-xs text-amber-900">
+                נמצאה תוצאה קודמת עבור <strong>{duplicatePrompt.resolvedName}</strong> (ציון קודם:{' '}
+                <strong>{duplicatePrompt.existing.scorePercent}</strong>
+                {formatTimeHe(duplicatePrompt.existing.updatedAt)
+                  ? ` • ${formatTimeHe(duplicatePrompt.existing.updatedAt)}`
+                  : ''}
+                ).
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() =>
+                  void commitSave(
+                    duplicatePrompt.resolvedName,
+                    duplicatePrompt.pendingAction,
+                    duplicatePrompt.existing.id
+                  )
+                }
+                className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-extrabold text-white shadow-2xs transition hover:bg-amber-700 disabled:opacity-50"
+              >
+                החלף תוצאה קיימת
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() =>
+                  void commitSave(duplicatePrompt.resolvedName, duplicatePrompt.pendingAction)
+                }
+                className="rounded-xl border border-amber-400 bg-white px-4 py-2 text-xs font-bold text-amber-950 transition hover:bg-amber-100 disabled:opacity-50"
+              >
+                שמור כרשומה נפרדת
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => setDuplicatePrompt(null)}
+                className="rounded-xl px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900"
+              >
+                ביטול
+              </button>
+            </div>
+          </div>
+        )}
+
+        {saveError && (
+          <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-800">
+            {saveError}
+          </div>
+        )}
+
         {/* Primary Action Bar */}
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <button
             type="button"
-            onClick={onScanAnother}
-            className="rounded-xl bg-blue-700 px-5 py-2.5 text-sm font-bold text-white shadow-xs transition hover:bg-blue-800"
+            disabled={isSaving}
+            onClick={() => void handleSaveAction('scan_next')}
+            className="rounded-xl bg-emerald-600 px-6 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
           >
-            סריקת דף נוסף
+            {isSaving ? 'שומר...' : 'שמור וסרוק הבא'}
           </button>
+
+          {onSavedAndViewResults && (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => void handleSaveAction('view_results')}
+              className="rounded-xl bg-blue-700 px-4 py-3 text-sm font-bold text-white shadow-2xs transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+            >
+              שמור וצפה בתוצאות הכיתה
+            </button>
+          )}
 
           {safeQuizUrl && (
             <a
@@ -247,6 +463,15 @@ export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
               <span aria-hidden="true">↗</span>
             </a>
           )}
+
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={onDiscardAndScanAnother}
+            className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+          >
+            סרוק שוב ללא שמירה
+          </button>
 
           {overrideCount > 0 && (
             <button
