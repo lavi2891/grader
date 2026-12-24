@@ -46,17 +46,76 @@ export function formatAnswerKey(answers: readonly OptionIndex[]): string {
   return answers.map((opt, idx) => `${idx + 1}${HEBREW_OPTIONS[opt]}`).join(', ');
 }
 
+export type DraftAnswer = OptionIndex | null;
+
+export interface ParsePartialAnswerKeySuccess {
+  ok: true;
+  /** Length equals the highest numbered question (or 0 when empty); unanswered gaps are null */
+  answers: DraftAnswer[];
+  /** 1-based question numbers that are null within answers */
+  missingQuestions: number[];
+}
+
+export type ParsePartialAnswerKeyResult = ParsePartialAnswerKeySuccess | ParseAnswerKeyError;
+
+export function createEmptyAnswerDraft(count: number): DraftAnswer[] {
+  const clamped = Math.max(1, Math.min(SHEET_LAYOUT.maxQuestions, Math.round(count)));
+  return Array.from({ length: clamped }, () => null);
+}
+
+export function resizeAnswerDraft(current: readonly DraftAnswer[], nextCount: number): DraftAnswer[] {
+  const clamped = Math.max(1, Math.min(SHEET_LAYOUT.maxQuestions, Math.round(nextCount)));
+  return Array.from({ length: clamped }, (_, idx) => current[idx] ?? null);
+}
+
+export function isCompleteAnswerDraft(answers: readonly DraftAnswer[]): answers is OptionIndex[] {
+  return answers.length >= 1 && answers.every((ans): ans is OptionIndex => ans !== null);
+}
+
+export function getMissingQuestionNumbers(answers: readonly DraftAnswer[]): number[] {
+  const missing: number[] = [];
+  for (let i = 0; i < answers.length; i++) {
+    if (answers[i] === null) {
+      missing.push(i + 1);
+    }
+  }
+  return missing;
+}
+
+export function formatPartialAnswerKey(answers: readonly DraftAnswer[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < answers.length; i++) {
+    const ans = answers[i];
+    if (ans !== null && ans !== undefined) {
+      parts.push(`${i + 1}${HEBREW_OPTIONS[ans]}`);
+    }
+  }
+  return parts.join(', ');
+}
+
+export function formatMissingQuestionsAlertHe(
+  missingQuestions: readonly number[],
+  versionLabel?: string
+): string {
+  if (missingQuestions.length === 0) return '';
+  const prefix = versionLabel ? `${versionLabel} — ` : '';
+  if (missingQuestions.length === 1) {
+    return `${prefix}יש להשלים תשובה נכונה לשאלה ${missingQuestions[0]} לפני ההדפסה`;
+  }
+  return `${prefix}יש להשלים תשובה נכונה לשאלות: ${missingQuestions.join(', ')} לפני ההדפסה`;
+}
+
 /**
- * Parses flexible Hebrew answer key formats entered by teachers:
- * - Numbered: "1א, 2ב, 3ג, 4ד", "1. א\n2. ב", "1) א  2) ב", "1 - א, 2: ב"
- * - Unnumbered sequential: "א, ב, ג, ד" or "אבגד"
+ * Parses flexible Hebrew answer key input while allowing empty input or missing question gaps
+ * (represented as null) so the teacher's quick-edit grid stays interactive while editing.
  */
-export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
+export function parsePartialHebrewAnswerKey(rawInput: string): ParsePartialAnswerKeyResult {
   const cleaned = rawInput.trim();
   if (!cleaned) {
     return {
-      ok: false,
-      errorHe: 'יש להזין לפחות תשובה אחת (לדוגמה: 1א, 2ב, 3ג, 4ד).',
+      ok: true,
+      answers: [],
+      missingQuestions: [],
     };
   }
 
@@ -66,7 +125,6 @@ export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
   const hasDigits = /\d/.test(normalized);
 
   if (!hasDigits) {
-    // Unnumbered mode: allow only א, ב, ג, ד plus common delimiters (whitespace, commas, semicolons, slashes, dots, dashes)
     const strippedDelimiters = normalized.replace(/[\s,;./\-|]+/g, '');
     if (!strippedDelimiters) {
       return {
@@ -75,7 +133,7 @@ export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
       };
     }
 
-    const answers: OptionIndex[] = [];
+    const answers: DraftAnswer[] = [];
     for (const ch of strippedDelimiters) {
       const idx = hebrewToOptionIndex(ch);
       if (idx === null) {
@@ -97,12 +155,10 @@ export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
     return {
       ok: true,
       answers,
-      compactKey: answersToCompactKey(answers),
-      formatted: formatAnswerKey(answers),
+      missingQuestions: [],
     };
   }
 
-  // Numbered mode: match pairs like "1א", "1. א", "1) א", "1 - א", "1: א", or reversed RTL paste "א 1"
   const tokenRegex = /(\d+)\s*[.):\-–—]?\s*([א-תA-Za-z])|([א-תA-Za-z])\s*[.):\-–—]?\s*(\d+)/g;
   const byNumber = new Map<number, OptionIndex>();
   let leftover = normalized;
@@ -139,7 +195,6 @@ export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
     leftover = leftover.replace(match[0], ' ');
   }
 
-  // Ensure no unrecognized garbage remained outside delimiters
   const stray = leftover.replace(/[\s,;.|/\-–—()[\]:]+/g, '');
   if (stray.length > 0) {
     return {
@@ -156,18 +211,53 @@ export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
   }
 
   const maxQ = Math.max(...byNumber.keys());
-  const answers: OptionIndex[] = [];
+  const answers: DraftAnswer[] = [];
+  const missingQuestions: number[] = [];
   for (let q = 1; q <= maxQ; q++) {
     const ans = byNumber.get(q);
     if (ans === undefined) {
-      return {
-        ok: false,
-        errorHe: `חסרה תשובה לשאלה ${q} (נמצאו שאלות עד ${maxQ}).`,
-      };
+      answers.push(null);
+      missingQuestions.push(q);
+    } else {
+      answers.push(ans);
     }
-    answers.push(ans);
   }
 
+  return {
+    ok: true,
+    answers,
+    missingQuestions,
+  };
+}
+
+/**
+ * Parses flexible Hebrew answer key formats entered by teachers:
+ * - Numbered: "1א, 2ב, 3ג, 4ד", "1. א\n2. ב", "1) א  2) ב", "1 - א, 2: ב"
+ * - Unnumbered sequential: "א, ב, ג, ד" or "אבגד"
+ */
+export function parseHebrewAnswerKey(rawInput: string): ParseAnswerKeyResult {
+  const cleaned = rawInput.trim();
+  if (!cleaned) {
+    return {
+      ok: false,
+      errorHe: 'יש להזין לפחות תשובה אחת (לדוגמה: 1א, 2ב, 3ג, 4ד).',
+    };
+  }
+
+  const partial = parsePartialHebrewAnswerKey(cleaned);
+  if (!partial.ok) {
+    return partial;
+  }
+
+  if (partial.missingQuestions.length > 0) {
+    const firstMissing = partial.missingQuestions[0]!;
+    return {
+      ok: false,
+      errorHe: `חסרה תשובה לשאלה ${firstMissing} (נמצאו שאלות עד ${partial.answers.length}).`,
+    };
+  }
+
+  const answers = partial.answers as OptionIndex[];
   return {
     ok: true,
     answers,
