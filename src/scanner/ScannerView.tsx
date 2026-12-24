@@ -20,12 +20,14 @@ export interface ScannerViewProps {
 
 type CaptureSource = 'live' | 'native' | 'file';
 
-interface TorchTrackCapabilities extends MediaTrackCapabilities {
+interface ExtendedTrackCapabilities extends MediaTrackCapabilities {
   torch?: boolean;
+  focusMode?: string[];
 }
 
-interface TorchConstraintSet extends MediaTrackConstraintSet {
+interface ExtendedConstraintSet extends MediaTrackConstraintSet {
   torch?: boolean;
+  focusMode?: string;
 }
 
 const MAX_UPLOAD_DIMENSION = 2400;
@@ -35,9 +37,11 @@ const LIVE_QR_MAX_DIM = 1440;
 const LIVE_PROBE_INTERVAL_MS = 280;
 /** Consecutive stable frames with 4 fiducials + GR1 QR before auto-capture triggers */
 const AUTO_CAPTURE_STABLE_FRAMES = 2;
+/** Max wait time for hardware still capture before falling back to <video> frame */
+const TAKE_PHOTO_TIMEOUT_MS = 3000;
 
-async function decodeFileToRgba(file: File): Promise<RawRgbaImage> {
-  const objectUrl = URL.createObjectURL(file);
+async function decodeBlobToRgba(blob: Blob): Promise<RawRgbaImage> {
+  const objectUrl = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
@@ -73,6 +77,31 @@ async function decodeFileToRgba(file: File): Promise<RawRgbaImage> {
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function takePhotoWithTimeout(
+  videoTrack: MediaStreamTrack,
+  timeoutMs = TAKE_PHOTO_TIMEOUT_MS
+): Promise<Blob> {
+  if (typeof ImageCapture === 'undefined') {
+    throw new Error('ImageCapture API is not supported');
+  }
+  const imageCapture = new ImageCapture(videoTrack);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<Blob>([
+      imageCapture.takePhoto(),
+      new Promise<Blob>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(new Error('ImageCapture.takePhoto timed out'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
   }
 }
 
@@ -340,9 +369,34 @@ export function ScannerView({
       }
 
       const videoTrack = stream.getVideoTracks()[0];
-      const capabilities = videoTrack?.getCapabilities?.() as TorchTrackCapabilities | undefined;
+      const capabilities = videoTrack?.getCapabilities?.() as
+        | ExtendedTrackCapabilities
+        | undefined;
       setTorchSupported(Boolean(capabilities?.torch));
       setTorchEnabled(false);
+
+      if (
+        videoTrack &&
+        Array.isArray(capabilities?.focusMode) &&
+        capabilities.focusMode.includes('continuous')
+      ) {
+        try {
+          const focusConstraint: ExtendedConstraintSet = { focusMode: 'continuous' };
+          await videoTrack.applyConstraints({
+            advanced: [focusConstraint],
+          });
+        } catch {
+          // Best-effort: some devices advertise continuous focus but reject runtime applyConstraints
+        }
+
+        // Re-check stale token after async applyConstraints
+        if (requestToken !== cameraStartTokenRef.current) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          return;
+        }
+      }
 
       streamRef.current = stream;
       setIsStartingCamera(false);
@@ -362,7 +416,7 @@ export function ScannerView({
 
     const nextEnabled = !torchEnabled;
     try {
-      const torchConstraint: TorchConstraintSet = { torch: nextEnabled };
+      const torchConstraint: ExtendedConstraintSet = { torch: nextEnabled };
       await videoTrack.applyConstraints({
         advanced: [torchConstraint],
       });
@@ -493,25 +547,64 @@ export function ScannerView({
       return;
     }
 
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) {
-      setScanError('לא ניתן ללכוד תמונה מהמצלמה.');
-      return;
-    }
+    // Lock immediately so auto-capture ticks and rapid taps cannot overlap during takePhoto()
+    setIsProcessing(true);
+    isProcessingRef.current = true;
+    setScanError(null);
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    await processRgbaImage(
-      {
-        data: frame.data,
-        width: frame.width,
-        height: frame.height,
-      },
-      'live'
-    );
+    let capturedImage: RawRgbaImage | null = null;
+
+    try {
+      // 1. Prefer full-resolution hardware still capture (HDR + native autofocus) when supported
+      const videoTrack = streamRef.current?.getVideoTracks()[0];
+      if (
+        typeof ImageCapture !== 'undefined' &&
+        videoTrack &&
+        videoTrack.readyState === 'live'
+      ) {
+        try {
+          const photoBlob = await takePhotoWithTimeout(videoTrack, TAKE_PHOTO_TIMEOUT_MS);
+          // Abort cleanly if the camera was closed/unmounted while waiting for takePhoto()
+          if (!streamRef.current) return;
+          capturedImage = await decodeBlobToRgba(photoBlob);
+        } catch {
+          // Fall back seamlessly to full-resolution <video> capture
+          capturedImage = null;
+        }
+      }
+
+      // 2. Fallback: capture directly from <video> at full videoWidth × videoHeight
+      if (!capturedImage) {
+        if (!streamRef.current) return;
+        const currentVideo = videoRef.current;
+        if (!currentVideo || currentVideo.videoWidth === 0 || currentVideo.videoHeight === 0) {
+          setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
+          return;
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = currentVideo.videoWidth;
+        canvas.height = currentVideo.videoHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          setScanError('לא ניתן ללכוד תמונה מהמצלמה.');
+          return;
+        }
+
+        ctx.drawImage(currentVideo, 0, 0, canvas.width, canvas.height);
+        const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        capturedImage = {
+          data: frame.data,
+          width: frame.width,
+          height: frame.height,
+        };
+      }
+
+      await processRgbaImage(capturedImage, 'live');
+    } finally {
+      setIsProcessing(false);
+      isProcessingRef.current = false;
+    }
   }, [processRgbaImage]);
 
   // Throttled ~3.5 FPS live fiducial + QR feedback loop while rear camera is active
@@ -652,7 +745,7 @@ export function ScannerView({
     isProcessingRef.current = true;
     setScanError(null);
     try {
-      const rgba = await decodeFileToRgba(file);
+      const rgba = await decodeBlobToRgba(file);
       await processRgbaImage(rgba, source);
     } catch (err: unknown) {
       setIsProcessing(false);
