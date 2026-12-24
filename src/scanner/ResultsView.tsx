@@ -210,7 +210,7 @@ export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
             </div>
             <div className="h-10 w-px bg-current opacity-20" />
             <div className="text-center">
-              <div className="text-xl font-extrabold leading-none">
+              <div dir="ltr" className="text-xl font-extrabold leading-none">
                 {graded.correctCount} / {graded.totalCount}
               </div>
               <div className="mt-1 text-[11px] font-bold opacity-80">תשובות נכונות</div>

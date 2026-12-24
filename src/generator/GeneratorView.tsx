@@ -229,8 +229,11 @@ export function GeneratorView() {
                 <label htmlFor="answer-key" className="block text-sm font-semibold text-slate-800">
                   מפתח תשובות <span className="text-red-500">*</span>
                   {parsedKey.ok && (
-                    <span className="mr-2 inline-flex items-center rounded-full bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
-                      {parsedKey.answers.length} / {SHEET_LAYOUT.maxQuestions} שאלות
+                    <span className="mr-2 inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
+                      <span dir="ltr">
+                        {parsedKey.answers.length} / {SHEET_LAYOUT.maxQuestions}
+                      </span>
+                      <span>שאלות</span>
                     </span>
                   )}
                 </label>
