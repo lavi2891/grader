@@ -51,7 +51,6 @@ interface PendingFocusTarget {
 const DEFAULT_QUESTION_COUNT = 10;
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
 
-const VERSION_PRESETS = ['טור א', 'טור ב', 'גרסה 1', 'מועד ב׳'] as const;
 const VERSION_COUNT_OPTIONS: readonly { count: VersionCount; label: string }[] = [
   { count: 1, label: 'טור אחד' },
   { count: 2, label: '2 טורים (א–ב)' },
@@ -76,9 +75,6 @@ export function GeneratorView() {
   const [title, setTitle] = useState('מבחן במתמטיקה — כיתה ח׳');
   const [versionCount, setVersionCount] = useState<VersionCount>(1);
   const [activeVersionTab, setActiveVersionTab] = useState<OptionIndex>(0);
-
-  // Single-version label (used only when versionCount === 1)
-  const [version, setVersion] = useState('טור א');
 
   // 4-slot per-version answer drafts initialized unselected (null) — NEVER auto-filled with 'א'
   const [versionAnswers, setVersionAnswers] = useState<
@@ -399,7 +395,7 @@ export function GeneratorView() {
         }
       : {
           t: title.trim(),
-          v: version.trim(),
+          v: '',
           k: activeCompactKeys[0]!,
           u: activeTrimmedUrls[0] || undefined,
           w: weightsForQr,
@@ -430,7 +426,6 @@ export function GeneratorView() {
     activeCompactKeys,
     activeTrimmedUrls,
     title,
-    version,
     qrCustomWeights,
     qrCustomBonus,
   ]);
@@ -450,7 +445,6 @@ export function GeneratorView() {
     setIsEncodingBatch(true);
     const timer = setTimeout(() => {
       const trimmedTitle = title.trim();
-      const trimmedVersion = version.trim();
       const hasAnyMultiUrl = activeTrimmedUrls.some(Boolean);
       const expectedLen = activeCompactKeys[0]!.length;
       const weightsForQr =
@@ -474,7 +468,7 @@ export function GeneratorView() {
                 }
               : {
                   t: trimmedTitle,
-                  v: trimmedVersion,
+                  v: '',
                   k: activeCompactKeys[0]!,
                   u: activeTrimmedUrls[0] || undefined,
                   s: studentName,
@@ -518,7 +512,6 @@ export function GeneratorView() {
     activeCompactKeys,
     activeTrimmedUrls,
     title,
-    version,
     rosterSelection.students,
     qrCustomWeights,
     qrCustomBonus,
@@ -1136,39 +1129,8 @@ export function GeneratorView() {
               )}
             </div>
 
-            {/* Single-version label input OR Multi-version tab bar */}
-            {!isMultiVersion ? (
-              <div>
-                <label htmlFor="quiz-version" className="block text-sm font-semibold text-slate-800">
-                  טור / גרסה
-                </label>
-                <input
-                  id="quiz-version"
-                  type="text"
-                  value={version}
-                  onChange={(e) => setVersion(e.target.value)}
-                  placeholder="לדוגמה: טור א"
-                  maxLength={30}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
-                />
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {VERSION_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setVersion(preset)}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                        version === preset
-                          ? 'bg-slate-900 text-white'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                      }`}
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
+            {/* Multi-version tab bar (only for 2–4 version quizzes) */}
+            {isMultiVersion && (
               <div className="space-y-2">
                 <div
                   role="tablist"
@@ -1677,7 +1639,7 @@ export function GeneratorView() {
               <PrintableSheet
                 svgId="printable-sheet-svg"
                 title={title}
-                version={version}
+                version=""
                 versionCount={versionCount}
                 questionCount={questionCount}
                 qrText={
@@ -1702,7 +1664,7 @@ export function GeneratorView() {
           <div className="print-only-sheet">
             <PrintableSheet
               title={title}
-              version={version}
+              version=""
               versionCount={versionCount}
               questionCount={questionCount}
               qrText={encodedQr?.qrText ?? ''}
@@ -1714,7 +1676,7 @@ export function GeneratorView() {
             <div key={sheet.key} className="print-only-sheet">
               <PrintableSheet
                 title={title}
-                version={version}
+                version=""
                 versionCount={versionCount}
                 questionCount={questionCount}
                 qrText={sheet.qrText}
