@@ -603,7 +603,7 @@ export async function decodeQrPayload(qrText: string): Promise<QrPayload> {
       }
     }
   } else {
-    if (typeof obj.v !== 'string' || typeof obj.k !== 'string') {
+    if (typeof obj.k !== 'string' || (obj.v !== undefined && typeof obj.v !== 'string')) {
       throw new Error('חסרים שדות חובה בקוד ה-QR.');
     }
     if (!COMPACT_KEY_REGEX.test(obj.k) || obj.k.length > SHEET_LAYOUT.maxQuestions) {
@@ -612,7 +612,7 @@ export async function decodeQrPayload(qrText: string): Promise<QrPayload> {
 
     result = {
       t: obj.t,
-      v: obj.v,
+      v: typeof obj.v === 'string' ? obj.v : '',
       k: obj.k,
     };
 
