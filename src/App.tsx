@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { GeneratorView } from './generator/GeneratorView';
+import { ScannerView } from './scanner/ScannerView';
 
 type AppTab = 'generate' | 'scan';
 
@@ -51,27 +52,7 @@ export function App() {
         </div>
       </header>
 
-      <main>
-        {activeTab === 'generate' ? (
-          <GeneratorView />
-        ) : (
-          <section className="no-print mx-auto max-w-2xl px-4 py-12 text-center">
-            <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-              <h2 className="text-lg font-bold text-slate-900">סריקה ובדיקה אוטומטית</h2>
-              <p className="mt-2 text-sm text-slate-600">
-                מנוע ה-OMR הקלאסי (OpenCV.js + jsQR) ומסך התוצאות יתווספו בשלבים 4–5 לאחר אישור תבנית דף ה-A4 להדפסה.
-              </p>
-              <button
-                type="button"
-                onClick={() => setActiveTab('generate')}
-                className="mt-5 rounded-xl bg-blue-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-800"
-              >
-                חזרה ליצירת דף תשובות
-              </button>
-            </div>
-          </section>
-        )}
-      </main>
+      <main>{activeTab === 'generate' ? <GeneratorView /> : <ScannerView />}</main>
     </div>
   );
 }

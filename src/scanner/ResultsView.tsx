@@ -1,0 +1,462 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { applyManualOverrides, type ManualOverrides } from '../omr/pipeline';
+import { optionIndexToHebrew } from '../shared/answerKey';
+import { sanitizeExternalUrl } from '../shared/qrCodec';
+import { SHEET_LAYOUT, getQuestionRowGeometry } from '../shared/sheetLayout';
+import { HEBREW_OPTIONS, type OptionIndex, type QuestionResult, type ScanResult } from '../shared/types';
+import { OverlayCanvas } from './OverlayCanvas';
+
+export interface ResultsViewProps {
+  scan: ScanResult;
+  onScanAnother: () => void;
+}
+
+interface RowCropPreviewProps {
+  warpedImageData: ImageData;
+  questionIndex: number;
+}
+
+/**
+ * Renders a crisp zoomed-in crop of a single question row directly from the warped sheet
+ * so the teacher can visually inspect uncertain/double-marked bubbles up close.
+ */
+function RowCropPreview({ warpedImageData, questionIndex }: RowCropPreviewProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const row = getQuestionRowGeometry(questionIndex);
+    const col = SHEET_LAYOUT.columns[row.columnIndex];
+    const px = SHEET_LAYOUT.warpPxPerMm;
+
+    const sx = Math.max(0, Math.floor((col.colLeftFrameMm - 1) * px));
+    const sy = Math.max(0, Math.floor((row.yFrameMm - 6.5) * px));
+    const sw = Math.min(warpedImageData.width - sx, Math.ceil((col.colRightFrameMm - col.colLeftFrameMm + 2) * px));
+    const sh = Math.min(warpedImageData.height - sy, Math.ceil(13 * px));
+
+    canvas.width = sw;
+    canvas.height = sh;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // Extract sub-rect into an ImageData and draw
+    const crop = ctx.createImageData(sw, sh);
+    for (let y = 0; y < sh; y++) {
+      const srcOff = ((sy + y) * warpedImageData.width + sx) * 4;
+      const dstOff = y * sw * 4;
+      crop.data.set(warpedImageData.data.subarray(srcOff, srcOff + sw * 4), dstOff);
+    }
+    ctx.putImageData(crop, 0, 0);
+  }, [warpedImageData, questionIndex]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="h-auto w-full max-w-[300px] rounded-lg border border-amber-300 bg-white"
+      aria-label={`תקריב שורת שאלה ${questionIndex + 1}`}
+    />
+  );
+}
+
+const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
+
+export function ResultsView({ scan, onScanAnother }: ResultsViewProps) {
+  const [overrides, setOverrides] = useState<ManualOverrides>({});
+  const [showOverlay, setShowOverlay] = useState(true);
+  const [highlightedQ, setHighlightedQ] = useState<number | null>(null);
+
+  // Reset overrides when a brand-new scan arrives
+  useEffect(() => {
+    setOverrides({});
+    setHighlightedQ(null);
+  }, [scan]);
+
+  const graded = useMemo(
+    () => applyManualOverrides(scan.questions, overrides),
+    [scan.questions, overrides]
+  );
+
+  const safeQuizUrl = useMemo(
+    () => (scan.payload.u ? sanitizeExternalUrl(scan.payload.u) : null),
+    [scan.payload.u]
+  );
+
+  const flaggedQuestions = useMemo(
+    () => graded.questions.filter((q) => q.needsReview),
+    [graded.questions]
+  );
+
+  const wrongCount = useMemo(
+    () => graded.questions.filter((q) => q.status === 'wrong').length,
+    [graded.questions]
+  );
+
+  const blankCount = useMemo(
+    () => graded.questions.filter((q) => q.status === 'blank').length,
+    [graded.questions]
+  );
+
+  const overrideCount = Object.keys(overrides).length;
+
+  function setQuestionOverride(questionIndex: number, value: OptionIndex | null) {
+    setOverrides((prev) => ({
+      ...prev,
+      [questionIndex]: value,
+    }));
+  }
+
+  function clearQuestionOverride(questionIndex: number) {
+    setOverrides((prev) => {
+      const next = { ...prev };
+      delete next[questionIndex];
+      return next;
+    });
+  }
+
+  const scoreTone =
+    graded.scorePercent >= 80
+      ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+      : graded.scorePercent >= 60
+        ? 'text-blue-700 bg-blue-50 border-blue-200'
+        : 'text-red-700 bg-red-50 border-red-200';
+
+  const barColor =
+    graded.scorePercent >= 80
+      ? 'bg-emerald-600'
+      : graded.scorePercent >= 60
+        ? 'bg-blue-600'
+        : 'bg-red-600';
+
+  function statusBadge(q: QuestionResult) {
+    switch (q.status) {
+      case 'correct':
+        return (
+          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800">
+            נכון
+          </span>
+        );
+      case 'wrong':
+        return (
+          <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs font-bold text-red-800">
+            שגוי
+          </span>
+        );
+      case 'uncertain':
+        return (
+          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-900">
+            לבדיקה ידנית
+          </span>
+        );
+      case 'blank':
+        return (
+          <span className="rounded-full bg-slate-200 px-2 py-0.5 text-xs font-bold text-slate-700">
+            ריק
+          </span>
+        );
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+      {/* Top Score & Metadata Summary Card */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+        <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xl font-extrabold text-slate-900">{scan.payload.t}</h2>
+              {scan.payload.v && (
+                <span className="rounded-lg bg-slate-900 px-2.5 py-0.5 text-xs font-bold text-white">
+                  {scan.payload.v}
+                </span>
+              )}
+              {scan.rotated180 && (
+                <span className="rounded-lg bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700">
+                  זוהה דף הפוך (180°) ותוקן אוטומטית
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-semibold">
+              <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-emerald-800">
+                נכון: {graded.correctCount}
+              </span>
+              <span className="rounded-full bg-red-50 px-2.5 py-1 text-red-800">
+                שגוי: {wrongCount}
+              </span>
+              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
+                ריק: {blankCount}
+              </span>
+              {graded.flaggedCount > 0 && (
+                <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-900">
+                  לבדיקה ידנית: {graded.flaggedCount}
+                </span>
+              )}
+              {overrideCount > 0 && (
+                <span className="rounded-full bg-indigo-50 px-2.5 py-1 text-indigo-800">
+                  תיקונים ידניים: {overrideCount}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Numeric Score Badge */}
+          <div className={`flex items-center gap-4 rounded-2xl border px-5 py-3 ${scoreTone}`}>
+            <div className="text-center">
+              <div className="text-3xl font-black leading-none">{graded.scorePercent}</div>
+              <div className="mt-1 text-[11px] font-bold opacity-80">ציון</div>
+            </div>
+            <div className="h-10 w-px bg-current opacity-20" />
+            <div className="text-center">
+              <div className="text-xl font-extrabold leading-none">
+                {graded.correctCount} / {graded.totalCount}
+              </div>
+              <div className="mt-1 text-[11px] font-bold opacity-80">תשובות נכונות</div>
+            </div>
+          </div>
+        </div>
+
+        {/* Score progress bar */}
+        <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+            style={{ width: `${graded.scorePercent}%` }}
+          />
+        </div>
+
+        {/* Primary Action Bar */}
+        <div className="mt-5 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={onScanAnother}
+            className="rounded-xl bg-blue-700 px-5 py-2.5 text-sm font-bold text-white shadow-xs transition hover:bg-blue-800"
+          >
+            סריקת דף נוסף
+          </button>
+
+          {safeQuizUrl && (
+            <a
+              href={safeQuizUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm font-bold text-blue-800 transition hover:bg-blue-100"
+            >
+              <span>פתיחת מסמך המבחן</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          )}
+
+          {overrideCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setOverrides({})}
+              className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              איפוס כל התיקונים הידניים
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Manual Review Flags Alert Section */}
+      {flaggedQuestions.length > 0 && (
+        <section
+          aria-label="שאלות לבדיקה ידנית"
+          className="rounded-2xl border-2 border-amber-300 bg-amber-50/80 p-5 shadow-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-extrabold text-amber-950">
+                נדרשת בדיקה ידנית ({flaggedQuestions.length}{' '}
+                {flaggedQuestions.length === 1 ? 'שאלה' : 'שאלות'})
+              </h3>
+              <p className="mt-0.5 text-xs text-amber-900/80">
+                בחר את התשובה שהתלמיד/ה סימן בפועל כדי לעדכן את הציון הסופי מיידית.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 space-y-3">
+            {flaggedQuestions.map((q) => (
+              <div
+                key={q.questionIndex}
+                onMouseEnter={() => setHighlightedQ(q.questionIndex)}
+                className="flex flex-col gap-3 rounded-xl border border-amber-200 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="space-y-2">
+                  <div className="text-sm font-bold text-amber-950">
+                    {q.reviewMessageHe ?? `שאלה ${q.questionNumber} לבדיקה ידנית`}
+                  </div>
+                  <div className="text-xs text-slate-600">
+                    תשובה נכונה במפתח:{' '}
+                    <span className="font-bold text-emerald-700">
+                      {optionIndexToHebrew(q.correctOption)}
+                    </span>
+                  </div>
+                  <RowCropPreview
+                    warpedImageData={scan.warpedImageData}
+                    questionIndex={q.questionIndex}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {OPTION_INDICES.map((optIdx) => (
+                    <button
+                      key={optIdx}
+                      type="button"
+                      onClick={() => setQuestionOverride(q.questionIndex, optIdx)}
+                      className={`h-10 w-10 rounded-xl border text-sm font-bold transition ${
+                        optIdx === q.correctOption
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-600 hover:text-white'
+                          : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-900 hover:text-white'
+                      }`}
+                      title={`קבע תשובה ${HEBREW_OPTIONS[optIdx]}`}
+                    >
+                      {HEBREW_OPTIONS[optIdx]}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setQuestionOverride(q.questionIndex, null)}
+                    className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  >
+                    ריק
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Main Content Split: Visual Overlay + Full Question Breakdown */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
+        {/* Visual Color-Coded Overlay */}
+        <section className="space-y-3 lg:col-span-6">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-800">שכבת סימון על הדף הסרוק</h3>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+              <input
+                type="checkbox"
+                checked={showOverlay}
+                onChange={(e) => setShowOverlay(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+              />
+              הצג סימוני בדיקה
+            </label>
+          </div>
+
+          <OverlayCanvas
+            warpedImageData={scan.warpedImageData}
+            questions={graded.questions}
+            showOverlay={showOverlay}
+            highlightedQuestionIndex={highlightedQ}
+            onSelectQuestion={(idx) => setHighlightedQ(idx)}
+          />
+        </section>
+
+        {/* Full Per-Question Table with One-Tap Manual Overrides */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5 lg:col-span-6">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-800">פירוט מלא לפי שאלה</h3>
+            <span className="text-xs text-slate-500">לחץ על אות לתיקון ידני</span>
+          </div>
+
+          <div className="max-h-[680px] space-y-2 overflow-y-auto pl-1">
+            {graded.questions.map((q) => {
+              const isOverridden = Object.prototype.hasOwnProperty.call(overrides, q.questionIndex);
+              const isHighlighted = highlightedQ === q.questionIndex;
+
+              return (
+                <div
+                  key={q.questionIndex}
+                  onClick={() => setHighlightedQ(q.questionIndex)}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition ${
+                    isHighlighted
+                      ? 'border-blue-400 bg-blue-50/50'
+                      : q.needsReview
+                        ? 'border-amber-300 bg-amber-50/50'
+                        : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <span className="w-7 text-sm font-extrabold text-slate-700">
+                      {q.questionNumber}.
+                    </span>
+                    {statusBadge(q)}
+                    <span className="text-xs text-slate-500">
+                      מפתח:{' '}
+                      <strong className="text-slate-800">
+                        {optionIndexToHebrew(q.correctOption)}
+                      </strong>
+                    </span>
+                    {isOverridden && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          clearQuestionOverride(q.questionIndex);
+                        }}
+                        className="text-[11px] font-semibold text-indigo-700 underline hover:text-indigo-900"
+                      >
+                        איפוס
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {OPTION_INDICES.map((optIdx) => {
+                      const isSelected = q.detectedOption === optIdx;
+                      const isCorrectOpt = q.correctOption === optIdx;
+                      let btnStyle = 'bg-slate-100 text-slate-700 hover:bg-slate-200';
+                      if (isSelected && q.status === 'correct') {
+                        btnStyle = 'bg-emerald-600 text-white';
+                      } else if (isSelected && q.status === 'wrong') {
+                        btnStyle = 'bg-red-600 text-white';
+                      } else if (isSelected && q.status === 'uncertain') {
+                        btnStyle = 'bg-amber-500 text-white';
+                      } else if (isCorrectOpt) {
+                        btnStyle =
+                          'border border-emerald-400 bg-emerald-50 text-emerald-800 hover:bg-emerald-100';
+                      }
+
+                      return (
+                        <button
+                          key={optIdx}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setQuestionOverride(q.questionIndex, optIdx);
+                          }}
+                          className={`h-8 w-8 rounded-lg text-xs font-bold transition ${btnStyle}`}
+                        >
+                          {HEBREW_OPTIONS[optIdx]}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setQuestionOverride(q.questionIndex, null);
+                      }}
+                      className={`h-8 rounded-lg px-2 text-[11px] font-bold transition ${
+                        q.detectedOption === null && q.status === 'blank'
+                          ? 'bg-slate-700 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      ריק
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
