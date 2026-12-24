@@ -1,0 +1,146 @@
+import { describe, expect, it } from 'vitest';
+import {
+  WEAK_QUESTION_THRESHOLD_PERCENT,
+  computeClassSummary,
+  computeItemAnalysis,
+  sortScanRecords,
+} from '../results/analytics';
+import { UTF8_BOM, buildClipboardTsv, buildExcelCsv, escapeCsvField } from '../results/exportGrades';
+import type { OptionIndex, StoredScanRecord } from '../shared/types';
+
+function makeRecord(
+  id: string,
+  studentName: string,
+  answers: (OptionIndex | null)[],
+  scorePercent: number,
+  correctCount: number,
+  scannedAt: number
+): StoredScanRecord {
+  return {
+    id,
+    sessionSignature: 'sig-1',
+    studentName,
+    normalizedStudentName: studentName.toLowerCase(),
+    fromQrStudent: true,
+    answers,
+    statuses: answers.map((a) => (a === null ? 'blank' : 'correct')),
+    correctCount,
+    totalCount: answers.length,
+    scorePercent,
+    flaggedCount: 0,
+    overrideCount: 0,
+    scannedAt,
+    updatedAt: scannedAt,
+  };
+}
+
+describe('Class analytics (KPIs, item/distractor breakdown, sorting)', () => {
+  it('computes empty, odd, and even medians alongside average/min/max', () => {
+    expect(computeClassSummary([])).toEqual({
+      count: 0,
+      average: null,
+      median: null,
+      min: null,
+      max: null,
+      flaggedScansCount: 0,
+    });
+
+    const odd = [
+      makeRecord('1', 'גיל', [0, 1], 50, 1, 1000),
+      makeRecord('2', 'אבי', [0, 1], 100, 2, 2000),
+      makeRecord('3', 'דנה', [0, 1], 75, 1, 3000),
+    ];
+    const oddStats = computeClassSummary(odd);
+    expect(oddStats.count).toBe(3);
+    expect(oddStats.average).toBe(75);
+    expect(oddStats.median).toBe(75);
+    expect(oddStats.min).toBe(50);
+    expect(oddStats.max).toBe(100);
+
+    const even = [...odd, makeRecord('4', 'בני', [0, 1], 90, 2, 4000)];
+    const evenStats = computeClassSummary(even);
+    expect(evenStats.median).toBe(82.5);
+  });
+
+  it('computes per-question distractor percentages, top distractor, and <60% weak flag', () => {
+    // Key: Q1=א(0), Q2=ב(1), Q3=ג(2)
+    const records = [
+      makeRecord('1', 'תלמיד 1', [0, 0, 2], 67, 2, 1000),
+      makeRecord('2', 'תלמיד 2', [0, 0, 2], 67, 2, 2000),
+      makeRecord('3', 'תלמיד 3', [0, 1, null], 67, 2, 3000),
+      makeRecord('4', 'תלמיד 4', [1, 0, 2], 33, 1, 4000),
+    ];
+
+    const items = computeItemAnalysis('012', records);
+    expect(WEAK_QUESTION_THRESHOLD_PERCENT).toBe(60);
+    expect(items).toHaveLength(3);
+
+    // Q1: 3/4 correct (75%) -> strong
+    expect(items[0]?.correctPercent).toBe(75);
+    expect(items[0]?.isWeak).toBe(false);
+    expect(items[0]?.optionCounts).toEqual([3, 1, 0, 0]);
+    expect(items[0]?.topDistractor).toEqual({ optionIndex: 1, count: 1, percent: 25 });
+
+    // Q2: 1/4 correct (25%) -> weak (<60%), distractor א chosen by 3/4 (75%)
+    expect(items[1]?.correctPercent).toBe(25);
+    expect(items[1]?.isWeak).toBe(true);
+    expect(items[1]?.optionCounts).toEqual([3, 1, 0, 0]);
+    expect(items[1]?.topDistractor).toEqual({ optionIndex: 0, count: 3, percent: 75 });
+
+    // Q3: 3/4 correct (75%), 1 blank (25%), no wrong distractor
+    expect(items[2]?.correctPercent).toBe(75);
+    expect(items[2]?.blankCount).toBe(1);
+    expect(items[2]?.blankPercent).toBe(25);
+    expect(items[2]?.topDistractor).toBeNull();
+  });
+
+  it('sorts records cleanly by Hebrew alphabetical order (א–ת) and by score', () => {
+    const records = [
+      makeRecord('1', 'נועה', [0], 80, 1, 1000),
+      makeRecord('2', 'אבי', [0], 100, 1, 2000),
+      makeRecord('3', 'גיל', [0], 60, 1, 3000),
+    ];
+
+    expect(sortScanRecords(records, 'name_asc').map((r) => r.studentName)).toEqual([
+      'אבי',
+      'גיל',
+      'נועה',
+    ]);
+    expect(sortScanRecords(records, 'score_desc').map((r) => r.scorePercent)).toEqual([100, 80, 60]);
+    expect(sortScanRecords(records, 'score_asc').map((r) => r.scorePercent)).toEqual([60, 80, 100]);
+  });
+});
+
+describe('Excel UTF-8 BOM CSV & TSV clipboard export', () => {
+  it('prepends UTF-8 BOM, maps Hebrew answers, quotes commas, and neutralizes formula injection', () => {
+    const records = [
+      makeRecord('1', 'ישראלי, נועה', [0, 1, null, 3], 75, 3, Date.UTC(2026, 4, 1, 9, 30)),
+      makeRecord('2', '=SUM(A1:A2)', [2, 2, 2, 2], 25, 1, Date.UTC(2026, 4, 1, 9, 35)),
+    ];
+
+    const csv = buildExcelCsv({ answerKey: '0123' }, records);
+    expect(csv.startsWith(UTF8_BOM)).toBe(true);
+
+    const lines = csv.slice(1).trim().split('\r\n');
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe('שם תלמיד/ה,ציון,תשובות נכונות,סה״כ שאלות,זמן סריקה,ש1,ש2,ש3,ש4');
+    expect(lines[1]).toContain('"ישראלי, נועה",75,3,4,');
+    expect(lines[1]?.endsWith(',א,ב,ריק,ד')).toBe(true);
+    expect(lines[2]).toContain("'=SUM(A1:A2),25,1,4,");
+
+    expect(escapeCsvField('+1234')).toBe("'+1234");
+    expect(escapeCsvField('a"b')).toBe('"a""b"');
+  });
+
+  it('builds clean tab-separated clipboard output for Excel / Google Sheets / Mashov', () => {
+    const records = [
+      makeRecord('1', 'דנה\tלוי', [0, null], 50, 1, 1000),
+    ];
+
+    const tsv = buildClipboardTsv({ answerKey: '01' }, records);
+    const lines = tsv.split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe('שם תלמיד/ה\tציון\tתשובות נכונות\tסה״כ שאלות\tש1\tש2');
+    expect(lines[1]).toBe('דנה לוי\t50\t1\t2\tא\tריק');
+  });
+});
