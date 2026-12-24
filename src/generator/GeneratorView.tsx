@@ -5,6 +5,7 @@ import {
 } from '../shared/answerKey';
 import {
   encodeQrPayload,
+  getVersionLabel,
   sanitizeExternalUrl,
   type EncodedQrResult,
 } from '../shared/qrCodec';
@@ -15,15 +16,23 @@ import { buildQrSvgData, type QrSvgData } from './qrSvg';
 import { RosterManager, type RosterSelection } from './RosterManager';
 
 type PrintMode = 'single' | 'named_class';
+type VersionCount = 1 | 2 | 3 | 4;
 
 interface NamedBatchSheet {
   key: string;
   studentName: string;
   qrText: string;
   compactedUrl?: string;
+  compactedUrls?: string[];
 }
 
 const VERSION_PRESETS = ['טור א', 'טור ב', 'גרסה 1', 'מועד ב׳'] as const;
+const VERSION_COUNT_OPTIONS: readonly { count: VersionCount; label: string }[] = [
+  { count: 1, label: 'טור אחד' },
+  { count: 2, label: '2 טורים (א–ב)' },
+  { count: 3, label: '3 טורים (א–ג)' },
+  { count: 4, label: '4 טורים (א–ד)' },
+];
 
 const SAMPLE_20_KEY =
   '1א, 2ב, 3ג, 4ד, 5א, 6ג, 7ב, 8ד, 9א, 10ב, 11ג, 12ד, 13ב, 14א, 15ג, 16ד, 17א, 18ב, 19ג, 20ד';
@@ -33,12 +42,32 @@ const SAMPLE_30_KEY = Array.from(
   (_, i) => `${i + 1}${HEBREW_OPTIONS[(i * 3 + 1) % 4]!}`
 ).join(', ');
 
+function buildShiftedAnswers(base: readonly OptionIndex[], shift: number): OptionIndex[] {
+  return base.map((ans) => ((ans + shift) % 4) as OptionIndex);
+}
+
 export function GeneratorView() {
   const [printMode, setPrintMode] = useState<PrintMode>('single');
   const [title, setTitle] = useState('מבחן במתמטיקה — כיתה ח׳');
+  const [versionCount, setVersionCount] = useState<VersionCount>(1);
+  const [activeVersionTab, setActiveVersionTab] = useState<OptionIndex>(0);
+
+  // Single-version label (used only when versionCount === 1)
   const [version, setVersion] = useState('טור א');
-  const [quizUrl, setQuizUrl] = useState('');
-  const [answerKeyInput, setAnswerKeyInput] = useState(SAMPLE_20_KEY);
+
+  // 4-slot per-version inputs (slot 0 is also the single-version answer key & URL)
+  const [versionKeyInputs, setVersionKeyInputs] = useState<[string, string, string, string]>(() => [
+    SAMPLE_20_KEY,
+    '',
+    '',
+    '',
+  ]);
+  const [versionUrls, setVersionUrls] = useState<[string, string, string, string]>([
+    '',
+    '',
+    '',
+    '',
+  ]);
 
   // Single-sheet QR state
   const [encodedQr, setEncodedQr] = useState<EncodedQrResult | null>(null);
@@ -50,22 +79,69 @@ export function GeneratorView() {
   const [isEncodingBatch, setIsEncodingBatch] = useState(false);
   const [previewStudentIndex, setPreviewStudentIndex] = useState(0);
 
+  const isMultiVersion = versionCount > 1;
+  const effectiveTab: OptionIndex = isMultiVersion
+    ? (Math.min(activeVersionTab, versionCount - 1) as OptionIndex)
+    : 0;
+
   const handleRosterChange = useCallback((selection: RosterSelection) => {
     setRosterSelection(selection);
   }, []);
 
-  const parsedKey = useMemo(() => parseHebrewAnswerKey(answerKeyInput), [answerKeyInput]);
+  const parsedKeys = useMemo(
+    () => versionKeyInputs.map((input) => parseHebrewAnswerKey(input)),
+    [versionKeyInputs]
+  );
 
-  const urlValidationError = useMemo(() => {
-    const trimmed = quizUrl.trim();
-    if (!trimmed) return null;
-    return sanitizeExternalUrl(trimmed)
-      ? null
-      : 'כתובת הקישור אינה תקינה — יש להתחיל ב-https:// או http://';
-  }, [quizUrl]);
+  const activeParsedKeys = useMemo(
+    () => parsedKeys.slice(0, versionCount),
+    [parsedKeys, versionCount]
+  );
 
+  const activeParsedKey = parsedKeys[effectiveTab]!;
+
+  const activeUrlErrors = useMemo(
+    () =>
+      versionUrls.slice(0, versionCount).map((raw) => {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        return sanitizeExternalUrl(trimmed)
+          ? null
+          : 'כתובת הקישור אינה תקינה — יש להתחיל ב-https:// או http://';
+      }),
+    [versionUrls, versionCount]
+  );
+
+  const activeUrlError = activeUrlErrors[effectiveTab] ?? null;
+  const hasAnyUrlError = activeUrlErrors.some(Boolean);
+
+  // Validate that all active versions are valid and have the exact same question count
+  const versionLengthMismatchHe = useMemo(() => {
+    if (!isMultiVersion) return null;
+    if (!activeParsedKeys.every((p) => p.ok)) return null;
+    const counts = activeParsedKeys.map((p) => (p.ok ? p.answers.length : 0));
+    const firstLen = counts[0]!;
+    if (counts.every((c) => c === firstLen)) return null;
+    const detail = counts
+      .map((c, idx) => `${getVersionLabel(idx as OptionIndex)}: ${c}`)
+      .join(', ');
+    return `לכל הטורים חייב להיות אותו מספר שאלות (${detail}).`;
+  }, [isMultiVersion, activeParsedKeys]);
+
+  const allKeysValid = activeParsedKeys.every((p) => p.ok);
   const isTitleValid = title.trim().length > 0;
-  const isFormValid = isTitleValid && parsedKey.ok && !urlValidationError;
+  const isFormValid =
+    isTitleValid && allKeysValid && !versionLengthMismatchHe && !hasAnyUrlError;
+
+  const activeCompactKeys = useMemo(() => {
+    if (!allKeysValid) return null;
+    return activeParsedKeys.map((p) => (p.ok ? p.compactKey : ''));
+  }, [allKeysValid, activeParsedKeys]);
+
+  const activeTrimmedUrls = useMemo(
+    () => versionUrls.slice(0, versionCount).map((u) => u.trim()),
+    [versionUrls, versionCount]
+  );
 
   // Keep previewStudentIndex in bounds whenever student list shrinks
   useEffect(() => {
@@ -76,23 +152,54 @@ export function GeneratorView() {
     }
   }, [rosterSelection.students.length, previewStudentIndex]);
 
+  function handleVersionCountChange(nextCount: VersionCount) {
+    if (nextCount > versionCount) {
+      const baseParsed = parsedKeys[0];
+      if (baseParsed && baseParsed.ok) {
+        const targetLen = baseParsed.answers.length;
+        setVersionKeyInputs((prev) => {
+          const next: [string, string, string, string] = [...prev];
+          for (let i: number = versionCount; i < nextCount; i++) {
+            const existing = parseHebrewAnswerKey(next[i]!);
+            if (!existing.ok || existing.answers.length !== targetLen) {
+              next[i] = formatAnswerKey(buildShiftedAnswers(baseParsed.answers, i));
+            }
+          }
+          return next;
+        });
+      }
+    }
+    setVersionCount(nextCount);
+    if (activeVersionTab >= nextCount) {
+      setActiveVersionTab((nextCount - 1) as OptionIndex);
+    }
+  }
+
   // Encode single-sheet QR (instant, no debounce)
   useEffect(() => {
     if (printMode !== 'single') return;
     let cancelled = false;
 
-    if (!isFormValid || !parsedKey.ok) {
+    if (!isFormValid || !activeCompactKeys) {
       setEncodedQr(null);
       setQrError(null);
       return;
     }
 
-    encodeQrPayload({
-      t: title.trim(),
-      v: version.trim(),
-      k: parsedKey.compactKey,
-      u: quizUrl.trim() || undefined,
-    })
+    const payload = isMultiVersion
+      ? {
+          t: title.trim(),
+          ks: activeCompactKeys,
+          us: activeTrimmedUrls.some(Boolean) ? activeTrimmedUrls : undefined,
+        }
+      : {
+          t: title.trim(),
+          v: version.trim(),
+          k: activeCompactKeys[0]!,
+          u: activeTrimmedUrls[0] || undefined,
+        };
+
+    encodeQrPayload(payload)
       .then((result) => {
         if (!cancelled) {
           setEncodedQr(result);
@@ -109,14 +216,22 @@ export function GeneratorView() {
     return () => {
       cancelled = true;
     };
-  }, [printMode, isFormValid, parsedKey, title, version, quizUrl]);
+  }, [
+    printMode,
+    isFormValid,
+    isMultiVersion,
+    activeCompactKeys,
+    activeTrimmedUrls,
+    title,
+    version,
+  ]);
 
   // Encode per-student QR codes in named batch mode (lightly debounced for smooth typing)
   useEffect(() => {
     if (printMode !== 'named_class') return;
     let cancelled = false;
 
-    if (!isFormValid || !parsedKey.ok || rosterSelection.students.length === 0) {
+    if (!isFormValid || !activeCompactKeys || rosterSelection.students.length === 0) {
       setBatchSheets([]);
       setIsEncodingBatch(false);
       setQrError(null);
@@ -125,25 +240,34 @@ export function GeneratorView() {
 
     setIsEncodingBatch(true);
     const timer = setTimeout(() => {
-      const compactKey = parsedKey.compactKey;
       const trimmedTitle = title.trim();
       const trimmedVersion = version.trim();
-      const trimmedUrl = quizUrl.trim() || undefined;
+      const hasAnyMultiUrl = activeTrimmedUrls.some(Boolean);
 
       Promise.all(
         rosterSelection.students.map(async (studentName, idx): Promise<NamedBatchSheet> => {
-          const encoded = await encodeQrPayload({
-            t: trimmedTitle,
-            v: trimmedVersion,
-            k: compactKey,
-            u: trimmedUrl,
-            s: studentName,
-          });
+          const encoded = await encodeQrPayload(
+            isMultiVersion
+              ? {
+                  t: trimmedTitle,
+                  ks: activeCompactKeys,
+                  us: hasAnyMultiUrl ? activeTrimmedUrls : undefined,
+                  s: studentName,
+                }
+              : {
+                  t: trimmedTitle,
+                  v: trimmedVersion,
+                  k: activeCompactKeys[0]!,
+                  u: activeTrimmedUrls[0] || undefined,
+                  s: studentName,
+                }
+          );
           return {
             key: `${idx}-${studentName}`,
             studentName,
             qrText: encoded.qrText,
             compactedUrl: encoded.compactedUrl,
+            compactedUrls: encoded.compactedUrls,
           };
         })
       )
@@ -167,7 +291,16 @@ export function GeneratorView() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [printMode, isFormValid, parsedKey, title, version, quizUrl, rosterSelection.students]);
+  }, [
+    printMode,
+    isFormValid,
+    isMultiVersion,
+    activeCompactKeys,
+    activeTrimmedUrls,
+    title,
+    version,
+    rosterSelection.students,
+  ]);
 
   // Compute QR density diagnostics (in named batch mode, inspect the longest student name / worst case)
   const qrMetrics: QrSvgData | null = useMemo(() => {
@@ -194,7 +327,11 @@ export function GeneratorView() {
     }
   }, [printMode, encodedQr, batchSheets]);
 
-  const questionCount = parsedKey.ok ? parsedKey.answers.length : 10;
+  const questionCount = activeParsedKey.ok
+    ? activeParsedKey.answers.length
+    : parsedKeys[0]!.ok
+      ? parsedKeys[0]!.answers.length
+      : 10;
 
   const activePreviewSheet =
     printMode === 'named_class' ? (batchSheets[previewStudentIndex] ?? null) : null;
@@ -211,21 +348,67 @@ export function GeneratorView() {
         !isEncodingBatch &&
         batchSheets.length === rosterSelection.students.length;
 
+  function updateVersionKeyInput(tabIdx: OptionIndex, value: string) {
+    setVersionKeyInputs((prev) => {
+      const next = [...prev] as [string, string, string, string];
+      next[tabIdx] = value;
+      return next;
+    });
+  }
+
+  function updateVersionUrl(tabIdx: OptionIndex, value: string) {
+    setVersionUrls((prev) => {
+      const next = [...prev] as [string, string, string, string];
+      next[tabIdx] = value;
+      return next;
+    });
+  }
+
   function handleOptionClick(qIndex: number, optIdx: OptionIndex) {
-    if (!parsedKey.ok) return;
-    const next = [...parsedKey.answers];
+    if (!activeParsedKey.ok) return;
+    const next = [...activeParsedKey.answers];
     next[qIndex] = optIdx;
-    setAnswerKeyInput(formatAnswerKey(next));
+    updateVersionKeyInput(effectiveTab, formatAnswerKey(next));
   }
 
   function handleQuestionCountChange(newCount: number) {
     const clamped = Math.max(1, Math.min(SHEET_LAYOUT.maxQuestions, newCount));
-    const current = parsedKey.ok ? parsedKey.answers : [];
-    const next: OptionIndex[] = Array.from(
-      { length: clamped },
-      (_, idx) => current[idx] ?? 0
-    );
-    setAnswerKeyInput(formatAnswerKey(next));
+    setVersionKeyInputs((prev) => {
+      const next = [...prev] as [string, string, string, string];
+      const countToUpdate = isMultiVersion ? versionCount : 1;
+      for (let i = 0; i < countToUpdate; i++) {
+        const parsed = parseHebrewAnswerKey(prev[i]!);
+        const current = parsed.ok ? parsed.answers : [];
+        const resized: OptionIndex[] = Array.from(
+          { length: clamped },
+          (_, idx) => current[idx] ?? ((idx + i) % 4 as OptionIndex)
+        );
+        next[i] = formatAnswerKey(resized);
+      }
+      return next;
+    });
+  }
+
+  function handleLoadSample(sampleKey: string) {
+    if (!isMultiVersion) {
+      updateVersionKeyInput(0, sampleKey);
+      return;
+    }
+    const parsedSample = parseHebrewAnswerKey(sampleKey);
+    if (!parsedSample.ok) return;
+    setVersionKeyInputs((prev) => {
+      const next = [...prev] as [string, string, string, string];
+      for (let i = 0; i < versionCount; i++) {
+        next[i] = formatAnswerKey(buildShiftedAnswers(parsedSample.answers, i));
+      }
+      return next;
+    });
+  }
+
+  function handleCopyFromVersionA() {
+    const base = parsedKeys[0];
+    if (!base || !base.ok || effectiveTab === 0) return;
+    updateVersionKeyInput(effectiveTab, formatAnswerKey(base.answers));
   }
 
   function handlePrint() {
@@ -253,12 +436,18 @@ export function GeneratorView() {
     URL.revokeObjectURL(url);
   }
 
-  const sampleCompactedUrl =
-    printMode === 'single' ? encodedQr?.compactedUrl : batchSheets[0]?.compactedUrl;
+  const currentUrlValue = versionUrls[effectiveTab]!;
+  const currentCompactedUrl = isMultiVersion
+    ? printMode === 'single'
+      ? encodedQr?.compactedUrls?.[effectiveTab]
+      : batchSheets[0]?.compactedUrls?.[effectiveTab]
+    : printMode === 'single'
+      ? encodedQr?.compactedUrl
+      : batchSheets[0]?.compactedUrl;
   const isUrlCompacted =
-    Boolean(sampleCompactedUrl) &&
-    sampleCompactedUrl !== quizUrl.trim() &&
-    /^(gd|gdf|gdoc|gslides|gsheets):/.test(sampleCompactedUrl!);
+    Boolean(currentCompactedUrl) &&
+    currentCompactedUrl !== currentUrlValue.trim() &&
+    /^(gd|gdf|gdoc|gslides|gsheets):/.test(currentCompactedUrl!);
 
   return (
     <>
@@ -329,57 +518,150 @@ export function GeneratorView() {
               )}
             </div>
 
-            {/* Version / Column */}
+            {/* Number of Versions (1 = classic single-version, 2..4 = universal multi-version sheet) */}
             <div>
-              <label htmlFor="quiz-version" className="block text-sm font-semibold text-slate-800">
-                טור / גרסה
-              </label>
-              <input
-                id="quiz-version"
-                type="text"
-                value={version}
-                onChange={(e) => setVersion(e.target.value)}
-                placeholder="לדוגמה: טור א"
-                maxLength={30}
-                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
-              />
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {VERSION_PRESETS.map((preset) => (
+              <span className="block text-sm font-semibold text-slate-800">מספר טורים במבחן</span>
+              <div
+                role="radiogroup"
+                aria-label="מספר טורים במבחן"
+                className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 sm:grid-cols-4"
+              >
+                {VERSION_COUNT_OPTIONS.map((opt) => (
                   <button
-                    key={preset}
+                    key={opt.count}
                     type="button"
-                    onClick={() => setVersion(preset)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                      version === preset
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    role="radio"
+                    aria-checked={versionCount === opt.count}
+                    onClick={() => handleVersionCountChange(opt.count)}
+                    className={`rounded-lg px-2 py-1.5 text-xs font-bold transition ${
+                      versionCount === opt.count
+                        ? 'bg-white text-blue-800 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {preset}
+                    {opt.label}
                   </button>
                 ))}
               </div>
+              {isMultiVersion && (
+                <p className="mt-1.5 text-xs text-blue-800">
+                  דף אוניברסלי אחד לכל הכיתה: כל {versionCount} מפתחות התשובות מוצפנים ב-QR, והתלמיד/ה מסמן/ת את הטור שקיבל/ה בראש הדף.
+                </p>
+              )}
             </div>
 
-            {/* Optional Quiz Document URL */}
+            {/* Single-version label input OR Multi-version tab bar */}
+            {!isMultiVersion ? (
+              <div>
+                <label htmlFor="quiz-version" className="block text-sm font-semibold text-slate-800">
+                  טור / גרסה
+                </label>
+                <input
+                  id="quiz-version"
+                  type="text"
+                  value={version}
+                  onChange={(e) => setVersion(e.target.value)}
+                  placeholder="לדוגמה: טור א"
+                  maxLength={30}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {VERSION_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setVersion(preset)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                        version === preset
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div
+                  role="tablist"
+                  aria-label="בחירת טור לעריכה"
+                  className="flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1.5"
+                >
+                  {Array.from({ length: versionCount }, (_, i) => {
+                    const idx = i as OptionIndex;
+                    const p = parsedKeys[idx]!;
+                    const hasErr = !p.ok || Boolean(activeUrlErrors[idx]);
+                    const isSelected = effectiveTab === idx;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        onClick={() => setActiveVersionTab(idx)}
+                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-extrabold transition ${
+                          isSelected
+                            ? 'bg-blue-700 text-white shadow-xs'
+                            : 'bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span>{getVersionLabel(idx)}</span>
+                        {hasErr ? (
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 text-[10px] ${
+                              isSelected ? 'bg-red-500 text-white' : 'bg-red-100 text-red-700'
+                            }`}
+                          >
+                            !
+                          </span>
+                        ) : (
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 text-[10px] ${
+                              isSelected
+                                ? 'bg-blue-600 text-blue-50'
+                                : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {p.ok ? `${p.answers.length}✓` : ''}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {versionLengthMismatchHe && (
+                  <p className="rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                    {versionLengthMismatchHe}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Optional Quiz Document URL (per active version when multi-version) */}
             <div>
               <label htmlFor="quiz-url" className="block text-sm font-semibold text-slate-800">
-                קישור למסמך המבחן <span className="font-normal text-slate-400">(אופציונלי)</span>
+                {isMultiVersion
+                  ? `קישור למסמך ${getVersionLabel(effectiveTab)}`
+                  : 'קישור למסמך המבחן'}{' '}
+                <span className="font-normal text-slate-400">(אופציונלי)</span>
               </label>
               <input
                 id="quiz-url"
                 type="url"
                 dir="ltr"
-                value={quizUrl}
-                onChange={(e) => setQuizUrl(e.target.value)}
+                value={currentUrlValue}
+                onChange={(e) => updateVersionUrl(effectiveTab, e.target.value)}
                 placeholder="https://drive.google.com/file/d/.../view"
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-left text-sm text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
               />
-              {urlValidationError ? (
-                <p className="mt-1 text-xs font-medium text-red-600">{urlValidationError}</p>
+              {activeUrlError ? (
+                <p className="mt-1 text-xs font-medium text-red-600">{activeUrlError}</p>
               ) : isUrlCompacted ? (
                 <p className="mt-1 text-xs font-medium text-emerald-700">
-                  קישור Google כווץ אוטומטית ({sampleCompactedUrl?.split(':')[0]}:) לשמירה על קוד QR נוח לסריקה.
+                  קישור Google כווץ אוטומטית ({currentCompactedUrl?.split(':')[0]}:) לשמירה על קוד QR נוח לסריקה.
                 </p>
               ) : (
                 <p className="mt-1 text-xs text-slate-500">
@@ -388,31 +670,43 @@ export function GeneratorView() {
               )}
             </div>
 
-            {/* Answer Key Input */}
+            {/* Answer Key Input (for active version) */}
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="answer-key" className="block text-sm font-semibold text-slate-800">
-                  מפתח תשובות <span className="text-red-500">*</span>
-                  {parsedKey.ok && (
+                  {isMultiVersion
+                    ? `מפתח תשובות — ${getVersionLabel(effectiveTab)}`
+                    : 'מפתח תשובות'}{' '}
+                  <span className="text-red-500">*</span>
+                  {activeParsedKey.ok && (
                     <span className="mr-2 inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
                       <span dir="ltr">
-                        {parsedKey.answers.length} / {SHEET_LAYOUT.maxQuestions}
+                        {activeParsedKey.answers.length} / {SHEET_LAYOUT.maxQuestions}
                       </span>
                       <span>שאלות</span>
                     </span>
                   )}
                 </label>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isMultiVersion && effectiveTab > 0 && parsedKeys[0]!.ok && (
+                    <button
+                      type="button"
+                      onClick={handleCopyFromVersionA}
+                      className="rounded-lg bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                    >
+                      העתק מטור א
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setAnswerKeyInput(SAMPLE_20_KEY)}
+                    onClick={() => handleLoadSample(SAMPLE_20_KEY)}
                     className="rounded-lg bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200"
                   >
                     דוגמה (20)
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAnswerKeyInput(SAMPLE_30_KEY)}
+                    onClick={() => handleLoadSample(SAMPLE_30_KEY)}
                     className="rounded-lg bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200"
                   >
                     דוגמה (30)
@@ -423,37 +717,41 @@ export function GeneratorView() {
               <textarea
                 id="answer-key"
                 rows={3}
-                value={answerKeyInput}
-                onChange={(e) => setAnswerKeyInput(e.target.value)}
+                value={versionKeyInputs[effectiveTab]}
+                onChange={(e) => updateVersionKeyInput(effectiveTab, e.target.value)}
                 placeholder="לדוגמה: 1א, 2ב, 3ג, 4ד (או שורה לכל שאלה)"
                 className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
               />
 
-              {!parsedKey.ok ? (
+              {!activeParsedKey.ok ? (
                 <p className="mt-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
-                  {parsedKey.errorHe}
+                  {activeParsedKey.errorHe}
                 </p>
               ) : (
                 <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
                   <div className="mb-2 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-700">עריכה מהירה לפי שאלה</span>
+                    <span className="text-xs font-semibold text-slate-700">
+                      {isMultiVersion
+                        ? `עריכה מהירה — ${getVersionLabel(effectiveTab)}`
+                        : 'עריכה מהירה לפי שאלה'}
+                    </span>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => handleQuestionCountChange(parsedKey.answers.length - 1)}
-                        disabled={parsedKey.answers.length <= 1}
+                        onClick={() => handleQuestionCountChange(activeParsedKey.answers.length - 1)}
+                        disabled={activeParsedKey.answers.length <= 1}
                         className="h-6 w-6 rounded-md border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
                         title="הסר שאלה אחרונה"
                       >
                         −
                       </button>
                       <span className="min-w-[2.5rem] text-center text-xs font-semibold text-slate-700">
-                        {parsedKey.answers.length}
+                        {activeParsedKey.answers.length}
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleQuestionCountChange(parsedKey.answers.length + 1)}
-                        disabled={parsedKey.answers.length >= SHEET_LAYOUT.maxQuestions}
+                        onClick={() => handleQuestionCountChange(activeParsedKey.answers.length + 1)}
+                        disabled={activeParsedKey.answers.length >= SHEET_LAYOUT.maxQuestions}
                         className="h-6 w-6 rounded-md border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
                         title="הוסף שאלה"
                       >
@@ -462,7 +760,7 @@ export function GeneratorView() {
                     </div>
                   </div>
                   <div className="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto pl-1 sm:grid-cols-2">
-                    {parsedKey.answers.map((ans, qIdx) => (
+                    {activeParsedKey.answers.map((ans, qIdx) => (
                       <div
                         key={qIdx}
                         className="flex items-center justify-between gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1"
@@ -517,7 +815,7 @@ export function GeneratorView() {
                 </div>
                 {qrMetrics.version > 10 && (
                   <p className="mt-1 font-medium">
-                    הקישור או שם התלמיד ארוכים במיוחד ומעלים את צפיפות ה-QR. מומלץ לקצר את הקישור כדי לשפר את קלות הסריקה בטלפון.
+                    הקישור, מספר הטורים או שם התלמיד מעלים את צפיפות ה-QR. מומלץ לקצר או להשמיט קישורים כדי לשפר את קלות הסריקה בטלפון.
                   </p>
                 )}
               </div>
@@ -602,6 +900,7 @@ export function GeneratorView() {
                 svgId="printable-sheet-svg"
                 title={title}
                 version={version}
+                versionCount={versionCount}
                 questionCount={questionCount}
                 qrText={
                   printMode === 'single'
@@ -626,6 +925,7 @@ export function GeneratorView() {
             <PrintableSheet
               title={title}
               version={version}
+              versionCount={versionCount}
               questionCount={questionCount}
               qrText={encodedQr?.qrText ?? ''}
               className="block h-auto w-full"
@@ -637,6 +937,7 @@ export function GeneratorView() {
               <PrintableSheet
                 title={title}
                 version={version}
+                versionCount={versionCount}
                 questionCount={questionCount}
                 qrText={sheet.qrText}
                 studentName={sheet.studentName}
