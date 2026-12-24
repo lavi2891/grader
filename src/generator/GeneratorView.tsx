@@ -18,6 +18,13 @@ import {
   sanitizeExternalUrl,
   type EncodedQrResult,
 } from '../shared/qrCodec';
+import {
+  MAX_QUESTION_WEIGHT,
+  areAllWeightsOne,
+  formatPoints,
+  getDefaultCustomWeight,
+  roundPoints,
+} from '../shared/scoring';
 import { SHEET_LAYOUT } from '../shared/sheetLayout';
 import { HEBREW_OPTIONS, type OptionIndex } from '../shared/types';
 import { PrintableSheet } from './PrintableSheet';
@@ -103,6 +110,23 @@ export function GeneratorView() {
   const [pendingFocusTarget, setPendingFocusTarget] = useState<PendingFocusTarget | null>(null);
   const [questionCountDraft, setQuestionCountDraft] = useState(String(DEFAULT_QUESTION_COUNT));
 
+  // Optional custom point weights & bonus questions (OFF by default — progressive disclosure)
+  const [customScoringEnabled, setCustomScoringEnabled] = useState(false);
+  const [questionWeights, setQuestionWeights] = useState<number[]>(() =>
+    Array.from({ length: DEFAULT_QUESTION_COUNT }, () =>
+      getDefaultCustomWeight(DEFAULT_QUESTION_COUNT)
+    )
+  );
+  const [weightDrafts, setWeightDrafts] = useState<string[]>(() =>
+    Array.from({ length: DEFAULT_QUESTION_COUNT }, () =>
+      String(getDefaultCustomWeight(DEFAULT_QUESTION_COUNT))
+    )
+  );
+  const [bonusFlags, setBonusFlags] = useState<boolean[]>(() =>
+    Array.from({ length: DEFAULT_QUESTION_COUNT }, () => false)
+  );
+  const hasUserEditedWeightsRef = useRef(false);
+
   // Refs for scrolling to and focusing the first missing question row
   const questionRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const firstOptionBtnRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
@@ -178,11 +202,63 @@ export function GeneratorView() {
     return `לכל הטורים חייב להיות אותו מספר שאלות (${detail}).`;
   }, [isMultiVersion, hasAnySyntaxError, activeVersionDrafts]);
 
+  // Derived custom scoring metrics & validation (active only when toggle is ON)
+  const customScoringStats = useMemo(() => {
+    const count = activeAnswers.length;
+    let baseMax = 0;
+    let bonusMax = 0;
+    const bonusIndices: number[] = [];
+    let hasInvalidWeight = false;
+    const normalizedWeights: number[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const draftStr = weightDrafts[i] ?? String(questionWeights[i] ?? 1);
+      const parsed = Number(draftStr);
+      const isValid =
+        draftStr.trim().length > 0 &&
+        Number.isFinite(parsed) &&
+        parsed > 0 &&
+        parsed <= MAX_QUESTION_WEIGHT;
+      if (!isValid) {
+        hasInvalidWeight = true;
+      }
+      const w = isValid ? roundPoints(parsed) : questionWeights[i] ?? 1;
+      normalizedWeights.push(w);
+      if (bonusFlags[i]) {
+        bonusMax += w;
+        bonusIndices.push(i);
+      } else {
+        baseMax += w;
+      }
+    }
+
+    const baseMaxPoints = roundPoints(baseMax);
+    const bonusMaxPoints = roundPoints(bonusMax);
+    const allBonus = count > 0 && baseMaxPoints <= 0;
+
+    return {
+      normalizedWeights,
+      bonusIndices,
+      baseMaxPoints,
+      bonusMaxPoints,
+      hasInvalidWeight,
+      allBonus,
+    };
+  }, [activeAnswers.length, weightDrafts, questionWeights, bonusFlags]);
+
+  const isCustomScoringValid =
+    !customScoringEnabled ||
+    (!customScoringStats.hasInvalidWeight && !customScoringStats.allBonus);
+
   const allKeysComplete =
     !hasAnySyntaxError && activeVersionDrafts.every((draft) => isCompleteAnswerDraft(draft));
   const isTitleValid = title.trim().length > 0;
   const isFormValid =
-    isTitleValid && allKeysComplete && !versionLengthMismatchHe && !hasAnyUrlError;
+    isTitleValid &&
+    allKeysComplete &&
+    !versionLengthMismatchHe &&
+    !hasAnyUrlError &&
+    isCustomScoringValid;
 
   const activeCompactKeys = useMemo(() => {
     if (!allKeysComplete) return null;
@@ -194,10 +270,34 @@ export function GeneratorView() {
     [versionUrls, versionCount]
   );
 
-  // Keep numeric count input synced with activeAnswers.length
+  // Keep numeric count input and custom scoring arrays synced with activeAnswers.length
   useEffect(() => {
-    setQuestionCountDraft(String(activeAnswers.length));
-  }, [activeAnswers.length]);
+    const targetLen = activeAnswers.length;
+    setQuestionCountDraft(String(targetLen));
+
+    setQuestionWeights((prev) => {
+      if (prev.length === targetLen) return prev;
+      if (!customScoringEnabled && !hasUserEditedWeightsRef.current) {
+        const def = getDefaultCustomWeight(targetLen);
+        return Array.from({ length: targetLen }, () => def);
+      }
+      const fallback = prev[prev.length - 1] ?? getDefaultCustomWeight(targetLen);
+      return Array.from({ length: targetLen }, (_, idx) => prev[idx] ?? fallback);
+    });
+    setWeightDrafts((prev) => {
+      if (prev.length === targetLen) return prev;
+      if (!customScoringEnabled && !hasUserEditedWeightsRef.current) {
+        const def = String(getDefaultCustomWeight(targetLen));
+        return Array.from({ length: targetLen }, () => def);
+      }
+      const fallback = prev[prev.length - 1] ?? String(getDefaultCustomWeight(targetLen));
+      return Array.from({ length: targetLen }, (_, idx) => prev[idx] ?? fallback);
+    });
+    setBonusFlags((prev) => {
+      if (prev.length === targetLen) return prev;
+      return Array.from({ length: targetLen }, (_, idx) => prev[idx] ?? false);
+    });
+  }, [activeAnswers.length, customScoringEnabled]);
 
   // Auto-dismiss missing-answer validation alert once all active versions are complete
   useEffect(() => {
@@ -256,6 +356,20 @@ export function GeneratorView() {
     }
   }
 
+  const qrCustomWeights = useMemo(() => {
+    if (!customScoringEnabled) return undefined;
+    return !areAllWeightsOne(customScoringStats.normalizedWeights)
+      ? customScoringStats.normalizedWeights
+      : undefined;
+  }, [customScoringEnabled, customScoringStats.normalizedWeights]);
+
+  const qrCustomBonus = useMemo(() => {
+    if (!customScoringEnabled) return undefined;
+    return customScoringStats.bonusIndices.length > 0
+      ? customScoringStats.bonusIndices
+      : undefined;
+  }, [customScoringEnabled, customScoringStats.bonusIndices]);
+
   // Encode single-sheet QR (instant, only when all answers are complete & valid)
   useEffect(() => {
     if (printMode !== 'single') return;
@@ -267,17 +381,29 @@ export function GeneratorView() {
       return;
     }
 
+    const expectedLen = activeCompactKeys[0]!.length;
+    const weightsForQr =
+      qrCustomWeights && qrCustomWeights.length === expectedLen ? qrCustomWeights : undefined;
+    const bonusForQr =
+      qrCustomBonus && qrCustomBonus.every((idx) => idx < expectedLen)
+        ? qrCustomBonus
+        : undefined;
+
     const payload = isMultiVersion
       ? {
           t: title.trim(),
           ks: activeCompactKeys,
           us: activeTrimmedUrls.some(Boolean) ? activeTrimmedUrls : undefined,
+          w: weightsForQr,
+          b: bonusForQr,
         }
       : {
           t: title.trim(),
           v: version.trim(),
           k: activeCompactKeys[0]!,
           u: activeTrimmedUrls[0] || undefined,
+          w: weightsForQr,
+          b: bonusForQr,
         };
 
     encodeQrPayload(payload)
@@ -305,6 +431,8 @@ export function GeneratorView() {
     activeTrimmedUrls,
     title,
     version,
+    qrCustomWeights,
+    qrCustomBonus,
   ]);
 
   // Encode per-student QR codes in named batch mode (lightly debounced for smooth typing)
@@ -324,6 +452,13 @@ export function GeneratorView() {
       const trimmedTitle = title.trim();
       const trimmedVersion = version.trim();
       const hasAnyMultiUrl = activeTrimmedUrls.some(Boolean);
+      const expectedLen = activeCompactKeys[0]!.length;
+      const weightsForQr =
+        qrCustomWeights && qrCustomWeights.length === expectedLen ? qrCustomWeights : undefined;
+      const bonusForQr =
+        qrCustomBonus && qrCustomBonus.every((idx) => idx < expectedLen)
+          ? qrCustomBonus
+          : undefined;
 
       Promise.all(
         rosterSelection.students.map(async (studentName, idx): Promise<NamedBatchSheet> => {
@@ -334,6 +469,8 @@ export function GeneratorView() {
                   ks: activeCompactKeys,
                   us: hasAnyMultiUrl ? activeTrimmedUrls : undefined,
                   s: studentName,
+                  w: weightsForQr,
+                  b: bonusForQr,
                 }
               : {
                   t: trimmedTitle,
@@ -341,6 +478,8 @@ export function GeneratorView() {
                   k: activeCompactKeys[0]!,
                   u: activeTrimmedUrls[0] || undefined,
                   s: studentName,
+                  w: weightsForQr,
+                  b: bonusForQr,
                 }
           );
           return {
@@ -381,6 +520,8 @@ export function GeneratorView() {
     title,
     version,
     rosterSelection.students,
+    qrCustomWeights,
+    qrCustomBonus,
   ]);
 
   // Compute QR density diagnostics (in named batch mode, inspect the longest student name / worst case)
@@ -699,10 +840,88 @@ export function GeneratorView() {
       ? Array.from({ length: activeAnswers.length - rowsPerColumn }, (_, i) => rowsPerColumn + i)
       : [];
 
+  function handleToggleCustomScoring(enabled: boolean) {
+    if (enabled && !hasUserEditedWeightsRef.current) {
+      const def = getDefaultCustomWeight(activeAnswers.length);
+      setQuestionWeights(Array.from({ length: activeAnswers.length }, () => def));
+      setWeightDrafts(Array.from({ length: activeAnswers.length }, () => String(def)));
+    }
+    setCustomScoringEnabled(enabled);
+  }
+
+  function handleWeightDraftChange(qIdx: number, raw: string) {
+    hasUserEditedWeightsRef.current = true;
+    setWeightDrafts((prev) => {
+      const next = [...prev];
+      next[qIdx] = raw;
+      return next;
+    });
+    const parsed = Number(raw);
+    if (raw.trim().length > 0 && Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_QUESTION_WEIGHT) {
+      const rounded = roundPoints(parsed);
+      setQuestionWeights((prev) => {
+        const next = [...prev];
+        next[qIdx] = rounded;
+        return next;
+      });
+    }
+  }
+
+  function handleWeightBlur(qIdx: number) {
+    const raw = weightDrafts[qIdx] ?? '';
+    const parsed = Number(raw);
+    if (raw.trim().length > 0 && Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_QUESTION_WEIGHT) {
+      const rounded = roundPoints(parsed);
+      setQuestionWeights((prev) => {
+        const next = [...prev];
+        next[qIdx] = rounded;
+        return next;
+      });
+      setWeightDrafts((prev) => {
+        const next = [...prev];
+        next[qIdx] = formatPoints(rounded);
+        return next;
+      });
+    } else {
+      const fallback = questionWeights[qIdx] ?? getDefaultCustomWeight(activeAnswers.length);
+      setWeightDrafts((prev) => {
+        const next = [...prev];
+        next[qIdx] = formatPoints(fallback);
+        return next;
+      });
+    }
+  }
+
+  function handleToggleBonus(qIdx: number) {
+    hasUserEditedWeightsRef.current = true;
+    setBonusFlags((prev) => {
+      const next = [...prev];
+      next[qIdx] = !prev[qIdx];
+      return next;
+    });
+  }
+
+  function handleResetEqualWeights() {
+    const def = getDefaultCustomWeight(activeAnswers.length);
+    setQuestionWeights(Array.from({ length: activeAnswers.length }, () => def));
+    setWeightDrafts(Array.from({ length: activeAnswers.length }, () => formatPoints(def)));
+    setBonusFlags(Array.from({ length: activeAnswers.length }, () => false));
+    hasUserEditedWeightsRef.current = false;
+  }
+
   function renderQuestionRow(qIdx: number, compact = false) {
     const ans = activeAnswers[qIdx] ?? null;
     const isMissing = ans === null;
     const qNumber = qIdx + 1;
+    const isBonus = customScoringEnabled && Boolean(bonusFlags[qIdx]);
+    const weightDraftVal = weightDrafts[qIdx] ?? String(questionWeights[qIdx] ?? 1);
+    const parsedWeight = Number(weightDraftVal);
+    const isWeightInvalid =
+      customScoringEnabled &&
+      (weightDraftVal.trim().length === 0 ||
+        !Number.isFinite(parsedWeight) ||
+        parsedWeight <= 0 ||
+        parsedWeight > MAX_QUESTION_WEIGHT);
 
     return (
       <div
@@ -717,62 +936,101 @@ export function GeneratorView() {
         data-question-number={qNumber}
         data-missing={isMissing ? 'true' : 'false'}
         className={`flex items-center justify-between rounded-lg border py-1.5 transition ${
-          compact ? 'gap-1 px-2 xl:gap-1.5 xl:px-2.5' : 'gap-2 px-2.5'
+          customScoringEnabled ? 'flex-wrap gap-1.5 px-2' : compact ? 'gap-1 px-2 xl:gap-1.5 xl:px-2.5' : 'gap-2 px-2.5'
         } ${
           isMissing
             ? showMissingAlert
               ? 'border-amber-400 bg-amber-50 shadow-2xs ring-1 ring-amber-300/70'
               : 'border-amber-200/90 bg-amber-50/45'
-            : 'border-slate-200 bg-white'
+            : isBonus
+              ? 'border-indigo-200 bg-indigo-50/35'
+              : 'border-slate-200 bg-white'
         }`}
       >
-        <span
-          className={`shrink-0 text-xs font-bold ${
-            compact ? 'w-5 xl:w-6' : 'w-6'
-          } ${isMissing ? 'text-amber-800' : 'text-slate-600'}`}
-        >
-          {qNumber}.
-        </span>
-        <div
-          role="radiogroup"
-          aria-label={`תשובה נכונה לשאלה ${qNumber}`}
-          className={`flex items-center ${compact ? 'gap-0.5 xl:gap-1' : 'gap-1'}`}
-        >
-          {OPTION_INDICES.map((optIdx) => {
-            const isSelected = ans === optIdx;
-            return (
-              <button
-                key={optIdx}
-                ref={
-                  optIdx === 0
-                    ? (el) => {
-                        if (el) {
-                          firstOptionBtnRefs.current.set(qIdx, el);
-                        } else {
-                          firstOptionBtnRefs.current.delete(qIdx);
+        <div className="flex items-center gap-1.5">
+          <span
+            className={`shrink-0 text-xs font-bold ${
+              compact ? 'w-5 xl:w-6' : 'w-6'
+            } ${isMissing ? 'text-amber-800' : 'text-slate-600'}`}
+          >
+            {qNumber}.
+          </span>
+          <div
+            role="radiogroup"
+            aria-label={`תשובה נכונה לשאלה ${qNumber}`}
+            className={`flex items-center ${compact ? 'gap-0.5 xl:gap-1' : 'gap-1'}`}
+          >
+            {OPTION_INDICES.map((optIdx) => {
+              const isSelected = ans === optIdx;
+              return (
+                <button
+                  key={optIdx}
+                  ref={
+                    optIdx === 0
+                      ? (el) => {
+                          if (el) {
+                            firstOptionBtnRefs.current.set(qIdx, el);
+                          } else {
+                            firstOptionBtnRefs.current.delete(qIdx);
+                          }
                         }
-                      }
-                    : undefined
-                }
-                type="button"
-                role="radio"
-                aria-checked={isSelected}
-                onClick={() => handleOptionClick(qIdx, optIdx)}
-                className={`rounded-md text-xs font-bold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
-                  compact ? 'h-6 w-6 xl:h-7 xl:w-7' : 'h-7 w-7'
-                } ${
-                  isSelected
-                    ? 'bg-blue-700 text-white shadow-2xs'
-                    : isMissing
-                      ? 'border border-amber-200/80 bg-white text-slate-700 hover:border-amber-300 hover:bg-amber-100/70 hover:text-amber-950'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {HEBREW_OPTIONS[optIdx]}
-              </button>
-            );
-          })}
+                      : undefined
+                  }
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  onClick={() => handleOptionClick(qIdx, optIdx)}
+                  className={`rounded-md text-xs font-bold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
+                    compact ? 'h-6 w-6 xl:h-7 xl:w-7' : 'h-7 w-7'
+                  } ${
+                    isSelected
+                      ? 'bg-blue-700 text-white shadow-2xs'
+                      : isMissing
+                        ? 'border border-amber-200/80 bg-white text-slate-700 hover:border-amber-300 hover:bg-amber-100/70 hover:text-amber-950'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {HEBREW_OPTIONS[optIdx]}
+                </button>
+              );
+            })}
+          </div>
         </div>
+
+        {customScoringEnabled && (
+          <div className="flex items-center gap-1">
+            <input
+              type="number"
+              inputMode="decimal"
+              min={0.5}
+              max={MAX_QUESTION_WEIGHT}
+              step="any"
+              aria-label={`ניקוד לשאלה ${qNumber}`}
+              title={`ניקוד לשאלה ${qNumber}`}
+              value={weightDraftVal}
+              onChange={(e) => handleWeightDraftChange(qIdx, e.target.value)}
+              onBlur={() => handleWeightBlur(qIdx)}
+              className={`h-6 w-12 rounded-md border bg-white px-1 text-center text-[11px] font-bold focus:outline-none focus:ring-2 ${
+                isWeightInvalid
+                  ? 'border-red-400 text-red-700 focus:border-red-500 focus:ring-red-500/20'
+                  : 'border-slate-300 text-slate-800 focus:border-blue-600 focus:ring-blue-600/20'
+              }`}
+            />
+            <button
+              type="button"
+              aria-pressed={isBonus}
+              onClick={() => handleToggleBonus(qIdx)}
+              className={`h-6 rounded-md px-1.5 text-[10px] font-bold transition ${
+                isBonus
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+              }`}
+              title={isBonus ? 'בטל סימון בונוס' : 'סמן כשאלת בונוס'}
+            >
+              בונוס
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1149,6 +1407,60 @@ export function GeneratorView() {
                       +
                     </button>
                   </div>
+                </div>
+
+                {/* Progressive disclosure: Optional custom point weights & bonus questions (OFF by default) */}
+                <div className="mb-2.5 space-y-2">
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs">
+                    <span className="font-semibold text-slate-700">ניקוד מותאם / שאלת בונוס</span>
+                    <input
+                      type="checkbox"
+                      checked={customScoringEnabled}
+                      onChange={(e) => handleToggleCustomScoring(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                  </label>
+
+                  {customScoringEnabled && (
+                    <div className="space-y-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/50 px-2.5 py-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 font-bold text-indigo-950">
+                          <span>סה״כ בסיס: {formatPoints(customScoringStats.baseMaxPoints)} נק׳</span>
+                          {customScoringStats.bonusMaxPoints > 0 && (
+                            <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[11px] text-indigo-800">
+                              + {formatPoints(customScoringStats.bonusMaxPoints)} בונוס
+                              {customScoringStats.baseMaxPoints > 0
+                                ? ` (עד ${Math.round(
+                                    ((customScoringStats.baseMaxPoints +
+                                      customScoringStats.bonusMaxPoints) /
+                                      customScoringStats.baseMaxPoints) *
+                                      100
+                                  )}%)`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleResetEqualWeights}
+                          className="rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100/70"
+                        >
+                          איפוס שווה
+                        </button>
+                      </div>
+
+                      {customScoringStats.allBonus && (
+                        <p role="alert" className="text-[11px] font-semibold text-red-700">
+                          יש להשאיר לפחות שאלת בסיס אחת (שאינה בונוס).
+                        </p>
+                      )}
+                      {customScoringStats.hasInvalidWeight && (
+                        <p role="alert" className="text-[11px] font-semibold text-red-700">
+                          יש להזין ניקוד חיובי (עד {MAX_QUESTION_WEIGHT}) לכל שאלה.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Progress indicator above the key grid */}
