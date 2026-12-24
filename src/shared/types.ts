@@ -36,7 +36,40 @@ export interface QrPayload {
   us?: string[];
   /** Optional pre-printed student name (Phase B named batch printing) */
   s?: string;
+  /** Optional per-question point weights (length === questionCount, each > 0). Omitted for equal-weight quizzes. */
+  w?: number[];
+  /** Optional sorted, unique 0-based bonus question indices. Omitted when empty or equal-weight. */
+  b?: number[];
 }
+
+export type QuestionAdjustmentMode = 'normal' | 'dropped' | 'full_credit';
+
+export interface QuestionAdjustment {
+  /**
+   * 'normal'      = standard grading against acceptedOptions (or original key)
+   * 'dropped'     = "ביטול שאלה" — excluded from baseMax denominator and earned points
+   * 'full_credit' = "ניקוד מלא לכולם" — grants full question weight to every student
+   */
+  mode: QuestionAdjustmentMode;
+  /**
+   * Optional accepted correct options in 'normal' mode (e.g. [0, 2] accepts both א and ג).
+   * When omitted or empty, falls back to the original answer key option.
+   */
+  acceptedOptions?: OptionIndex[];
+  /** Optional retroactive point weight override (finite > 0) */
+  weight?: number;
+  /** Optional retroactive bonus question flag override */
+  isBonus?: boolean;
+}
+
+/**
+ * Retroactive per-version, per-question adjustments persisted on a QuizSession.
+ * Keyed by version index (0 for single-version; 0..3 for multi-version),
+ * then by 0-based question index. Sparse map.
+ */
+export type SessionQuestionAdjustments = Partial<
+  Record<OptionIndex, Record<number, QuestionAdjustment>>
+>;
 
 export interface ClassRoster {
   id: string;
@@ -47,7 +80,7 @@ export interface ClassRoster {
 }
 
 export interface QuizSession {
-  /** Deterministic canonical key derived from (title, version, answerKey) or (title, answerKeys) */
+  /** Deterministic canonical key derived from (title, version, answerKey) or (title, answerKeys) plus optional QR weights/bonus */
   signature: string;
   title: string;
   version: string;
@@ -59,6 +92,12 @@ export interface QuizSession {
   quizUrl?: string;
   /** Optional per-version sanitized http(s) quiz document URLs (multi-version, '' when omitted) */
   quizUrls?: string[];
+  /** Base per-question point weights decoded from QR `w` (omitted for equal-weight quizzes) */
+  questionWeights?: number[];
+  /** Base 0-based bonus question indices decoded from QR `b` (omitted when none) */
+  bonusQuestions?: number[];
+  /** Retroactive per-version, per-question adjustments ("תיקון שאלה בדיעבד") */
+  questionAdjustments?: SessionQuestionAdjustments;
   createdAt: number;
   updatedAt: number;
 }
@@ -78,11 +117,17 @@ export interface StoredScanRecord {
   versionLabel?: string;
   /** Final per-question answers after any manual overrides (null = blank / unresolved) */
   answers: (OptionIndex | null)[];
-  /** Final per-question statuses after any manual overrides */
+  /** Final per-question statuses after any manual overrides / retroactive adjustments */
   statuses: QuestionStatus[];
   correctCount: number;
   totalCount: number;
   scorePercent: number;
+  /** Total points earned (sum of weights of credited questions, including bonus) */
+  earnedPoints?: number;
+  /** Denominator base points (sum of weights of active non-bonus questions) */
+  baseMaxPoints?: number;
+  /** Sum of weights of active bonus questions */
+  bonusMaxPoints?: number;
   flaggedCount: number;
   overrideCount: number;
   scannedAt: number;
@@ -97,7 +142,7 @@ export interface BubbleScore {
   darkFraction: number;
 }
 
-export type QuestionStatus = 'correct' | 'wrong' | 'blank' | 'uncertain';
+export type QuestionStatus = 'correct' | 'wrong' | 'blank' | 'uncertain' | 'dropped';
 
 export type ManualReviewReason = 'multiple_marks' | 'faint_mark' | 'ambiguous_mark';
 
@@ -123,6 +168,14 @@ export interface QuestionResult {
   /** 0-based index */
   questionIndex: number;
   correctOption: OptionIndex;
+  /** Effective accepted options when multi-answer or key adjustment is active */
+  acceptedOptions?: OptionIndex[];
+  /** Effective question point weight (defaults to 1) */
+  weight?: number;
+  /** True when question is configured as a bonus question */
+  isBonus?: boolean;
+  /** Effective retroactive adjustment mode ('normal' | 'dropped' | 'full_credit') */
+  adjustmentMode?: QuestionAdjustmentMode;
   detectedOption: OptionIndex | null;
   status: QuestionStatus;
   needsReview: boolean;
@@ -137,6 +190,12 @@ export interface ScanResult {
   correctCount: number;
   totalCount: number;
   scorePercent: number;
+  /** Total points earned (including bonus) */
+  earnedPoints?: number;
+  /** Denominator base points (sum of active non-bonus weights) */
+  baseMaxPoints?: number;
+  /** Sum of active bonus question weights */
+  bonusMaxPoints?: number;
   flaggedCount: number;
   rotated180: boolean;
   warpedWidth: number;

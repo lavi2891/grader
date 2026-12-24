@@ -1,3 +1,8 @@
+import {
+  areAllWeightsOne,
+  normalizeBonusIndices,
+  normalizeQuestionWeights,
+} from './scoring';
 import { SHEET_LAYOUT } from './sheetLayout';
 import { HEBREW_OPTIONS, type OptionIndex, type QrPayload } from './types';
 
@@ -443,6 +448,20 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
     wireObj.s = studentName;
   }
 
+  const questionCount = getPayloadQuestionCount(wireObj);
+  if (payload.w !== undefined) {
+    const normalizedWeights = normalizeQuestionWeights(payload.w, questionCount);
+    if (normalizedWeights && !areAllWeightsOne(normalizedWeights)) {
+      wireObj.w = normalizedWeights;
+    }
+  }
+  if (payload.b !== undefined) {
+    const normalizedBonus = normalizeBonusIndices(payload.b, questionCount);
+    if (normalizedBonus && normalizedBonus.length > 0) {
+      wireObj.b = normalizedBonus;
+    }
+  }
+
   const jsonBytes = new TextEncoder().encode(JSON.stringify(wireObj));
   const compressed = await tryDeflateRaw(jsonBytes);
 
@@ -609,6 +628,20 @@ export async function decodeQrPayload(qrText: string): Promise<QrPayload> {
     const studentName = sanitizeQrStudentName(obj.s);
     if (studentName) {
       result.s = studentName;
+    }
+  }
+
+  const questionCount = getPayloadQuestionCount(result);
+  if (obj.w !== undefined) {
+    const normalizedWeights = normalizeQuestionWeights(obj.w as readonly unknown[], questionCount);
+    if (normalizedWeights && !areAllWeightsOne(normalizedWeights)) {
+      result.w = normalizedWeights;
+    }
+  }
+  if (obj.b !== undefined) {
+    const normalizedBonus = normalizeBonusIndices(obj.b as readonly unknown[], questionCount);
+    if (normalizedBonus && normalizedBonus.length > 0) {
+      result.b = normalizedBonus;
     }
   }
 

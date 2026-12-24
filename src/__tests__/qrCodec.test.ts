@@ -269,4 +269,69 @@ describe('QR obfuscated payload codec', () => {
       encodeQrPayload({ t: 'בוחן', ks: ['0123', '1230'], us: ['javascript:alert(1)'] })
     ).rejects.toThrow();
   });
+
+  it('omits w and b completely for default equal-weight quizzes and round-trips custom weights & bonus', async () => {
+    // 1. Default equal-weight payload omits w and b
+    const equalEncoded = await encodeQrPayload({
+      t: 'בוחן שווה משקל',
+      v: 'טור א',
+      k: '0123',
+    });
+    const equalDecoded = await decodeQrPayload(equalEncoded.qrText);
+    expect('w' in equalDecoded).toBe(false);
+    expect('b' in equalDecoded).toBe(false);
+
+    // Explicit all-ones weights and empty bonus array also omit w and b for minimal QR density
+    const redundantEncoded = await encodeQrPayload({
+      t: 'בוחן שווה משקל',
+      v: 'טור א',
+      k: '0123',
+      w: [1, 1, 1, 1],
+      b: [],
+    });
+    const redundantDecoded = await decodeQrPayload(redundantEncoded.qrText);
+    expect('w' in redundantDecoded).toBe(false);
+    expect('b' in redundantDecoded).toBe(false);
+
+    // 2. Single-version weighted + bonus round-trip (unsorted/duplicate bonus normalized)
+    const weightedEncoded = await encodeQrPayload({
+      t: 'מבחן משוקלל',
+      v: 'טור א',
+      k: '01230',
+      w: [20, 20, 30, 30, 10.5],
+      b: [4, 4],
+    });
+    const weightedDecoded = await decodeQrPayload(weightedEncoded.qrText);
+    expect(weightedDecoded.w).toEqual([20, 20, 30, 30, 10.5]);
+    expect(weightedDecoded.b).toEqual([4]);
+
+    // 3. Multi-version weighted + bonus round-trip & QR density check (30 questions)
+    const weights30 = Array.from({ length: 30 }, (_, i) => (i >= 28 ? 5 : 3.5));
+    const multiWeighted = await encodeQrPayload({
+      t: 'מבחן מסכם במתמטיקה',
+      ks: [
+        '012301230123012301230123012301',
+        '123012301230123012301230123012',
+      ],
+      w: weights30,
+      b: [29, 28],
+    });
+    const multiDecoded = await decodeQrPayload(multiWeighted.qrText);
+    expect(multiDecoded.w).toEqual(weights30);
+    expect(multiDecoded.b).toEqual([28, 29]);
+
+    const qr = QRCode.create(multiWeighted.qrText, { errorCorrectionLevel: 'M' });
+    expect(qr.version).toBeLessThanOrEqual(10);
+
+    // 4. Rejects invalid w / b
+    await expect(
+      encodeQrPayload({ t: 'בוחן', v: 'א', k: '0123', w: [10, 20] })
+    ).rejects.toThrow();
+    await expect(
+      encodeQrPayload({ t: 'בוחן', v: 'א', k: '0123', w: [10, 0, 10, 10] })
+    ).rejects.toThrow();
+    await expect(
+      encodeQrPayload({ t: 'בוחן', v: 'א', k: '0123', b: [4] })
+    ).rejects.toThrow();
+  });
 });
