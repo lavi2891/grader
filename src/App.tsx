@@ -1,11 +1,47 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { GeneratorView } from './generator/GeneratorView';
+import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
+import { getGraderStore } from './storage/db';
 
-type AppTab = 'generate' | 'scan';
+type AppTab = 'generate' | 'scan' | 'results';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('generate');
+  const [activeSessionSignature, setActiveSessionSignature] = useState<string | null>(null);
+  const [totalSavedScans, setTotalSavedScans] = useState(0);
+
+  const refreshSavedCount = useCallback(async () => {
+    try {
+      const sessions = await getGraderStore().listSessions();
+      const total = sessions.reduce((sum, s) => sum + s.scanCount, 0);
+      setTotalSavedScans(total);
+      if (sessions.length > 0) {
+        setActiveSessionSignature((prev) =>
+          prev && sessions.some((s) => s.signature === prev) ? prev : sessions[0]!.signature
+        );
+      } else {
+        setActiveSessionSignature(null);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSavedCount();
+  }, [refreshSavedCount]);
+
+  function handleSessionUpdated(signature: string) {
+    setActiveSessionSignature(signature);
+    void refreshSavedCount();
+  }
+
+  function handleOpenClassResults(signature: string) {
+    setActiveSessionSignature(signature);
+    setActiveTab('results');
+    void refreshSavedCount();
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -25,11 +61,11 @@ export function App() {
             </div>
           </div>
 
-          <nav className="flex rounded-xl bg-slate-100 p-1" aria-label="ניווט ראשי">
+          <nav className="flex flex-wrap rounded-xl bg-slate-100 p-1" aria-label="ניווט ראשי">
             <button
               type="button"
               onClick={() => setActiveTab('generate')}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
+              className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
                 activeTab === 'generate'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -40,7 +76,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setActiveTab('scan')}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
+              className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
                 activeTab === 'scan'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -48,11 +84,44 @@ export function App() {
             >
               סריקה ובדיקה
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('results')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                activeTab === 'results'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span>תוצאות כיתה</span>
+              {totalSavedScans > 0 && (
+                <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[11px] leading-none font-extrabold text-white">
+                  {totalSavedScans}
+                </span>
+              )}
+            </button>
           </nav>
         </div>
       </header>
 
-      <main>{activeTab === 'generate' ? <GeneratorView /> : <ScannerView />}</main>
+      <main>
+        {activeTab === 'generate' && <GeneratorView />}
+        {activeTab === 'scan' && (
+          <ScannerView
+            activeSessionSignature={activeSessionSignature}
+            onSessionUpdated={handleSessionUpdated}
+            onOpenClassResults={handleOpenClassResults}
+          />
+        )}
+        {activeTab === 'results' && (
+          <ClassResultsView
+            selectedSessionSignature={activeSessionSignature}
+            onSelectSession={setActiveSessionSignature}
+            onGoToScanner={() => setActiveTab('scan')}
+            onSessionsChanged={() => void refreshSavedCount()}
+          />
+        )}
+      </main>
     </div>
   );
 }

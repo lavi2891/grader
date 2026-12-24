@@ -7,8 +7,18 @@ import {
 } from '../omr/livePreview';
 import { isOpenCvLoaded, loadOpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import { gradeAnswerSheetImage } from '../omr/pipeline';
-import type { ScanResult } from '../shared/types';
+import type { ScanResult, StoredScanRecord } from '../shared/types';
+import { getGraderStore, type SessionSummary } from '../storage/db';
+import { computeQuizSignature } from '../storage/signature';
 import { ResultsView } from './ResultsView';
+
+export interface ScannerViewProps {
+  activeSessionSignature?: string | null;
+  onSessionUpdated?: (sessionSignature: string) => void;
+  onOpenClassResults?: (sessionSignature: string) => void;
+}
+
+type CaptureSource = 'live' | 'native' | 'file';
 
 const MAX_UPLOAD_DIMENSION = 2400;
 const LIVE_PREVIEW_MAX_WIDTH = 640;
@@ -133,7 +143,11 @@ function drawLiveOverlay(
   ctx.restore();
 }
 
-export function ScannerView() {
+export function ScannerView({
+  activeSessionSignature,
+  onSessionUpdated,
+  onOpenClassResults,
+}: ScannerViewProps) {
   const [cvStatus, setCvStatus] = useState<'loading' | 'ready' | 'error'>(
     isOpenCvLoaded() ? 'ready' : 'loading'
   );
@@ -144,6 +158,11 @@ export function ScannerView() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
+  const [currentScanSessionCount, setCurrentScanSessionCount] = useState(0);
+
+  // Batch session banner & last-saved feedback toast
+  const [activeSessionSummary, setActiveSessionSummary] = useState<SessionSummary | null>(null);
+  const [lastSavedNotice, setLastSavedNotice] = useState<string | null>(null);
 
   // Live viewfinder detection & auto-capture state
   const [autoCapture, setAutoCapture] = useState(true);
@@ -155,11 +174,33 @@ export function ScannerView() {
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
+  const lastCaptureSourceRef = useRef<CaptureSource>('file');
 
   const autoCaptureRef = useRef(autoCapture);
   autoCaptureRef.current = autoCapture;
   const isProcessingRef = useRef(isProcessing);
   isProcessingRef.current = isProcessing;
+
+  const refreshActiveSessionSummary = useCallback(async (preferredSignature?: string | null) => {
+    try {
+      const sessions = await getGraderStore().listSessions();
+      if (sessions.length === 0) {
+        setActiveSessionSummary(null);
+        return;
+      }
+      const target =
+        (preferredSignature
+          ? sessions.find((s) => s.signature === preferredSignature)
+          : null) ?? sessions[0]!;
+      setActiveSessionSummary(target);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshActiveSessionSummary(activeSessionSignature);
+  }, [activeSessionSignature, refreshActiveSessionSummary]);
 
   // Preload OpenCV.js WASM in the background as soon as user opens Scanner tab
   useEffect(() => {
@@ -209,8 +250,53 @@ export function ScannerView() {
     };
   }, [stopCamera]);
 
+  const startCamera = useCallback(async () => {
+    setCameraError(null);
+    setScanError(null);
+    setLiveState('searching');
+    setStableStreak(0);
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError(
+        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להשתמש בכפתור "מצלמת הטלפון (חדות גבוהה)".'
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+        audio: false,
+      });
+
+      streamRef.current = stream;
+      setCameraActive(true);
+
+      // Attach stream once <video> mounts
+      requestAnimationFrame(() => {
+        const video = videoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          video.play().catch(() => {
+            // Autoplay fallback handled by playsInline + muted
+          });
+        }
+      });
+    } catch {
+      setCameraError(
+        'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונה).'
+      );
+      stopCamera();
+    }
+  }, [stopCamera]);
+
   const processRgbaImage = useCallback(
-    async (image: RawRgbaImage) => {
+    async (image: RawRgbaImage, source: CaptureSource) => {
+      lastCaptureSourceRef.current = source;
       setIsProcessing(true);
       isProcessingRef.current = true;
       setScanError(null);
@@ -218,6 +304,18 @@ export function ScannerView() {
       try {
         const result = await gradeAnswerSheetImage(image);
         stopCamera();
+
+        // Look up existing scan count in this quiz session for default "תלמיד #N" numbering
+        let existingCount = 0;
+        try {
+          const sig = computeQuizSignature(result.payload);
+          const existing = await getGraderStore().listScansForSession(sig);
+          existingCount = existing.length;
+        } catch {
+          existingCount = 0;
+        }
+
+        setCurrentScanSessionCount(existingCount);
         setScanResult(result);
       } catch (err: unknown) {
         setScanError(
@@ -252,11 +350,14 @@ export function ScannerView() {
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    await processRgbaImage({
-      data: frame.data,
-      width: frame.width,
-      height: frame.height,
-    });
+    await processRgbaImage(
+      {
+        data: frame.data,
+        width: frame.width,
+        height: frame.height,
+      },
+      'live'
+    );
   }, [processRgbaImage]);
 
   // Throttled ~3.5 FPS live fiducial + QR feedback loop while rear camera is active
@@ -321,7 +422,10 @@ export function ScannerView() {
 
         // Lazily capture sharper frame ONLY when all 4 fiducials are detected
         const getQrFrame = (): RawRgbaImage => {
-          const qrScale = Math.min(1, LIVE_QR_MAX_DIM / Math.max(video.videoWidth, video.videoHeight));
+          const qrScale = Math.min(
+            1,
+            LIVE_QR_MAX_DIM / Math.max(video.videoWidth, video.videoHeight)
+          );
           const qw = Math.max(1, Math.round(video.videoWidth * qrScale));
           const qh = Math.max(1, Math.round(video.videoHeight * qrScale));
           if (qrCanvas.width !== qw) qrCanvas.width = qw;
@@ -380,51 +484,10 @@ export function ScannerView() {
     };
   }, [cameraActive, cvStatus, handleCaptureLiveFrame]);
 
-  async function startCamera() {
-    setCameraError(null);
-    setScanError(null);
-    setLiveState('searching');
-    setStableStreak(0);
-
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError(
-        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להשתמש בכפתור "מצלמת הטלפון (חדות גבוהה)".'
-      );
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-
-      streamRef.current = stream;
-      setCameraActive(true);
-
-      // Attach stream once <video> mounts
-      requestAnimationFrame(() => {
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          video.play().catch(() => {
-            // Autoplay fallback handled by playsInline + muted
-          });
-        }
-      });
-    } catch {
-      setCameraError(
-        'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונה).'
-      );
-      stopCamera();
-    }
-  }
-
-  async function handleFileSelected(event: React.ChangeEvent<HTMLInputElement>) {
+  async function handleFileSelected(
+    event: React.ChangeEvent<HTMLInputElement>,
+    source: 'native' | 'file'
+  ) {
     const file = event.target.files?.[0];
     // Reset input value so picking the same file again triggers onChange
     event.target.value = '';
@@ -435,12 +498,34 @@ export function ScannerView() {
     setScanError(null);
     try {
       const rgba = await decodeFileToRgba(file);
-      await processRgbaImage(rgba);
+      await processRgbaImage(rgba, source);
     } catch (err: unknown) {
       setIsProcessing(false);
       isProcessingRef.current = false;
       setScanError(err instanceof Error ? err.message : 'שגיאה בקריאת התמונה.');
     }
+  }
+
+  function handleSavedAndScanNext(sessionSignature: string, record: StoredScanRecord) {
+    setScanResult(null);
+    setScanError(null);
+    setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
+    onSessionUpdated?.(sessionSignature);
+    void refreshActiveSessionSummary(sessionSignature);
+
+    // Seamless continuous batch scanning: reopen live camera automatically if last scan came from live camera
+    if (lastCaptureSourceRef.current === 'live') {
+      void startCamera();
+    }
+  }
+
+  function handleSavedAndViewResults(sessionSignature: string, record: StoredScanRecord) {
+    setScanResult(null);
+    setScanError(null);
+    setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
+    onSessionUpdated?.(sessionSignature);
+    void refreshActiveSessionSummary(sessionSignature);
+    onOpenClassResults?.(sessionSignature);
   }
 
   const liveStatusBadge = (() => {
@@ -479,7 +564,10 @@ export function ScannerView() {
     return (
       <ResultsView
         scan={scanResult}
-        onScanAnother={() => {
+        existingSessionScanCount={currentScanSessionCount}
+        onSavedAndScanNext={handleSavedAndScanNext}
+        onSavedAndViewResults={onOpenClassResults ? handleSavedAndViewResults : undefined}
+        onDiscardAndScanAnother={() => {
           setScanResult(null);
           setScanError(null);
         }}
@@ -488,7 +576,58 @@ export function ScannerView() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-6 sm:px-6">
+    <div className="mx-auto max-w-3xl space-y-4 px-4 py-6 sm:px-6">
+      {/* Persistent Batch Session Status Banner */}
+      {activeSessionSummary && activeSessionSummary.scanCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2 font-bold text-emerald-950">
+              <span>סשן כיתתי פעיל: {activeSessionSummary.title}</span>
+              {activeSessionSummary.version && (
+                <span className="rounded-md bg-emerald-800 px-2 py-0.5 text-[11px] font-bold text-white">
+                  {activeSessionSummary.version}
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-emerald-800">
+              נסרקו <strong>{activeSessionSummary.scanCount}</strong> דפים
+              {activeSessionSummary.averageScore !== null
+                ? ` • ממוצע נוכחי: ${activeSessionSummary.averageScore}`
+                : ''}
+              {' • '}נשמר מקומית בדפדפן
+            </div>
+          </div>
+
+          {onOpenClassResults && (
+            <button
+              type="button"
+              onClick={() => onOpenClassResults(activeSessionSummary.signature)}
+              className="rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white shadow-2xs transition hover:bg-emerald-800"
+            >
+              תוצאות כיתה וייצוא
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Confirmation Toast after "שמור וסרוק הבא" */}
+      {lastSavedNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-white px-4 py-2.5 text-xs font-bold text-emerald-800 shadow-2xs"
+        >
+          <span>✓ {lastSavedNotice}</span>
+          <button
+            type="button"
+            onClick={() => setLastSavedNotice(null)}
+            className="text-slate-400 hover:text-slate-700"
+            aria-label="סגור הודעה"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       <section className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -618,7 +757,7 @@ export function ScannerView() {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={startCamera}
+                onClick={() => void startCamera()}
                 disabled={isProcessing || cvStatus === 'error'}
                 className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-blue-700 px-5 py-6 text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
@@ -665,7 +804,7 @@ export function ScannerView() {
               type="file"
               accept="image/*"
               capture="environment"
-              onChange={handleFileSelected}
+              onChange={(e) => void handleFileSelected(e, 'native')}
               className="hidden"
             />
             <input
@@ -673,7 +812,7 @@ export function ScannerView() {
               id="scanner-file-input"
               type="file"
               accept="image/*"
-              onChange={handleFileSelected}
+              onChange={(e) => void handleFileSelected(e, 'file')}
               className="hidden"
             />
           </div>
@@ -710,6 +849,7 @@ export function ScannerView() {
             <li>הנח את הדף על שולחן ישר כך שכל 4 הריבועים השחורים בפינות גלויים במלואם.</li>
             <li>צלם מלמעלה בתאורה אחידה (המערכת מתקנת אוטומטית הטיה ודף הפוך ב-180°).</li>
             <li>שאלות עם סימון כפול או חלש יסומנו אוטומטית בכתום לבדיקה ידנית מהירה.</li>
+            <li>לחיצה על &ldquo;שמור וסרוק הבא&rdquo; שומרת את הציון מקומית וממשיכה אוטומטית לדף הבא.</li>
           </ul>
         </div>
       </section>

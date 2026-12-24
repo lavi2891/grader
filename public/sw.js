@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hebrew-omr-grader-v1';
+const CACHE_NAME = 'hebrew-omr-grader-v2';
 
 const PRECACHE_URLS = [
   './',

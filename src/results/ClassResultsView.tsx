@@ -1,0 +1,841 @@
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { optionIndexToHebrew } from '../shared/answerKey';
+import { MAX_STUDENT_NAME_LENGTH, sanitizeExternalUrl } from '../shared/qrCodec';
+import { HEBREW_OPTIONS, type OptionIndex, type StoredScanRecord } from '../shared/types';
+import { getGraderStore, type SessionSummary } from '../storage/db';
+import {
+  WEAK_QUESTION_THRESHOLD_PERCENT,
+  computeClassSummary,
+  computeItemAnalysis,
+  sortScanRecords,
+  type GradesSortMode,
+} from './analytics';
+import { buildClipboardTsv, copyTextToClipboard, downloadExcelCsv } from './exportGrades';
+
+export interface ClassResultsViewProps {
+  selectedSessionSignature: string | null;
+  onSelectSession: (signature: string | null) => void;
+  onGoToScanner: () => void;
+  onSessionsChanged?: () => void;
+}
+
+const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
+
+function formatDateTimeHe(epochMs: number): string {
+  try {
+    return new Date(epochMs).toLocaleString('he-IL', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function ClassResultsView({
+  selectedSessionSignature,
+  onSelectSession,
+  onGoToScanner,
+  onSessionsChanged,
+}: ClassResultsViewProps) {
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [records, setRecords] = useState<StoredScanRecord[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [sortMode, setSortMode] = useState<GradesSortMode>('name_asc');
+  const [showWeakOnly, setShowWeakOnly] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
+
+  // Inline row editor state
+  const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
+  const [editStudentName, setEditStudentName] = useState('');
+  const [editAnswers, setEditAnswers] = useState<(OptionIndex | null)[]>([]);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  const loadSessionsAndRecords = useCallback(
+    async (preferredSig: string | null) => {
+      setIsLoading(true);
+      setErrorMessage(null);
+      try {
+        const store = getGraderStore();
+        const allSessions = await store.listSessions();
+        setSessions(allSessions);
+
+        if (allSessions.length === 0) {
+          setRecords([]);
+          if (preferredSig !== null) {
+            onSelectSession(null);
+          }
+          return;
+        }
+
+        const active =
+          (preferredSig ? allSessions.find((s) => s.signature === preferredSig) : null) ??
+          allSessions[0]!;
+
+        if (active.signature !== preferredSig) {
+          onSelectSession(active.signature);
+        }
+
+        const sessionScans = await store.listScansForSession(active.signature);
+        setRecords(sessionScans);
+      } catch (err: unknown) {
+        setErrorMessage(err instanceof Error ? err.message : 'שגיאה בטעינת תוצאות הכיתה.');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [onSelectSession]
+  );
+
+  useEffect(() => {
+    void loadSessionsAndRecords(selectedSessionSignature);
+  }, [selectedSessionSignature, loadSessionsAndRecords]);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.signature === selectedSessionSignature) ?? sessions[0] ?? null,
+    [sessions, selectedSessionSignature]
+  );
+
+  const safeQuizUrl = useMemo(
+    () => (activeSession?.quizUrl ? sanitizeExternalUrl(activeSession.quizUrl) : null),
+    [activeSession?.quizUrl]
+  );
+
+  const summary = useMemo(() => computeClassSummary(records), [records]);
+
+  const itemStats = useMemo(
+    () => (activeSession ? computeItemAnalysis(activeSession.answerKey, records) : []),
+    [activeSession, records]
+  );
+
+  const weakItemsCount = useMemo(
+    () => itemStats.filter((item) => item.isWeak).length,
+    [itemStats]
+  );
+
+  const visibleItems = useMemo(
+    () => (showWeakOnly ? itemStats.filter((item) => item.isWeak) : itemStats),
+    [itemStats, showWeakOnly]
+  );
+
+  const sortedRecords = useMemo(() => sortScanRecords(records, sortMode), [records, sortMode]);
+
+  function startEditingRow(rec: StoredScanRecord) {
+    setEditingRecordId(rec.id);
+    setEditStudentName(rec.studentName);
+    setEditAnswers([...rec.answers]);
+  }
+
+  function cancelEditingRow() {
+    setEditingRecordId(null);
+    setEditStudentName('');
+    setEditAnswers([]);
+  }
+
+  async function saveEditingRow() {
+    if (!editingRecordId || !activeSession) return;
+    setIsSavingEdit(true);
+    setErrorMessage(null);
+    try {
+      await getGraderStore().updateScanRecord(editingRecordId, {
+        studentName: editStudentName,
+        answers: editAnswers,
+      });
+      cancelEditingRow();
+      await loadSessionsAndRecords(activeSession.signature);
+      onSessionsChanged?.();
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה בעדכון פרטי התלמיד.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  }
+
+  async function handleDeleteRow(rec: StoredScanRecord) {
+    if (!activeSession) return;
+    setErrorMessage(null);
+    try {
+      await getGraderStore().deleteScanRecord(rec.id);
+      if (editingRecordId === rec.id) {
+        cancelEditingRow();
+      }
+      await loadSessionsAndRecords(activeSession.signature);
+      onSessionsChanged?.();
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה במחיקת הרשומה.');
+    }
+  }
+
+  async function handleDeleteSession() {
+    if (!activeSession) return;
+    setErrorMessage(null);
+    try {
+      await getGraderStore().deleteSession(activeSession.signature);
+      setConfirmDeleteSession(false);
+      cancelEditingRow();
+      await loadSessionsAndRecords(null);
+      onSessionsChanged?.();
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה במחיקת הסשן.');
+    }
+  }
+
+  function handleDownloadCsv() {
+    if (!activeSession || sortedRecords.length === 0) return;
+    downloadExcelCsv(activeSession, sortedRecords);
+  }
+
+  async function handleCopyTable() {
+    if (!activeSession || sortedRecords.length === 0) return;
+    const tsv = buildClipboardTsv(activeSession, sortedRecords);
+    const ok = await copyTextToClipboard(tsv);
+    setCopyFeedback(
+      ok
+        ? 'הטבלה הועתקה ללוח — ניתן להדביק ישירות באקסל, Google Sheets או משו״ב.'
+        : 'לא ניתן להעתיק אוטומטית בדפדפן זה — השתמש בהורדת CSV.'
+    );
+    setTimeout(() => setCopyFeedback(null), 4000);
+  }
+
+  if (isLoading && sessions.length === 0) {
+    return (
+      <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+        <div className="flex items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-10 text-sm font-semibold text-slate-600 shadow-xs">
+          <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-700 border-t-transparent" />
+          <span>טוען תוצאות כיתה מהאחסון המקומי...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!activeSession) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-10 sm:px-6">
+        <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-2xl">
+            📊
+          </div>
+          <h2 className="text-xl font-extrabold text-slate-900">אין עדיין תוצאות כיתה שמורות</h2>
+          <p className="mx-auto max-w-md text-sm text-slate-500">
+            סרוק דפי תשובות בלשונית &ldquo;סריקה ובדיקה&rdquo; ולחץ על &ldquo;שמור וסרוק הבא&rdquo; —
+            כל הסריקות מקובצות אוטומטית לפי מבחן ונשמרות מקומית בדפדפן (ללא שרת).
+          </p>
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={onGoToScanner}
+              className="rounded-xl bg-blue-700 px-6 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-blue-800"
+            >
+              עבור לסריקת מבחנים
+            </button>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+      {/* Top Session Selector & Export Actions Card */}
+      <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xl font-extrabold text-slate-900">{activeSession.title}</h2>
+              {activeSession.version && (
+                <span className="rounded-lg bg-slate-900 px-2.5 py-0.5 text-xs font-bold text-white">
+                  {activeSession.version}
+                </span>
+              )}
+              <span className="rounded-lg bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-700">
+                {activeSession.answerKey.length} שאלות
+              </span>
+            </div>
+            <p className="text-xs text-slate-500">
+              שמירה מקומית במכשיר (IndexedDB) • עדכון אחרון: {formatDateTimeHe(activeSession.updatedAt)}
+            </p>
+          </div>
+
+          {/* Session Switcher (shown whenever >= 2 quiz sessions exist) */}
+          {sessions.length > 1 && (
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="session-selector"
+                className="shrink-0 text-xs font-bold text-slate-600"
+              >
+                בחר מבחן:
+              </label>
+              <select
+                id="session-selector"
+                value={activeSession.signature}
+                onChange={(e) => {
+                  setConfirmDeleteSession(false);
+                  cancelEditingRow();
+                  onSelectSession(e.target.value);
+                }}
+                className="max-w-xs rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+              >
+                {sessions.map((s) => (
+                  <option key={s.signature} value={s.signature}>
+                    {s.title}
+                    {s.version ? ` (${s.version})` : ''} — {s.scanCount} דפים
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Action Toolbar */}
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-4">
+          <button
+            type="button"
+            disabled={sortedRecords.length === 0}
+            onClick={handleDownloadCsv}
+            className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-2xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+          >
+            הורד CSV לאקסל
+          </button>
+
+          <button
+            type="button"
+            disabled={sortedRecords.length === 0}
+            onClick={() => void handleCopyTable()}
+            className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-sm font-bold text-emerald-900 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            העתק טבלה
+          </button>
+
+          <button
+            type="button"
+            onClick={onGoToScanner}
+            className="rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-bold text-white shadow-2xs transition hover:bg-blue-800"
+          >
+            סרוק דף נוסף
+          </button>
+
+          {safeQuizUrl && (
+            <a
+              href={safeQuizUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-bold text-blue-800 transition hover:bg-blue-100"
+            >
+              <span>מסמך המבחן</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          )}
+
+          <div className="mr-auto">
+            {!confirmDeleteSession ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteSession(true)}
+                className="rounded-xl border border-red-200 bg-white px-3.5 py-2 text-xs font-bold text-red-700 transition hover:bg-red-50"
+              >
+                מחק סשן מבחן
+              </button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-1.5 text-xs">
+                <span className="font-bold text-red-900">
+                  למחוק את כל {records.length} הסריקות?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteSession()}
+                  className="rounded-lg bg-red-600 px-2.5 py-1 font-bold text-white hover:bg-red-700"
+                >
+                  אישור מחיקה
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSession(false)}
+                  className="rounded-lg px-2 py-1 font-semibold text-slate-700 hover:bg-white"
+                >
+                  ביטול
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {copyFeedback && (
+          <div
+            role="status"
+            className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800"
+          >
+            ✓ {copyFeedback}
+          </div>
+        )}
+
+        {errorMessage && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-800"
+          >
+            {errorMessage}
+          </div>
+        )}
+      </section>
+
+      {/* Class Summary KPI Cards */}
+      <section aria-label="מדדי סיכום כיתתיים" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+          <div className="text-xs font-semibold text-slate-500">נסרקו</div>
+          <div className="mt-1 text-3xl font-black text-slate-900">{summary.count}</div>
+          <div className="mt-0.5 text-[11px] text-slate-500">דפי תשובות במבחן</div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+          <div className="text-xs font-semibold text-slate-500">ממוצע כיתתי</div>
+          <div className="mt-1 text-3xl font-black text-blue-700">
+            {summary.average !== null ? summary.average : '—'}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">מתוך 100</div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+          <div className="text-xs font-semibold text-slate-500">חציון</div>
+          <div className="mt-1 text-3xl font-black text-emerald-700">
+            {summary.median !== null ? summary.median : '—'}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">ציון אמצעי בכיתה</div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+          <div className="text-xs font-semibold text-slate-500">טווח ציונים (נמוך / גבוה)</div>
+          <div dir="ltr" className="mt-1 text-2xl font-black text-slate-900 sm:text-3xl">
+            {summary.min !== null && summary.max !== null
+              ? `${summary.min} – ${summary.max}`
+              : '—'}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">
+            {weakItemsCount > 0
+              ? `${weakItemsCount} שאלות מתחת ל-${WEAK_QUESTION_THRESHOLD_PERCENT}%`
+              : 'כל השאלות מעל 60%'}
+          </div>
+        </div>
+      </section>
+
+      {/* Item & Distractor Analysis Section */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-extrabold text-slate-900">ניתוח שאלות ומסיחים</h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              התפלגות תשובות לכל שאלה (א / ב / ג / ד / ריק). שאלות מתחת ל-
+              {WEAK_QUESTION_THRESHOLD_PERCENT}% מסומנות להבלטת טעויות נפוצות.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {weakItemsCount > 0 && (
+              <span className="rounded-full bg-red-100 px-3 py-1 text-xs font-bold text-red-800">
+                {weakItemsCount} שאלות חלשות (&lt;{WEAK_QUESTION_THRESHOLD_PERCENT}%)
+              </span>
+            )}
+            <div className="flex rounded-xl bg-slate-100 p-1 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setShowWeakOnly(false)}
+                className={`rounded-lg px-3 py-1 transition ${
+                  !showWeakOnly ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600'
+                }`}
+              >
+                כל השאלות ({itemStats.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowWeakOnly(true)}
+                className={`rounded-lg px-3 py-1 transition ${
+                  showWeakOnly ? 'bg-white text-red-700 shadow-2xs' : 'text-slate-600'
+                }`}
+              >
+                חלשות בלבד ({weakItemsCount})
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {records.length === 0 ? (
+          <p className="mt-4 rounded-xl bg-slate-50 p-4 text-center text-xs text-slate-500">
+            אין סריקות בסשן זה עדיין.
+          </p>
+        ) : visibleItems.length === 0 ? (
+          <p className="mt-4 rounded-xl bg-emerald-50 p-4 text-center text-xs font-semibold text-emerald-800">
+            מצוין! אין אף שאלה מתחת ל-{WEAK_QUESTION_THRESHOLD_PERCENT}% הצלחה בכיתה.
+          </p>
+        ) : (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full min-w-[680px] border-collapse text-right text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <th className="px-3 py-2.5 font-bold">שאלה</th>
+                  <th className="px-2.5 py-2.5 font-bold">מפתח</th>
+                  <th className="w-40 px-3 py-2.5 font-bold">% הצלחה</th>
+                  {OPTION_INDICES.map((optIdx) => (
+                    <th key={optIdx} className="px-2.5 py-2.5 text-center font-bold">
+                      {HEBREW_OPTIONS[optIdx]}
+                    </th>
+                  ))}
+                  <th className="px-2.5 py-2.5 text-center font-bold">ריק</th>
+                  <th className="px-3 py-2.5 font-bold">מסיח נפוץ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {visibleItems.map((item) => {
+                  const pctBarCls = item.isWeak
+                    ? 'bg-red-500'
+                    : item.correctPercent >= 80
+                      ? 'bg-emerald-500'
+                      : 'bg-blue-500';
+                  const pctTextCls = item.isWeak
+                    ? 'text-red-700'
+                    : item.correctPercent >= 80
+                      ? 'text-emerald-700'
+                      : 'text-blue-700';
+
+                  return (
+                    <tr
+                      key={item.questionIndex}
+                      className={item.isWeak ? 'bg-red-50/60' : 'hover:bg-slate-50/70'}
+                    >
+                      <td className="px-3 py-2.5 font-extrabold text-slate-800">
+                        <div className="flex items-center gap-1.5">
+                          <span>{item.questionNumber}.</span>
+                          {item.isWeak && (
+                            <span className="rounded-md bg-red-100 px-1.5 py-0.5 text-[10px] font-extrabold text-red-800">
+                              חלשה
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="px-2.5 py-2.5">
+                        <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-100 text-xs font-extrabold text-emerald-800">
+                          {optionIndexToHebrew(item.correctOption)}
+                        </span>
+                      </td>
+
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <span className={`w-10 font-extrabold ${pctTextCls}`}>
+                            {item.correctPercent}%
+                          </span>
+                          <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full ${pctBarCls}`}
+                              style={{ width: `${item.correctPercent}%` }}
+                            />
+                          </div>
+                        </div>
+                      </td>
+
+                      {OPTION_INDICES.map((optIdx) => {
+                        const count = item.optionCounts[optIdx];
+                        const pct = item.optionPercents[optIdx];
+                        const isCorrect = optIdx === item.correctOption;
+                        const isTopDistractor =
+                          !isCorrect && item.topDistractor?.optionIndex === optIdx && count > 0;
+
+                        return (
+                          <td key={optIdx} className="px-2 py-2 text-center">
+                            <div
+                              className={`inline-flex min-w-[54px] flex-col items-center rounded-lg px-2 py-1 ${
+                                isCorrect
+                                  ? 'bg-emerald-100/90 font-extrabold text-emerald-900'
+                                  : isTopDistractor
+                                    ? 'bg-amber-100 font-bold text-amber-950'
+                                    : 'text-slate-600'
+                              }`}
+                            >
+                              <span>{pct}%</span>
+                              <span className="text-[10px] opacity-75">({count})</span>
+                            </div>
+                          </td>
+                        );
+                      })}
+
+                      <td className="px-2 py-2 text-center">
+                        <div className="inline-flex min-w-[46px] flex-col items-center rounded-lg px-1.5 py-1 text-slate-500">
+                          <span>{item.blankPercent}%</span>
+                          <span className="text-[10px] opacity-75">({item.blankCount})</span>
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 text-slate-700">
+                        {item.topDistractor ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 font-bold text-amber-950">
+                            <span>{optionIndexToHebrew(item.topDistractor.optionIndex)}</span>
+                            <span className="font-normal">
+                              ({item.topDistractor.percent}%)
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Sortable & Editable Class Grades Table */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-extrabold text-slate-900">
+              טבלת ציונים ({records.length})
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              ניתן למיין לפי שם (א–ת) או ציון, לערוך שם/תשובות של כל תלמיד או למחוק רשומה.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="grades-sort-select" className="text-xs font-bold text-slate-600">
+              מיון:
+            </label>
+            <select
+              id="grades-sort-select"
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as GradesSortMode)}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+            >
+              <option value="name_asc">שם תלמיד/ה (א–ת)</option>
+              <option value="score_desc">ציון (גבוה לנמוך)</option>
+              <option value="score_asc">ציון (נמוך לגבוה)</option>
+              <option value="time_desc">זמן סריקה (חדש קודם)</option>
+              <option value="time_asc">זמן סריקה (ישן קודם)</option>
+            </select>
+          </div>
+        </div>
+
+        {sortedRecords.length === 0 ? (
+          <p className="mt-4 rounded-xl bg-slate-50 p-6 text-center text-xs text-slate-500">
+            אין תלמידים שמורים בסשן זה.
+          </p>
+        ) : (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full min-w-[600px] border-collapse text-right text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
+                  <th className="px-3 py-2.5 font-bold">#</th>
+                  <th className="px-3 py-2.5 font-bold">שם תלמיד/ה</th>
+                  <th className="px-3 py-2.5 font-bold">ציון</th>
+                  <th className="px-3 py-2.5 font-bold">תשובות נכונות</th>
+                  <th className="px-3 py-2.5 font-bold">נסרק ב-</th>
+                  <th className="px-3 py-2.5 text-left font-bold">פעולות</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sortedRecords.map((rec, idx) => {
+                  const isEditing = editingRecordId === rec.id;
+                  const scoreBadgeCls =
+                    rec.scorePercent >= 80
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : rec.scorePercent >= 60
+                        ? 'bg-blue-100 text-blue-800'
+                        : 'bg-red-100 text-red-800';
+
+                  return (
+                    <Fragment key={rec.id}>
+                      <tr className="hover:bg-slate-50/80">
+                        <td className="px-3 py-3 text-xs font-bold text-slate-400">{idx + 1}</td>
+                        <td className="px-3 py-3 font-bold text-slate-900">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{rec.studentName}</span>
+                            {rec.fromQrStudent && (
+                              <span
+                                title="שם זוהה אוטומטית מה-QR"
+                                className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700"
+                              >
+                                QR
+                              </span>
+                            )}
+                            {rec.flaggedCount > 0 && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                                {rec.flaggedCount} לבדיקה
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3">
+                          <span
+                            className={`inline-flex min-w-[44px] justify-center rounded-lg px-2.5 py-1 text-xs font-extrabold ${scoreBadgeCls}`}
+                          >
+                            {rec.scorePercent}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-xs font-semibold text-slate-700">
+                          <span dir="ltr">
+                            {rec.correctCount} / {rec.totalCount}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-xs text-slate-500">
+                          {formatDateTimeHe(rec.scannedAt)}
+                        </td>
+                        <td className="px-3 py-3 text-left">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                isEditing ? cancelEditingRow() : startEditingRow(rec)
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 transition hover:bg-slate-100"
+                            >
+                              {isEditing ? 'סגור' : 'עריכה'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteRow(rec)}
+                              className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-bold text-red-700 transition hover:bg-red-50"
+                            >
+                              מחק
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {/* Inline Row Editor for Student Name & Per-Question Answers */}
+                      {isEditing && (
+                        <tr className="bg-blue-50/40">
+                          <td colSpan={6} className="p-4">
+                            <div className="space-y-3 rounded-xl border border-blue-200 bg-white p-4">
+                              <div className="flex flex-wrap items-center gap-3">
+                                <label
+                                  htmlFor={`edit-name-${rec.id}`}
+                                  className="text-xs font-bold text-slate-700"
+                                >
+                                  שם תלמיד/ה:
+                                </label>
+                                <input
+                                  id={`edit-name-${rec.id}`}
+                                  type="text"
+                                  value={editStudentName}
+                                  maxLength={MAX_STUDENT_NAME_LENGTH}
+                                  onChange={(e) => setEditStudentName(e.target.value)}
+                                  className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                                />
+                              </div>
+
+                              <div>
+                                <div className="mb-2 text-xs font-bold text-slate-700">
+                                  עריכת תשובות (מפתח מודגש במסגרת ירוקה):
+                                </div>
+                                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                                  {Array.from(
+                                    { length: activeSession.answerKey.length },
+                                    (_, qIdx) => {
+                                      const correctOpt = Number(
+                                        activeSession.answerKey[qIdx]
+                                      ) as OptionIndex;
+                                      const currentAns = editAnswers[qIdx] ?? null;
+
+                                      return (
+                                        <div
+                                          key={qIdx}
+                                          className="flex items-center justify-between gap-1 rounded-lg border border-slate-200 bg-slate-50/60 px-2 py-1"
+                                        >
+                                          <span className="w-6 text-xs font-bold text-slate-600">
+                                            {qIdx + 1}.
+                                          </span>
+                                          <div className="flex items-center gap-0.5">
+                                            {OPTION_INDICES.map((optIdx) => {
+                                              const selected = currentAns === optIdx;
+                                              const isKey = correctOpt === optIdx;
+                                              let cls =
+                                                'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100';
+                                              if (selected && isKey) {
+                                                cls = 'bg-emerald-600 text-white';
+                                              } else if (selected && !isKey) {
+                                                cls = 'bg-red-600 text-white';
+                                              } else if (isKey) {
+                                                cls =
+                                                  'bg-emerald-50 text-emerald-800 border border-emerald-400';
+                                              }
+
+                                              return (
+                                                <button
+                                                  key={optIdx}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setEditAnswers((prev) => {
+                                                      const next = [...prev];
+                                                      next[qIdx] = optIdx;
+                                                      return next;
+                                                    })
+                                                  }
+                                                  className={`h-6 w-6 rounded text-xs font-bold transition ${cls}`}
+                                                >
+                                                  {HEBREW_OPTIONS[optIdx]}
+                                                </button>
+                                              );
+                                            })}
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setEditAnswers((prev) => {
+                                                  const next = [...prev];
+                                                  next[qIdx] = null;
+                                                  return next;
+                                                })
+                                              }
+                                              className={`h-6 rounded px-1.5 text-[10px] font-bold transition ${
+                                                currentAns === null
+                                                  ? 'bg-slate-700 text-white'
+                                                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                              }`}
+                                            >
+                                              ריק
+                                            </button>
+                                          </div>
+                                        </div>
+                                      );
+                                    }
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={isSavingEdit || !editStudentName.trim()}
+                                  onClick={() => void saveEditingRow()}
+                                  className="rounded-xl bg-blue-700 px-4 py-2 text-xs font-extrabold text-white hover:bg-blue-800 disabled:bg-slate-300"
+                                >
+                                  {isSavingEdit ? 'שומר...' : 'שמור שינויים'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingEdit}
+                                  onClick={cancelEditingRow}
+                                  className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                                >
+                                  ביטול
+                                </button>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
