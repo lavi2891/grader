@@ -303,6 +303,15 @@ export interface EncodedQrResult {
   compactedUrl?: string;
 }
 
+export const MAX_STUDENT_NAME_LENGTH = 60;
+
+export function sanitizeQrStudentName(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const collapsed = raw.trim().replace(/\s+/g, ' ');
+  if (!collapsed) return undefined;
+  return collapsed.slice(0, MAX_STUDENT_NAME_LENGTH);
+}
+
 export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResult> {
   const title = payload.t.trim();
   const version = payload.v.trim();
@@ -325,6 +334,11 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
   if (payload.u && payload.u.trim().length > 0) {
     compactedUrl = compactQuizUrl(payload.u);
     wireObj.u = compactedUrl;
+  }
+
+  const studentName = sanitizeQrStudentName(payload.s);
+  if (studentName) {
+    wireObj.s = studentName;
   }
 
   const jsonBytes = new TextEncoder().encode(JSON.stringify(wireObj));
@@ -432,6 +446,13 @@ export async function decodeQrPayload(qrText: string): Promise<QrPayload> {
     const expanded = expandQuizUrl(obj.u);
     if (expanded) {
       result.u = expanded;
+    }
+  }
+
+  if (typeof obj.s === 'string') {
+    const studentName = sanitizeQrStudentName(obj.s);
+    if (studentName) {
+      result.s = studentName;
     }
   }
 

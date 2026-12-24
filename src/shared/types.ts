@@ -30,6 +30,51 @@ export interface QrPayload {
   k: string;
   /** Optional canonical http(s) URL to the quiz document */
   u?: string;
+  /** Optional pre-printed student name (Phase B named batch printing) */
+  s?: string;
+}
+
+export interface ClassRoster {
+  id: string;
+  name: string;
+  students: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface QuizSession {
+  /** Deterministic canonical key derived from (title, version, answerKey) */
+  signature: string;
+  title: string;
+  version: string;
+  /** Compact '0'-'3' answer key digits */
+  answerKey: string;
+  /** Optional sanitized http(s) quiz document URL */
+  quizUrl?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StoredScanRecord {
+  id: string;
+  sessionSignature: string;
+  /** Student display name (from QR `s`, manual entry, or default "תלמיד #N") */
+  studentName: string;
+  /** Normalized name for duplicate detection within a session */
+  normalizedStudentName: string;
+  /** True when studentName originated from QR payload `s` */
+  fromQrStudent: boolean;
+  /** Final per-question answers after any manual overrides (null = blank / unresolved) */
+  answers: (OptionIndex | null)[];
+  /** Final per-question statuses after any manual overrides */
+  statuses: QuestionStatus[];
+  correctCount: number;
+  totalCount: number;
+  scorePercent: number;
+  flaggedCount: number;
+  overrideCount: number;
+  scannedAt: number;
+  updatedAt: number;
 }
 
 export interface BubbleScore {

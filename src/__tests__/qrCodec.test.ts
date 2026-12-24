@@ -138,4 +138,36 @@ describe('QR obfuscated payload codec', () => {
     const tampered = encoded.qrText.slice(0, -1) + flipped;
     await expect(decodeQrPayload(tampered)).rejects.toThrow();
   });
+
+  it('round-trips optional Hebrew student name `s` while remaining backward compatible when omitted', async () => {
+    // Without `s` (Phase A sheet)
+    const legacy = await encodeQrPayload({
+      t: 'מבחן היסטוריה',
+      v: 'טור א',
+      k: '01230123',
+      s: '   ',
+    });
+    const decodedLegacy = await decodeQrPayload(legacy.qrText);
+    expect(decodedLegacy.s).toBeUndefined();
+    expect('s' in decodedLegacy).toBe(false);
+
+    // With Hebrew student name + Drive URL + 30 questions
+    const named = await encodeQrPayload({
+      t: 'מבחן במתמטיקה — כיתה ח׳',
+      v: 'טור א',
+      k: '012301230123012301230123012301',
+      u: 'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view?usp=sharing',
+      s: '  נועה   ישראלי  ',
+    });
+
+    expect(named.qrText.startsWith(QR_PREFIX)).toBe(true);
+    expect(named.qrText).not.toContain('נועה');
+
+    const decodedNamed = await decodeQrPayload(named.qrText);
+    expect(decodedNamed.s).toBe('נועה ישראלי');
+
+    // QR density should stay comfortably scannable (<= Version 10 at ECC M)
+    const qr = QRCode.create(named.qrText, { errorCorrectionLevel: 'M' });
+    expect(qr.version).toBeLessThanOrEqual(10);
+  });
 });
