@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FiducialQuad } from '../omr/fiducials';
+import {
+  areFiducialsStable,
+  probeLiveCameraFrame,
+  type LiveDetectionState,
+} from '../omr/livePreview';
 import { isOpenCvLoaded, loadOpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import { gradeAnswerSheetImage } from '../omr/pipeline';
 import type { ScanResult } from '../shared/types';
 import { ResultsView } from './ResultsView';
 
 const MAX_UPLOAD_DIMENSION = 2400;
+const LIVE_PREVIEW_MAX_WIDTH = 640;
+const LIVE_QR_MAX_DIM = 1440;
+/** ~3.5 FPS throttled live detection interval */
+const LIVE_PROBE_INTERVAL_MS = 280;
+/** Consecutive stable frames with 4 fiducials + GR1 QR before auto-capture triggers */
+const AUTO_CAPTURE_STABLE_FRAMES = 2;
 
 async function decodeFileToRgba(file: File): Promise<RawRgbaImage> {
   const objectUrl = URL.createObjectURL(file);
@@ -46,6 +58,81 @@ async function decodeFileToRgba(file: File): Promise<RawRgbaImage> {
   }
 }
 
+function drawLiveOverlay(
+  canvas: HTMLCanvasElement,
+  video: HTMLVideoElement,
+  fiducialsNorm: FiducialQuad | null,
+  state: LiveDetectionState
+) {
+  const rect = video.getBoundingClientRect();
+  const elW = Math.round(rect.width);
+  const elH = Math.round(rect.height);
+  if (elW <= 0 || elH <= 0) return;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.round(elW * dpr);
+  const targetH = Math.round(elH * dpr);
+  if (canvas.width !== targetW) canvas.width = targetW;
+  if (canvas.height !== targetH) canvas.height = targetH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, elW, elH);
+
+  if (!fiducialsNorm || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+
+  // Match <video class="object-contain"> rendered image rect accurately
+  const scale = Math.min(elW / video.videoWidth, elH / video.videoHeight);
+  const drawW = video.videoWidth * scale;
+  const drawH = video.videoHeight * scale;
+  const offsetX = (elW - drawW) / 2;
+  const offsetY = (elH - drawH) / 2;
+
+  const mapPt = (p: { x: number; y: number }) => ({
+    x: offsetX + p.x * drawW,
+    y: offsetY + p.y * drawH,
+  });
+
+  const tl = mapPt(fiducialsNorm.tl);
+  const tr = mapPt(fiducialsNorm.tr);
+  const br = mapPt(fiducialsNorm.br);
+  const bl = mapPt(fiducialsNorm.bl);
+
+  const isReady = state === 'ready';
+  const strokeColor = isReady ? '#10B981' : '#F59E0B';
+  const fillColor = isReady ? 'rgba(16, 185, 129, 0.14)' : 'rgba(245, 158, 11, 0.10)';
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(tl.x, tl.y);
+  ctx.lineTo(tr.x, tr.y);
+  ctx.lineTo(br.x, br.y);
+  ctx.lineTo(bl.x, bl.y);
+  ctx.closePath();
+
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+
+  ctx.lineWidth = isReady ? 3.5 : 2.8;
+  ctx.strokeStyle = strokeColor;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  // Draw crisp corner dots on the 4 detected fiducial centroids
+  for (const pt of [tl, tr, br, bl]) {
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, isReady ? 6.5 : 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = strokeColor;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 export function ScannerView() {
   const [cvStatus, setCvStatus] = useState<'loading' | 'ready' | 'error'>(
     isOpenCvLoaded() ? 'ready' : 'loading'
@@ -58,10 +145,21 @@ export function ScannerView() {
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
 
+  // Live viewfinder detection & auto-capture state
+  const [autoCapture, setAutoCapture] = useState(true);
+  const [liveState, setLiveState] = useState<LiveDetectionState>('searching');
+  const [stableStreak, setStableStreak] = useState(0);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
+
+  const autoCaptureRef = useRef(autoCapture);
+  autoCaptureRef.current = autoCapture;
+  const isProcessingRef = useRef(isProcessing);
+  isProcessingRef.current = isProcessing;
 
   // Preload OpenCV.js WASM in the background as soon as user opens Scanner tab
   useEffect(() => {
@@ -101,6 +199,8 @@ export function ScannerView() {
       videoRef.current.srcObject = null;
     }
     setCameraActive(false);
+    setLiveState('searching');
+    setStableStreak(0);
   }, []);
 
   useEffect(() => {
@@ -109,13 +209,186 @@ export function ScannerView() {
     };
   }, [stopCamera]);
 
+  const processRgbaImage = useCallback(
+    async (image: RawRgbaImage) => {
+      setIsProcessing(true);
+      isProcessingRef.current = true;
+      setScanError(null);
+
+      try {
+        const result = await gradeAnswerSheetImage(image);
+        stopCamera();
+        setScanResult(result);
+      } catch (err: unknown) {
+        setScanError(
+          err instanceof Error
+            ? err.message
+            : 'אירעה שגיאה בלתי צפויה בעיבוד דף התשובות. נסה לצלם שוב בתאורה טובה.'
+        );
+      } finally {
+        setIsProcessing(false);
+        isProcessingRef.current = false;
+      }
+    },
+    [stopCamera]
+  );
+
+  const handleCaptureLiveFrame = useCallback(async () => {
+    if (isProcessingRef.current) return;
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      setScanError('לא ניתן ללכוד תמונה מהמצלמה.');
+      return;
+    }
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    await processRgbaImage({
+      data: frame.data,
+      width: frame.width,
+      height: frame.height,
+    });
+  }, [processRgbaImage]);
+
+  // Throttled ~3.5 FPS live fiducial + QR feedback loop while rear camera is active
+  useEffect(() => {
+    if (!cameraActive || cvStatus !== 'ready') return;
+
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let lastReadyQuad: FiducialQuad | null = null;
+    let consecutiveReady = 0;
+
+    // Reusable offscreen canvases to avoid per-frame DOM allocations
+    const previewCanvas = document.createElement('canvas');
+    const previewCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
+    const qrCanvas = document.createElement('canvas');
+    const qrCtx = qrCanvas.getContext('2d', { willReadFrequently: true });
+
+    const scheduleNext = (delayMs: number) => {
+      if (!cancelled) {
+        timerId = setTimeout(() => {
+          void runProbeTick();
+        }, delayMs);
+      }
+    };
+
+    const runProbeTick = async () => {
+      if (cancelled) return;
+      if (isProcessingRef.current) {
+        scheduleNext(LIVE_PROBE_INTERVAL_MS);
+        return;
+      }
+
+      const video = videoRef.current;
+      const overlay = overlayCanvasRef.current;
+      if (
+        !video ||
+        !overlay ||
+        !previewCtx ||
+        !qrCtx ||
+        video.readyState < 2 ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        scheduleNext(LIVE_PROBE_INTERVAL_MS);
+        return;
+      }
+
+      const tickStart = performance.now();
+      try {
+        const { cv } = await loadOpenCv();
+        if (cancelled || isProcessingRef.current) return;
+
+        // Downscale live frame to ~640px wide for fast fiducial detection
+        const previewScale = Math.min(1, LIVE_PREVIEW_MAX_WIDTH / video.videoWidth);
+        const pw = Math.max(1, Math.round(video.videoWidth * previewScale));
+        const ph = Math.max(1, Math.round(video.videoHeight * previewScale));
+        if (previewCanvas.width !== pw) previewCanvas.width = pw;
+        if (previewCanvas.height !== ph) previewCanvas.height = ph;
+
+        previewCtx.drawImage(video, 0, 0, pw, ph);
+        const previewData = previewCtx.getImageData(0, 0, pw, ph);
+
+        // Lazily capture sharper frame ONLY when all 4 fiducials are detected
+        const getQrFrame = (): RawRgbaImage => {
+          const qrScale = Math.min(1, LIVE_QR_MAX_DIM / Math.max(video.videoWidth, video.videoHeight));
+          const qw = Math.max(1, Math.round(video.videoWidth * qrScale));
+          const qh = Math.max(1, Math.round(video.videoHeight * qrScale));
+          if (qrCanvas.width !== qw) qrCanvas.width = qw;
+          if (qrCanvas.height !== qh) qrCanvas.height = qh;
+          qrCtx.drawImage(video, 0, 0, qw, qh);
+          const qd = qrCtx.getImageData(0, 0, qw, qh);
+          return { data: qd.data, width: qd.width, height: qd.height };
+        };
+
+        const probe = probeLiveCameraFrame(
+          cv,
+          { data: previewData.data, width: pw, height: ph },
+          getQrFrame
+        );
+
+        if (cancelled) return;
+
+        drawLiveOverlay(overlay, video, probe.fiducialsNorm, probe.state);
+        setLiveState(probe.state);
+
+        if (probe.state === 'ready' && probe.fiducialsNorm) {
+          if (areFiducialsStable(lastReadyQuad, probe.fiducialsNorm)) {
+            consecutiveReady += 1;
+          } else {
+            consecutiveReady = 1;
+          }
+          lastReadyQuad = probe.fiducialsNorm;
+          setStableStreak(consecutiveReady);
+
+          if (autoCaptureRef.current && consecutiveReady >= AUTO_CAPTURE_STABLE_FRAMES) {
+            consecutiveReady = 0;
+            lastReadyQuad = null;
+            setStableStreak(0);
+            await handleCaptureLiveFrame();
+            if (!cancelled) scheduleNext(LIVE_PROBE_INTERVAL_MS);
+            return;
+          }
+        } else {
+          consecutiveReady = 0;
+          lastReadyQuad = null;
+          setStableStreak(0);
+        }
+      } catch {
+        // Live preview probe is best-effort; never interrupt camera stream
+      }
+
+      const elapsed = performance.now() - tickStart;
+      scheduleNext(Math.max(80, LIVE_PROBE_INTERVAL_MS - elapsed));
+    };
+
+    scheduleNext(200);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [cameraActive, cvStatus, handleCaptureLiveFrame]);
+
   async function startCamera() {
     setCameraError(null);
     setScanError(null);
+    setLiveState('searching');
+    setStableStreak(0);
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError(
-        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להשתמש בכפתור "צילום / בחירת תמונה".'
+        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להשתמש בכפתור "מצלמת הטלפון (חדות גבוהה)".'
       );
       return;
     }
@@ -151,50 +424,6 @@ export function ScannerView() {
     }
   }
 
-  async function processRgbaImage(image: RawRgbaImage) {
-    setIsProcessing(true);
-    setScanError(null);
-
-    try {
-      const result = await gradeAnswerSheetImage(image);
-      stopCamera();
-      setScanResult(result);
-    } catch (err: unknown) {
-      setScanError(
-        err instanceof Error
-          ? err.message
-          : 'אירעה שגיאה בלתי צפויה בעיבוד דף התשובות. נסה לצלם שוב בתאורה טובה.'
-      );
-    } finally {
-      setIsProcessing(false);
-    }
-  }
-
-  async function handleCaptureLiveFrame() {
-    const video = videoRef.current;
-    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
-      setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
-      return;
-    }
-
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) {
-      setScanError('לא ניתן ללכוד תמונה מהמצלמה.');
-      return;
-    }
-
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    await processRgbaImage({
-      data: frame.data,
-      width: frame.width,
-      height: frame.height,
-    });
-  }
-
   async function handleFileSelected(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     // Reset input value so picking the same file again triggers onChange
@@ -202,15 +431,49 @@ export function ScannerView() {
     if (!file) return;
 
     setIsProcessing(true);
+    isProcessingRef.current = true;
     setScanError(null);
     try {
       const rgba = await decodeFileToRgba(file);
       await processRgbaImage(rgba);
     } catch (err: unknown) {
       setIsProcessing(false);
+      isProcessingRef.current = false;
       setScanError(err instanceof Error ? err.message : 'שגיאה בקריאת התמונה.');
     }
   }
+
+  const liveStatusBadge = (() => {
+    if (isProcessing) {
+      return {
+        text: 'מעבד ובודק תשובות...',
+        cls: 'bg-blue-600/90 text-white',
+        dotCls: 'animate-ping bg-white',
+      };
+    }
+    if (liveState === 'ready') {
+      return {
+        text:
+          autoCapture && stableStreak > 0
+            ? 'הטופס מזוהה ומוכן! מצלם אוטומטית...'
+            : 'הטופס מזוהה ומוכן!',
+        cls: 'bg-emerald-600/95 text-white',
+        dotCls: 'bg-white',
+      };
+    }
+    if (liveState === 'fiducials_only') {
+      return {
+        text: '4 פינות זוהו — בודק QR...',
+        cls: 'bg-amber-500/95 text-slate-950',
+        dotCls: 'animate-pulse bg-slate-950',
+      };
+    }
+    return {
+      text: 'מחפש 4 פינות שחורות...',
+      cls: 'bg-slate-900/80 text-white',
+      dotCls: 'animate-pulse bg-slate-300',
+    };
+  })();
 
   if (scanResult) {
     return (
@@ -267,7 +530,7 @@ export function ScannerView() {
           </div>
         )}
 
-        {/* Live Camera Viewfinder */}
+        {/* Live Camera Viewfinder with Real-Time Fiducial + QR Overlay */}
         {cameraActive ? (
           <div className="space-y-4">
             <div className="relative overflow-hidden rounded-2xl bg-slate-950 shadow-inner">
@@ -278,27 +541,62 @@ export function ScannerView() {
                 autoPlay
                 className="block max-h-[70vh] w-full object-contain"
               />
-              {/* Subtle corner fiducial alignment guides */}
-              <div
-                className="pointer-events-none absolute inset-4 rounded-xl border-2 border-dashed border-white/50 sm:inset-8"
+
+              {/* Real-time detected fiducial quadrilateral canvas */}
+              <canvas
+                ref={overlayCanvasRef}
+                className="pointer-events-none absolute inset-0 h-full w-full"
                 aria-hidden="true"
-              >
-                <span className="absolute top-2 right-2 h-6 w-6 border-t-4 border-r-4 border-emerald-400" />
-                <span className="absolute top-2 left-2 h-6 w-6 border-t-4 border-l-4 border-emerald-400" />
-                <span className="absolute bottom-2 right-2 h-6 w-6 border-b-4 border-r-4 border-emerald-400" />
-                <span className="absolute bottom-2 left-2 h-6 w-6 border-b-4 border-l-4 border-emerald-400" />
-              </div>
-              <div className="pointer-events-none absolute right-0 bottom-3 left-0 text-center">
-                <span className="rounded-full bg-slate-900/75 px-3 py-1 text-xs font-medium text-white">
-                  וודא שכל 4 הריבועים השחורים שבפינות הדף נמצאים במסגרת
+              />
+
+              {/* Static subtle corner guide brackets when still searching */}
+              {liveState === 'searching' && (
+                <div
+                  className="pointer-events-none absolute inset-4 rounded-xl border border-dashed border-white/35 sm:inset-8"
+                  aria-hidden="true"
+                >
+                  <span className="absolute top-2 right-2 h-6 w-6 border-t-4 border-r-4 border-white/80" />
+                  <span className="absolute top-2 left-2 h-6 w-6 border-t-4 border-l-4 border-white/80" />
+                  <span className="absolute bottom-2 right-2 h-6 w-6 border-b-4 border-r-4 border-white/80" />
+                  <span className="absolute bottom-2 left-2 h-6 w-6 border-b-4 border-l-4 border-white/80" />
+                </div>
+              )}
+
+              {/* Live Hebrew Detection Status Pill */}
+              <div className="pointer-events-none absolute top-3 right-0 left-0 flex justify-center px-3">
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-extrabold shadow-md backdrop-blur-xs transition-colors ${liveStatusBadge.cls}`}
+                >
+                  <span className={`h-2 w-2 rounded-full ${liveStatusBadge.dotCls}`} />
+                  {liveStatusBadge.text}
                 </span>
               </div>
+            </div>
+
+            {/* Auto-capture toggle + manual shutter controls */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+              <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm font-bold text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={autoCapture}
+                  onChange={(e) => setAutoCapture(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                />
+                <span>צילום אוטומטי</span>
+              </label>
+              <span className="text-xs text-slate-500">
+                {autoCapture
+                  ? 'מצלם אוטומטית כשהטופס יציב (4 פינות + QR)'
+                  : 'מצב ידני — לחץ על כפתור הצילום כשהמסגרת ירוקה'}
+              </span>
             </div>
 
             <div className="flex flex-wrap gap-3">
               <button
                 type="button"
-                onClick={handleCaptureLiveFrame}
+                onClick={() => void handleCaptureLiveFrame()}
                 disabled={isProcessing || cvStatus !== 'ready'}
                 className="flex-1 rounded-xl bg-emerald-600 px-5 py-3.5 text-base font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
@@ -329,7 +627,7 @@ export function ScannerView() {
                 </span>
                 <span className="text-base font-extrabold">פתיחת מצלמה חיה</span>
                 <span className="text-xs text-blue-100">
-                  צילום מהיר ישירות מתוך הדפדפן
+                  זיהוי חי של 4 פינות + QR וצילום אוטומטי
                 </span>
               </button>
 

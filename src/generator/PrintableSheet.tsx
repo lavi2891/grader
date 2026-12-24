@@ -68,6 +68,7 @@ export function PrintableSheet({
       id={svgId}
       xmlns="http://www.w3.org/2000/svg"
       viewBox={`0 0 ${pageMm.w} ${pageMm.h}`}
+      preserveAspectRatio="xMidYMid meet"
       className={className}
       role="img"
       aria-label={`דף תשובות להדפסה — ${displayTitle}`}
@@ -106,36 +107,15 @@ export function PrintableSheet({
         />
       </g>
 
-      {/* Obfuscated QR Code (38 x 38 mm, Error Correction M, borderless white quiet zone) */}
-      <g id="qr-code">
-        <rect
-          x={qrPageMm.x}
-          y={qrPageMm.y}
-          width={qrPageMm.w}
-          height={qrPageMm.h}
-          fill="#FFFFFF"
-        />
+      {/* Obfuscated QR Code (38 x 38 mm, Error Correction M) rendered via <g transform> (no nested <svg>) */}
+      <g id="qr-code" transform={`translate(${qrPageMm.x}, ${qrPageMm.y})`}>
+        <rect x={0} y={0} width={qrPageMm.w} height={qrPageMm.h} fill="#FFFFFF" />
         {qrSvg ? (
-          <svg
-            x={qrPageMm.x}
-            y={qrPageMm.y}
-            width={qrPageMm.w}
-            height={qrPageMm.h}
-            viewBox={`0 0 ${qrSvg.totalModules} ${qrSvg.totalModules}`}
-          >
-            <rect
-              x={0}
-              y={0}
-              width={qrSvg.totalModules}
-              height={qrSvg.totalModules}
-              fill="#FFFFFF"
-            />
-            <path d={qrSvg.pathD} fill="#000000" shapeRendering="crispEdges" />
-          </svg>
+          <path d={qrSvg.pathDMm} fill="#000000" shapeRendering="crispEdges" />
         ) : (
           <rect
-            x={qrPageMm.x + 1}
-            y={qrPageMm.y + 1}
+            x={1}
+            y={1}
             width={qrPageMm.w - 2}
             height={qrPageMm.h - 2}
             fill="#F8FAFC"

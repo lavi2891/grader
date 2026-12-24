@@ -401,14 +401,14 @@ export function GeneratorView() {
         </div>
       </div>
 
-      {/* Exact full-page A4 sheet shown exclusively during window.print() */}
+      {/* Exact single-page A4 sheet shown exclusively during window.print() */}
       <div className="print-only-sheet hidden">
         <PrintableSheet
           title={title}
           version={version}
           questionCount={questionCount}
           qrText={encodedQr?.qrText ?? ''}
-          className="block h-[297mm] w-[210mm]"
+          className="block w-full h-auto"
         />
       </div>
     </>

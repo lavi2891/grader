@@ -201,11 +201,11 @@ export const SHEET_LAYOUT = {
   optionPitchMm: 14.0,
   columns: COLUMNS,
 
-  // Bubble appearance & OMR sampling parameters
-  bubbleRadiusMm: 3.6,
-  bubbleRadiusNormX: 3.6 / FRAME_W_MM,
-  bubbleRadiusNormY: 3.6 / FRAME_H_MM,
-  bubbleRadiusWarpPx: 3.6 * WARP_PX_PER_MM, // 28.8 px
+  // Bubble appearance & OMR sampling parameters (2.7 mm radius = 5.4 mm diameter)
+  bubbleRadiusMm: 2.7,
+  bubbleRadiusNormX: 2.7 / FRAME_W_MM,
+  bubbleRadiusNormY: 2.7 / FRAME_H_MM,
+  bubbleRadiusWarpPx: 2.7 * WARP_PX_PER_MM, // 21.6 px
   bubbleStrokeMm: 0.35,
   bubbleStrokeColorHex: '#888888',
   bubbleFillColorHex: '#FFFFFF',

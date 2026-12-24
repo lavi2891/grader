@@ -1,5 +1,6 @@
 import QRCode from 'qrcode';
 import { describe, expect, it } from 'vitest';
+import { areFiducialsStable, probeLiveCameraFrame } from '../omr/livePreview';
 import { loadOpenCv, type OpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import { applyManualOverrides, gradeAnswerSheetImage } from '../omr/pipeline';
 import { encodeQrPayload } from '../shared/qrCodec';
@@ -388,4 +389,58 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
     };
     await expect(gradeAnswerSheetImage(blank)).rejects.toThrow(/4 ריבועי הפינה/);
   }, 15_000);
+
+  it(
+    'detects 4 fiducials and GR1 QR live in skewed and 180°-rotated camera frames and checks stability',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const encoded = await encodeQrPayload({
+        t: 'בוחן מהיר',
+        v: 'טור א',
+        k: '01230123',
+      });
+
+      const photo = renderSyntheticPhoto(cv, encoded.qrText, 8, [], {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+      });
+
+      // Probe with 640px downscaled preview frame + full-res lazy QR getter (matches ScannerView)
+      const probe = probeLiveCameraFrame(cv, photo, () => photo);
+      expect(probe.state).toBe('ready');
+      expect(probe.qrValid).toBe(true);
+      expect(probe.fiducialsNorm).not.toBeNull();
+      expect(areFiducialsStable(probe.fiducialsNorm, probe.fiducialsNorm)).toBe(true);
+
+      // Slightly shifted quad (>3.5%) must NOT be considered stable
+      const moved = {
+        tl: { x: probe.fiducialsNorm!.tl.x + 0.08, y: probe.fiducialsNorm!.tl.y },
+        tr: probe.fiducialsNorm!.tr,
+        bl: probe.fiducialsNorm!.bl,
+        br: probe.fiducialsNorm!.br,
+      };
+      expect(areFiducialsStable(probe.fiducialsNorm, moved)).toBe(false);
+
+      // 180° rotated sheet also probes as ready
+      const flippedPhoto = renderSyntheticPhoto(cv, encoded.qrText, 8, [], {
+        rotate180: true,
+        addPerspectiveSkew: true,
+      });
+      const flippedProbe = probeLiveCameraFrame(cv, flippedPhoto, () => flippedPhoto);
+      expect(flippedProbe.state).toBe('ready');
+      expect(flippedProbe.qrValid).toBe(true);
+
+      // Blank frame probes as searching
+      const blank: RawRgbaImage = {
+        data: new Uint8ClampedArray(640 * 480 * 4).fill(235),
+        width: 640,
+        height: 480,
+      };
+      const blankProbe = probeLiveCameraFrame(cv, blank);
+      expect(blankProbe.state).toBe('searching');
+      expect(blankProbe.fiducialsNorm).toBeNull();
+      expect(blankProbe.qrValid).toBe(false);
+    },
+    30_000
+  );
 });
