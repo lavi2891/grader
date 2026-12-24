@@ -42,7 +42,18 @@
     display: none !important;
   }
 
-  /* Static normal-flow single sheet (never position: fixed, which clones across pages on mobile) */
+  /* Container for single-sheet or multi-page named class deck */
+  .print-deck {
+    display: block !important;
+    position: static !important;
+    width: 210mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  /* Static normal-flow sheet (never position: fixed, which clones across pages on mobile) */
   .print-only-sheet {
     display: block !important;
     position: static !important;
@@ -55,12 +66,15 @@
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
-    page-break-before: avoid !important;
-    break-before: avoid !important;
-    page-break-after: avoid !important;
-    break-after: avoid !important;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+
+  .print-only-sheet:last-child {
+    page-break-after: auto !important;
+    break-after: auto !important;
   }
 
   .print-only-sheet > svg {

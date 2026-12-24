@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   formatAnswerKey,
   parseHebrewAnswerKey,
@@ -11,7 +11,17 @@ import {
 import { SHEET_LAYOUT } from '../shared/sheetLayout';
 import { HEBREW_OPTIONS, type OptionIndex } from '../shared/types';
 import { PrintableSheet } from './PrintableSheet';
-import { buildQrSvgData } from './qrSvg';
+import { buildQrSvgData, type QrSvgData } from './qrSvg';
+import { RosterManager, type RosterSelection } from './RosterManager';
+
+type PrintMode = 'single' | 'named_class';
+
+interface NamedBatchSheet {
+  key: string;
+  studentName: string;
+  qrText: string;
+  compactedUrl?: string;
+}
 
 const VERSION_PRESETS = ['טור א', 'טור ב', 'גרסה 1', 'מועד ב׳'] as const;
 
@@ -24,13 +34,25 @@ const SAMPLE_30_KEY = Array.from(
 ).join(', ');
 
 export function GeneratorView() {
+  const [printMode, setPrintMode] = useState<PrintMode>('single');
   const [title, setTitle] = useState('מבחן במתמטיקה — כיתה ח׳');
   const [version, setVersion] = useState('טור א');
   const [quizUrl, setQuizUrl] = useState('');
   const [answerKeyInput, setAnswerKeyInput] = useState(SAMPLE_20_KEY);
 
+  // Single-sheet QR state
   const [encodedQr, setEncodedQr] = useState<EncodedQrResult | null>(null);
   const [qrError, setQrError] = useState<string | null>(null);
+
+  // Named class batch state
+  const [rosterSelection, setRosterSelection] = useState<RosterSelection>({ students: [] });
+  const [batchSheets, setBatchSheets] = useState<NamedBatchSheet[]>([]);
+  const [isEncodingBatch, setIsEncodingBatch] = useState(false);
+  const [previewStudentIndex, setPreviewStudentIndex] = useState(0);
+
+  const handleRosterChange = useCallback((selection: RosterSelection) => {
+    setRosterSelection(selection);
+  }, []);
 
   const parsedKey = useMemo(() => parseHebrewAnswerKey(answerKeyInput), [answerKeyInput]);
 
@@ -45,7 +67,18 @@ export function GeneratorView() {
   const isTitleValid = title.trim().length > 0;
   const isFormValid = isTitleValid && parsedKey.ok && !urlValidationError;
 
+  // Keep previewStudentIndex in bounds whenever student list shrinks
   useEffect(() => {
+    if (rosterSelection.students.length === 0) {
+      setPreviewStudentIndex(0);
+    } else if (previewStudentIndex >= rosterSelection.students.length) {
+      setPreviewStudentIndex(rosterSelection.students.length - 1);
+    }
+  }, [rosterSelection.students.length, previewStudentIndex]);
+
+  // Encode single-sheet QR (instant, no debounce)
+  useEffect(() => {
+    if (printMode !== 'single') return;
     let cancelled = false;
 
     if (!isFormValid || !parsedKey.ok) {
@@ -76,18 +109,107 @@ export function GeneratorView() {
     return () => {
       cancelled = true;
     };
-  }, [isFormValid, parsedKey, title, version, quizUrl]);
+  }, [printMode, isFormValid, parsedKey, title, version, quizUrl]);
 
-  const qrMetrics = useMemo(() => {
-    if (!encodedQr) return null;
+  // Encode per-student QR codes in named batch mode (lightly debounced for smooth typing)
+  useEffect(() => {
+    if (printMode !== 'named_class') return;
+    let cancelled = false;
+
+    if (!isFormValid || !parsedKey.ok || rosterSelection.students.length === 0) {
+      setBatchSheets([]);
+      setIsEncodingBatch(false);
+      setQrError(null);
+      return;
+    }
+
+    setIsEncodingBatch(true);
+    const timer = setTimeout(() => {
+      const compactKey = parsedKey.compactKey;
+      const trimmedTitle = title.trim();
+      const trimmedVersion = version.trim();
+      const trimmedUrl = quizUrl.trim() || undefined;
+
+      Promise.all(
+        rosterSelection.students.map(async (studentName, idx): Promise<NamedBatchSheet> => {
+          const encoded = await encodeQrPayload({
+            t: trimmedTitle,
+            v: trimmedVersion,
+            k: compactKey,
+            u: trimmedUrl,
+            s: studentName,
+          });
+          return {
+            key: `${idx}-${studentName}`,
+            studentName,
+            qrText: encoded.qrText,
+            compactedUrl: encoded.compactedUrl,
+          };
+        })
+      )
+        .then((sheets) => {
+          if (!cancelled) {
+            setBatchSheets(sheets);
+            setIsEncodingBatch(false);
+            setQrError(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setBatchSheets([]);
+            setIsEncodingBatch(false);
+            setQrError(err instanceof Error ? err.message : 'שגיאה בקידוד קודי ה-QR לכיתה');
+          }
+        });
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [printMode, isFormValid, parsedKey, title, version, quizUrl, rosterSelection.students]);
+
+  // Compute QR density diagnostics (in named batch mode, inspect the longest student name / worst case)
+  const qrMetrics: QrSvgData | null = useMemo(() => {
+    if (printMode === 'single') {
+      if (!encodedQr) return null;
+      try {
+        return buildQrSvgData(encodedQr.qrText);
+      } catch {
+        return null;
+      }
+    }
+
+    if (batchSheets.length === 0) return null;
+    let densestSheet = batchSheets[0]!;
+    for (const s of batchSheets) {
+      if (s.qrText.length > densestSheet.qrText.length) {
+        densestSheet = s;
+      }
+    }
     try {
-      return buildQrSvgData(encodedQr.qrText);
+      return buildQrSvgData(densestSheet.qrText);
     } catch {
       return null;
     }
-  }, [encodedQr]);
+  }, [printMode, encodedQr, batchSheets]);
 
   const questionCount = parsedKey.ok ? parsedKey.answers.length : 10;
+
+  const activePreviewSheet =
+    printMode === 'named_class' ? (batchSheets[previewStudentIndex] ?? null) : null;
+  const activePreviewStudentName =
+    printMode === 'named_class'
+      ? (rosterSelection.students[previewStudentIndex] ?? '')
+      : undefined;
+
+  const canPrint =
+    printMode === 'single'
+      ? isFormValid && Boolean(encodedQr)
+      : isFormValid &&
+        rosterSelection.students.length > 0 &&
+        !isEncodingBatch &&
+        batchSheets.length === rosterSelection.students.length;
 
   function handleOptionClick(qIndex: number, optIdx: OptionIndex) {
     if (!parsedKey.ok) return;
@@ -118,7 +240,11 @@ export function GeneratorView() {
     const blob = new Blob([rawSvg], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const safeName = (title.trim() || 'answer-sheet').replace(/[^\u0590-\u05FFa-zA-Z0-9_-]+/g, '_');
+    const baseName =
+      printMode === 'named_class' && activePreviewStudentName
+        ? `${title.trim() || 'answer-sheet'}_${activePreviewStudentName}`
+        : title.trim() || 'answer-sheet';
+    const safeName = baseName.replace(/[^\u0590-\u05FFa-zA-Z0-9_-]+/g, '_');
     a.href = url;
     a.download = `${safeName}.svg`;
     document.body.appendChild(a);
@@ -127,10 +253,12 @@ export function GeneratorView() {
     URL.revokeObjectURL(url);
   }
 
+  const sampleCompactedUrl =
+    printMode === 'single' ? encodedQr?.compactedUrl : batchSheets[0]?.compactedUrl;
   const isUrlCompacted =
-    Boolean(encodedQr?.compactedUrl) &&
-    encodedQr!.compactedUrl !== quizUrl.trim() &&
-    /^(gd|gdf|gdoc|gslides|gsheets):/.test(encodedQr!.compactedUrl!);
+    Boolean(sampleCompactedUrl) &&
+    sampleCompactedUrl !== quizUrl.trim() &&
+    /^(gd|gdf|gdoc|gslides|gsheets):/.test(sampleCompactedUrl!);
 
   return (
     <>
@@ -144,6 +272,43 @@ export function GeneratorView() {
                 כל נתוני המבחן ומפתח התשובות מוצפנים בתוך קוד ה-QR שעל הדף — ללא שמירה בשרת.
               </p>
             </div>
+
+            {/* Mode Toggle: Single Sheet vs Named Class Printing */}
+            <div
+              role="radiogroup"
+              aria-label="מצב הדפסה"
+              className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={printMode === 'single'}
+                onClick={() => setPrintMode('single')}
+                className={`rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
+                  printMode === 'single'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                דף בודד (כללי)
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={printMode === 'named_class'}
+                onClick={() => setPrintMode('named_class')}
+                className={`rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
+                  printMode === 'named_class'
+                    ? 'bg-white text-blue-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                הדפסה שמית לכיתה
+              </button>
+            </div>
+
+            {/* Named Class Roster Manager (shown only in named batch mode) */}
+            {printMode === 'named_class' && <RosterManager onChange={handleRosterChange} />}
 
             {/* Quiz Title */}
             <div>
@@ -214,7 +379,7 @@ export function GeneratorView() {
                 <p className="mt-1 text-xs font-medium text-red-600">{urlValidationError}</p>
               ) : isUrlCompacted ? (
                 <p className="mt-1 text-xs font-medium text-emerald-700">
-                  קישור Google כווץ אוטומטית ({encodedQr?.compactedUrl?.split(':')[0]}:) לשמירה על קוד QR נוח לסריקה.
+                  קישור Google כווץ אוטומטית ({sampleCompactedUrl?.split(':')[0]}:) לשמירה על קוד QR נוח לסריקה.
                 </p>
               ) : (
                 <p className="mt-1 text-xs text-slate-500">
@@ -343,7 +508,8 @@ export function GeneratorView() {
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold">
-                    צפיפות QR: גרסה {qrMetrics.version} ({qrMetrics.matrixModules}×{qrMetrics.matrixModules} יחידות)
+                    צפיפות QR{printMode === 'named_class' ? ' (מקסימלית בכיתה)' : ''}: גרסה{' '}
+                    {qrMetrics.version} ({qrMetrics.matrixModules}×{qrMetrics.matrixModules} יחידות)
                   </span>
                   <span>
                     {qrMetrics.moduleSizeMm.toFixed(2)} מ״מ ליחידה • תיקון שגיאות M
@@ -351,7 +517,7 @@ export function GeneratorView() {
                 </div>
                 {qrMetrics.version > 10 && (
                   <p className="mt-1 font-medium">
-                    הקישור ארוך במיוחד ומעלה את צפיפות ה-QR. מומלץ לקצר את הקישור כדי לשפר את קלות הסריקה בטלפון.
+                    הקישור או שם התלמיד ארוכים במיוחד ומעלים את צפיפות ה-QR. מומלץ לקצר את הקישור כדי לשפר את קלות הסריקה בטלפון.
                   </p>
                 )}
               </div>
@@ -362,30 +528,74 @@ export function GeneratorView() {
               <button
                 type="button"
                 onClick={handlePrint}
-                disabled={!isFormValid || !encodedQr}
+                disabled={!canPrint}
                 className="flex-1 rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
-                הדפסת דף תשובות (A4)
+                {printMode === 'single'
+                  ? 'הדפסת דף תשובות (A4)'
+                  : isEncodingBatch
+                    ? `מכין ${rosterSelection.students.length} דפים שמיים...`
+                    : rosterSelection.students.length > 0
+                      ? `הדפסת ${rosterSelection.students.length} דפים שמיים (A4)`
+                      : 'הזן שמות תלמידים להדפסה'}
               </button>
               <button
                 type="button"
                 onClick={handleDownloadSvg}
-                disabled={!isFormValid || !encodedQr}
+                disabled={!canPrint}
                 className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                הורדת SVG
+                {printMode === 'named_class' ? 'הורדת SVG נוכחי' : 'הורדת SVG'}
               </button>
             </div>
           </section>
 
           {/* Live A4 Sheet Preview (Left column in RTL) */}
           <section className="lg:col-span-7">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-700">תצוגה מקדימה להדפסה (A4 — 210×297 מ״מ)</h2>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-slate-700">
+                תצוגה מקדימה להדפסה (A4 — 210×297 מ״מ)
+              </h2>
               <span className="text-xs text-slate-500">
                 עיגולים ריקים לבנים לחלוטין • אותיות בכותרת העמודה בלבד
               </span>
             </div>
+
+            {/* Student preview pager in named class mode */}
+            {printMode === 'named_class' && rosterSelection.students.length > 0 && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs">
+                <div className="flex items-center gap-2 font-bold text-blue-950">
+                  <span>
+                    דף {previewStudentIndex + 1} מתוך {rosterSelection.students.length}:
+                  </span>
+                  <span className="rounded-md bg-white px-2 py-0.5 text-blue-800 shadow-2xs">
+                    {activePreviewStudentName}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewStudentIndex((i) => Math.max(0, i - 1))}
+                    disabled={previewStudentIndex === 0}
+                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40"
+                  >
+                    הקודם
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewStudentIndex((i) =>
+                        Math.min(rosterSelection.students.length - 1, i + 1)
+                      )
+                    }
+                    disabled={previewStudentIndex >= rosterSelection.students.length - 1}
+                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40"
+                  >
+                    הבא
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="mx-auto max-w-[660px] overflow-hidden rounded-xl border border-slate-300 bg-white shadow-lg">
               <PrintableSheet
@@ -393,7 +603,15 @@ export function GeneratorView() {
                 title={title}
                 version={version}
                 questionCount={questionCount}
-                qrText={encodedQr?.qrText ?? ''}
+                qrText={
+                  printMode === 'single'
+                    ? (encodedQr?.qrText ?? '')
+                    : (activePreviewSheet?.qrText ?? '')
+                }
+                studentName={printMode === 'named_class' ? activePreviewStudentName : undefined}
+                classNameLabel={
+                  printMode === 'named_class' ? rosterSelection.savedClassName : undefined
+                }
                 className="block h-auto w-full"
               />
             </div>
@@ -401,15 +619,33 @@ export function GeneratorView() {
         </div>
       </div>
 
-      {/* Exact single-page A4 sheet shown exclusively during window.print() */}
-      <div className="print-only-sheet hidden">
-        <PrintableSheet
-          title={title}
-          version={version}
-          questionCount={questionCount}
-          qrText={encodedQr?.qrText ?? ''}
-          className="block w-full h-auto"
-        />
+      {/* Exact A4 sheet(s) shown exclusively during window.print() — 1 page per student, zero trailing blank page */}
+      <div className="print-deck hidden">
+        {printMode === 'single' ? (
+          <div className="print-only-sheet">
+            <PrintableSheet
+              title={title}
+              version={version}
+              questionCount={questionCount}
+              qrText={encodedQr?.qrText ?? ''}
+              className="block h-auto w-full"
+            />
+          </div>
+        ) : (
+          batchSheets.map((sheet) => (
+            <div key={sheet.key} className="print-only-sheet">
+              <PrintableSheet
+                title={title}
+                version={version}
+                questionCount={questionCount}
+                qrText={sheet.qrText}
+                studentName={sheet.studentName}
+                classNameLabel={rosterSelection.savedClassName}
+                className="block h-auto w-full"
+              />
+            </div>
+          ))
+        )}
       </div>
     </>
   );

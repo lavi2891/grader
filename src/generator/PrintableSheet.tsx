@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useId, useMemo } from 'react';
 import {
   SHEET_LAYOUT,
   getBubblePageMm,
@@ -14,6 +14,10 @@ export interface PrintableSheetProps {
   version: string;
   questionCount: number;
   qrText: string;
+  /** Optional pre-printed student name (named class printing mode) */
+  studentName?: string;
+  /** Optional pre-printed saved class roster name on the "כיתה:" header line */
+  classNameLabel?: string;
   className?: string;
   svgId?: string;
 }
@@ -25,9 +29,15 @@ export function PrintableSheet({
   version,
   questionCount,
   qrText,
+  studentName,
+  classNameLabel,
   className,
   svgId,
 }: PrintableSheetProps) {
+  const uniqueId = useId().replace(/:/g, '');
+  const studentClipId = `student-clip-${uniqueId}`;
+  const classClipId = `class-clip-${uniqueId}`;
+
   const clampedCount = Math.max(1, Math.min(SHEET_LAYOUT.maxQuestions, questionCount));
   const hasSecondColumn = clampedCount > SHEET_LAYOUT.rowsPerColumn;
   const activeColumns: readonly (0 | 1)[] = hasSecondColumn ? [0, 1] : [0];
@@ -63,6 +73,13 @@ export function PrintableSheet({
     `${clampedCount} ${clampedCount === 1 ? 'שאלה' : 'שאלות'}`,
   ].filter(Boolean);
 
+  const trimmedStudent = studentName?.trim() ?? '';
+  const trimmedClass = classNameLabel?.trim() ?? '';
+  const studentFontSize =
+    trimmedStudent.length > 30 ? 3.2 : trimmedStudent.length > 22 ? 3.6 : 4.2;
+  const classFontSize =
+    trimmedClass.length > 16 ? 2.9 : trimmedClass.length > 11 ? 3.3 : 3.7;
+
   return (
     <svg
       id={svgId}
@@ -71,16 +88,40 @@ export function PrintableSheet({
       preserveAspectRatio="xMidYMid meet"
       className={className}
       role="img"
-      aria-label={`דף תשובות להדפסה — ${displayTitle}`}
+      aria-label={
+        trimmedStudent
+          ? `דף תשובות להדפסה — ${displayTitle} — ${trimmedStudent}`
+          : `דף תשובות להדפסה — ${displayTitle}`
+      }
       style={{
         fontFamily: "'Rubik', 'Assistant', 'Heebo', Arial, sans-serif",
       }}
     >
+      <defs>
+        {/* Clip printed student & class fields strictly inside headerBlockPageMm so they never encroach on QR */}
+        <clipPath id={studentClipId}>
+          <rect
+            x={headerLeftX}
+            y={headerBlockPageMm.y + 15.5}
+            width={headerBlockPageMm.w - 24}
+            height={9}
+          />
+        </clipPath>
+        <clipPath id={classClipId}>
+          <rect
+            x={headerRightX - 42}
+            y={headerBlockPageMm.y + 24.5}
+            width={31}
+            height={8}
+          />
+        </clipPath>
+      </defs>
+
       {/* Pure white A4 background */}
       <rect x={0} y={0} width={pageMm.w} height={pageMm.h} fill="#FFFFFF" />
 
       {/* 4 solid black corner fiducial markers (exact coordinates from sheetLayout.ts) */}
-      <g id="fiducials" fill="#000000">
+      <g data-section="fiducials" fill="#000000">
         <rect
           x={fiducialRectsPageMm.tl.x}
           y={fiducialRectsPageMm.tl.y}
@@ -108,7 +149,7 @@ export function PrintableSheet({
       </g>
 
       {/* Obfuscated QR Code (38 x 38 mm, Error Correction M) rendered via <g transform> (no nested <svg>) */}
-      <g id="qr-code" transform={`translate(${qrPageMm.x}, ${qrPageMm.y})`}>
+      <g data-section="qr-code" transform={`translate(${qrPageMm.x}, ${qrPageMm.y})`}>
         <rect x={0} y={0} width={qrPageMm.w} height={qrPageMm.h} fill="#FFFFFF" />
         {qrSvg ? (
           <path d={qrSvg.pathDMm} fill="#000000" shapeRendering="crispEdges" />
@@ -127,7 +168,7 @@ export function PrintableSheet({
       </g>
 
       {/* Hebrew RTL Header Block (Top-Right, strictly clear of TR fiducial and QR box) */}
-      <g id="header-rtl">
+      <g data-section="header-rtl">
         {/* Quiz Title */}
         <text
           x={headerRightX}
@@ -156,7 +197,7 @@ export function PrintableSheet({
           {subtitleParts.join('  •  ')}
         </text>
 
-        {/* Student Name writing line */}
+        {/* Student Name writing line (or pre-printed student name in named class mode) */}
         <text
           x={headerRightX}
           y={headerBlockPageMm.y + 21.8}
@@ -168,16 +209,32 @@ export function PrintableSheet({
         >
           שם התלמיד/ה:
         </text>
+        {trimmedStudent && (
+          <g clipPath={`url(#${studentClipId})`}>
+            <text
+              x={headerRightX - 24.8}
+              y={headerBlockPageMm.y + 21.4}
+              fontSize={studentFontSize}
+              fontWeight={700}
+              fill="#0F172A"
+              direction="rtl"
+              unicodeBidi="plaintext"
+              textAnchor="start"
+            >
+              {trimmedStudent}
+            </text>
+          </g>
+        )}
         <line
           x1={headerLeftX}
           y1={headerBlockPageMm.y + 22.4}
           x2={headerRightX - 24}
           y2={headerBlockPageMm.y + 22.4}
-          stroke="#64748B"
+          stroke={trimmedStudent ? '#94A3B8' : '#64748B'}
           strokeWidth={0.35}
         />
 
-        {/* Class & ID writing lines */}
+        {/* Class & ID writing lines (pre-prints saved class roster name when active) */}
         <text
           x={headerRightX}
           y={headerBlockPageMm.y + 30.0}
@@ -189,12 +246,28 @@ export function PrintableSheet({
         >
           כיתה:
         </text>
+        {trimmedClass && (
+          <g clipPath={`url(#${classClipId})`}>
+            <text
+              x={headerRightX - 11.6}
+              y={headerBlockPageMm.y + 29.7}
+              fontSize={classFontSize}
+              fontWeight={600}
+              fill="#0F172A"
+              direction="rtl"
+              unicodeBidi="plaintext"
+              textAnchor="start"
+            >
+              {trimmedClass}
+            </text>
+          </g>
+        )}
         <line
           x1={headerRightX - 42}
           y1={headerBlockPageMm.y + 30.6}
           x2={headerRightX - 11}
           y2={headerBlockPageMm.y + 30.6}
-          stroke="#64748B"
+          stroke={trimmedClass ? '#94A3B8' : '#64748B'}
           strokeWidth={0.35}
         />
 
@@ -264,7 +337,7 @@ export function PrintableSheet({
       )}
 
       {/* Column Header Row (y = 79.0 mm page): Option letters א, ב, ג, ד appear ONLY here */}
-      <g id="column-headers" fill="#475569">
+      <g data-section="column-headers" fill="#475569">
         {activeColumns.map((colIdx) => {
           const numHeaderPt = getColumnHeaderNumPageMm(colIdx);
           return (
@@ -300,7 +373,7 @@ export function PrintableSheet({
       </g>
 
       {/* Answer Bubble Grid: Pure #FFFFFF interior, #888888 stroke, NO letters inside bubbles, NO row shading */}
-      <g id="bubble-grid">
+      <g data-section="bubble-grid">
         {Array.from({ length: clampedCount }, (_, qIdx) => {
           const row = getQuestionRowGeometry(qIdx);
           return (
