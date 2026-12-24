@@ -1,11 +1,12 @@
 import QRCode from 'qrcode';
 import { describe, expect, it } from 'vitest';
+import { OMR_THRESHOLDS, classifyQuestion } from '../omr/bubbleReader';
 import { areFiducialsStable, probeLiveCameraFrame } from '../omr/livePreview';
 import { loadOpenCv, type OpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import { applyManualOverrides, gradeAnswerSheetImage } from '../omr/pipeline';
 import { encodeQrPayload } from '../shared/qrCodec';
 import { SHEET_LAYOUT, getBubblePageMm } from '../shared/sheetLayout';
-import type { OptionIndex } from '../shared/types';
+import type { BubbleScore, OptionIndex } from '../shared/types';
 
 interface BubbleMark {
   questionIndex: number;
@@ -14,6 +15,8 @@ interface BubbleMark {
   intensity: number;
   /** Fraction of bubble radius filled (e.g. 0.75 for solid fill) */
   radiusRatio: number;
+  /** Optional mark style: solid circle (default) or realistic light pencil zigzag (~25–35% coverage) */
+  style?: 'solid' | 'zigzag';
 }
 
 function drawFilledRect(
@@ -82,6 +85,73 @@ function drawCircle(
         rgba[idx + 3] = 255;
       }
     }
+  }
+}
+
+function drawThickSegment(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  halfWidth: number,
+  intensity: number
+) {
+  const minX = Math.max(0, Math.floor(Math.min(x0, x1) - halfWidth - 1));
+  const maxX = Math.min(w - 1, Math.ceil(Math.max(x0, x1) + halfWidth + 1));
+  const minY = Math.max(0, Math.floor(Math.min(y0, y1) - halfWidth - 1));
+  const maxY = Math.min(h - 1, Math.ceil(Math.max(y0, y1) + halfWidth + 1));
+  const vx = x1 - x0;
+  const vy = y1 - y0;
+  const lenSq = vx * vx + vy * vy || 1;
+  const hwSq = halfWidth * halfWidth;
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const t = Math.max(0, Math.min(1, ((x - x0) * vx + (y - y0) * vy) / lenSq));
+      const px = x0 + t * vx;
+      const py = y0 + t * vy;
+      const dx = x - px;
+      const dy = y - py;
+      if (dx * dx + dy * dy <= hwSq) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = intensity;
+        rgba[idx + 1] = intensity;
+        rgba[idx + 2] = intensity;
+        rgba[idx + 3] = 255;
+      }
+    }
+  }
+}
+
+/**
+ * Draws a realistic quick pencil zigzag inside the bubble (~25–35% stroke coverage),
+ * leaving noticeable white gaps inside the circle just like real student pencil marks.
+ */
+function drawPencilZigzag(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  bubbleR: number,
+  radiusRatio: number,
+  intensity: number
+) {
+  const span = bubbleR * radiusRatio;
+  const halfWidth = Math.max(1.1, bubbleR * 0.085);
+  const pts: [number, number][] = [
+    [cx - span * 0.65, cy - span * 0.52],
+    [cx + span * 0.62, cy - span * 0.38],
+    [cx - span * 0.62, cy + span * 0.36],
+    [cx + span * 0.65, cy + span * 0.52],
+  ];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i]!;
+    const [x1, y1] = pts[i + 1]!;
+    drawThickSegment(rgba, w, h, x0, y0, x1, y1, halfWidth, intensity);
   }
 }
 
@@ -155,17 +225,30 @@ function renderSyntheticPhoto(
   // Student pen/pencil marks
   for (const mark of marks) {
     const pt = getBubblePageMm(mark.questionIndex, mark.optionIndex);
-    drawCircle(
-      pageRgba,
-      pageW,
-      pageH,
-      pt.x * pxPerMm,
-      pt.y * pxPerMm,
-      bubbleR * mark.radiusRatio,
-      0,
-      mark.intensity,
-      null
-    );
+    if (mark.style === 'zigzag') {
+      drawPencilZigzag(
+        pageRgba,
+        pageW,
+        pageH,
+        pt.x * pxPerMm,
+        pt.y * pxPerMm,
+        bubbleR,
+        mark.radiusRatio,
+        mark.intensity
+      );
+    } else {
+      drawCircle(
+        pageRgba,
+        pageW,
+        pageH,
+        pt.x * pxPerMm,
+        pt.y * pxPerMm,
+        bubbleR * mark.radiusRatio,
+        0,
+        mark.intensity,
+        null
+      );
+    }
   }
 
   // Project onto a larger "camera photo" canvas with a desk backdrop + perspective skew
@@ -271,12 +354,12 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
         } else if (q === 14) {
           // Q15: Blank / unanswered
         } else if (q === 17) {
-          // Q18 (Column 1, left side): Faint/partial pencil smudge -> MUST flag for manual review
+          // Q18 (Column 1, left side): Very faint smudge / partial erasure -> MUST flag for manual review
           marks.push({
             questionIndex: q,
             optionIndex: correct,
-            intensity: 165,
-            radiusRatio: 0.55,
+            intensity: 185,
+            radiusRatio: 0.36,
           });
         } else if (q === 24) {
           // Q25 (Column 1, left side): Wrong single answer
@@ -443,4 +526,182 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
     },
     30_000
   );
+
+  it(
+    'grades light pencil zigzag scribbles (~25-35% coverage, 3 clean neighbors) cleanly without MANUAL_REVIEW',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const answerKey = '0123012301'; // 10 questions
+      const encoded = await encodeQrPayload({
+        t: 'בוחן עיפרון מהיר',
+        v: 'טור א',
+        k: answerKey,
+      });
+
+      const marks: BubbleMark[] = [];
+      for (let q = 0; q < 10; q++) {
+        const correct = Number(answerKey[q]) as OptionIndex;
+        if (q === 4) {
+          // Q5: Wrong answer marked with light pencil zigzag -> should grade cleanly as wrong (no review)
+          marks.push({
+            questionIndex: q,
+            optionIndex: ((correct + 1) % 4) as OptionIndex,
+            intensity: 105,
+            radiusRatio: 0.72,
+            style: 'zigzag',
+          });
+        } else if (q === 7) {
+          // Q8: Cleanly blank row -> should remain blank
+        } else if (q === 8) {
+          // Q9: Double pencil zigzag -> MUST flag multiple_marks
+          marks.push({
+            questionIndex: q,
+            optionIndex: correct,
+            intensity: 95,
+            radiusRatio: 0.72,
+            style: 'zigzag',
+          });
+          marks.push({
+            questionIndex: q,
+            optionIndex: ((correct + 2) % 4) as OptionIndex,
+            intensity: 100,
+            radiusRatio: 0.72,
+            style: 'zigzag',
+          });
+        } else if (q === 9) {
+          // Q10: Pencil zigzag + partial smudge on a 2nd bubble -> MUST flag ambiguous_mark
+          marks.push({
+            questionIndex: q,
+            optionIndex: correct,
+            intensity: 105,
+            radiusRatio: 0.72,
+            style: 'zigzag',
+          });
+          marks.push({
+            questionIndex: q,
+            optionIndex: ((correct + 1) % 4) as OptionIndex,
+            intensity: 185,
+            radiusRatio: 0.36,
+          });
+        } else {
+          // Q1-Q4, Q6-Q7: Light pencil zigzag on correct option (~25-35% stroke coverage), other 3 clean
+          marks.push({
+            questionIndex: q,
+            optionIndex: correct,
+            intensity: 105,
+            radiusRatio: 0.72,
+            style: 'zigzag',
+          });
+        }
+      }
+
+      const photo = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+      });
+
+      const result = await gradeAnswerSheetImage(photo);
+
+      // Verify Q1-Q4, Q6-Q7 all exercised the partial-scribble band (< fillThreshold) and graded cleanly
+      for (const qIdx of [0, 1, 2, 3, 5, 6]) {
+        const q = result.questions[qIdx]!;
+        const topScore = Math.max(...q.bubbleScores.map((s) => s.fillScore));
+        const topDark = Math.max(...q.bubbleScores.map((s) => s.darkFraction));
+        expect(topDark).toBeGreaterThanOrEqual(0.2);
+        expect(topDark).toBeLessThanOrEqual(0.45);
+        expect(topScore).toBeLessThan(OMR_THRESHOLDS.fillThreshold);
+        expect(q.status).toBe('correct');
+        expect(q.needsReview).toBe(false);
+        expect(q.detectedOption).toBe(q.correctOption);
+      }
+
+      // Q5: Wrong light pencil zigzag graded cleanly as wrong without MANUAL_REVIEW
+      const q5 = result.questions[4]!;
+      expect(q5.status).toBe('wrong');
+      expect(q5.needsReview).toBe(false);
+
+      // Q8: Cleanly blank
+      expect(result.questions[7]!.status).toBe('blank');
+      expect(result.questions[7]!.needsReview).toBe(false);
+
+      // Q9: Double pencil zigzag -> multiple_marks
+      expect(result.questions[8]!.status).toBe('uncertain');
+      expect(result.questions[8]!.needsReview).toBe(true);
+      expect(result.questions[8]!.reviewReason).toBe('multiple_marks');
+
+      // Q10: Pencil zigzag + partial neighbor smudge -> ambiguous_mark
+      expect(result.questions[9]!.status).toBe('uncertain');
+      expect(result.questions[9]!.needsReview).toBe(true);
+      expect(result.questions[9]!.reviewReason).toBe('ambiguous_mark');
+
+      expect(result.correctCount).toBe(6);
+      expect(result.flaggedCount).toBe(2);
+    },
+    30_000
+  );
+
+  it('enforces Single-Clear-Mark Dominance boundaries and live manual override recalculation', () => {
+    const makeScores = (
+      fills: [number, number, number, number]
+    ): [BubbleScore, BubbleScore, BubbleScore, BubbleScore] =>
+      fills.map((fillScore, i) => ({
+        optionIndex: i as OptionIndex,
+        fillScore,
+        innerMean: Math.round(240 * (1 - fillScore)),
+        bgMean: 240,
+        darkFraction: fillScore,
+      })) as [BubbleScore, BubbleScore, BubbleScore, BubbleScore];
+
+    // 1. Clean blank row stays blank
+    const blankRes = classifyQuestion(0, 0, makeScores([0.04, 0.02, 0.01, 0.0]));
+    expect(blankRes.status).toBe('blank');
+    expect(blankRes.needsReview).toBe(false);
+
+    // 2. Very faint smudge (< scribbleThreshold) flags faint_mark
+    const faintRes = classifyQuestion(1, 1, makeScores([0.01, 0.11, 0.0, 0.01]));
+    expect(faintRes.status).toBe('uncertain');
+    expect(faintRes.needsReview).toBe(true);
+    expect(faintRes.reviewReason).toBe('faint_mark');
+
+    // 3. Moderate pencil scribble dominating 3 clean empty bubbles grades cleanly
+    const scribbleRes = classifyQuestion(2, 2, makeScores([0.01, 0.02, 0.21, 0.01]));
+    expect(scribbleRes.status).toBe('correct');
+    expect(scribbleRes.needsReview).toBe(false);
+    expect(scribbleRes.detectedOption).toBe(2);
+
+    // 4. Scribble where #2 fails 2.5x ratio / dominance gap flags ambiguous_mark
+    const ambigRes = classifyQuestion(3, 3, makeScores([0.075, 0.01, 0.01, 0.17]));
+    expect(ambigRes.status).toBe('uncertain');
+    expect(ambigRes.needsReview).toBe(true);
+    expect(ambigRes.reviewReason).toBe('ambiguous_mark');
+
+    // 5. Two scribbles >= multiMarkThreshold flag multiple_marks
+    const multiRes = classifyQuestion(4, 0, makeScores([0.27, 0.23, 0.01, 0.0]));
+    expect(multiRes.status).toBe('uncertain');
+    expect(multiRes.needsReview).toBe(true);
+    expect(multiRes.reviewReason).toBe('multiple_marks');
+
+    // 6. Live manual overrides immediately recalculate scorePercent, counts, and per-question statuses
+    const base = [blankRes, faintRes, scribbleRes, ambigRes, multiRes];
+    const overridden = applyManualOverrides(base, {
+      0: 0, // blank -> overridden correct
+      1: 2, // faint -> overridden wrong (correct is 1)
+      2: null, // correct -> overridden blank
+      3: 3, // ambiguous -> overridden correct
+      4: 0, // multiple -> overridden correct
+    });
+
+    expect(overridden.questions[0]!.status).toBe('correct');
+    expect(overridden.questions[0]!.detectedOption).toBe(0);
+    expect(overridden.questions[1]!.status).toBe('wrong');
+    expect(overridden.questions[1]!.detectedOption).toBe(2);
+    expect(overridden.questions[2]!.status).toBe('blank');
+    expect(overridden.questions[2]!.detectedOption).toBeNull();
+    expect(overridden.questions[3]!.status).toBe('correct');
+    expect(overridden.questions[4]!.status).toBe('correct');
+    expect(overridden.flaggedCount).toBe(0);
+    expect(overridden.correctCount).toBe(3);
+    expect(overridden.totalCount).toBe(5);
+    expect(overridden.scorePercent).toBe(60);
+  });
 });

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { OMR_THRESHOLDS } from '../omr/bubbleReader';
 import {
   SHEET_LAYOUT,
   getBubbleWarpPx,
@@ -116,7 +117,7 @@ export function OverlayCanvas({
 
         // Circle any suspicious bubbles in amber
         for (const score of q.bubbleScores) {
-          if (score.fillScore >= 0.16) {
+          if (score.fillScore >= OMR_THRESHOLDS.blankThreshold) {
             const pt = getBubbleWarpPx(q.questionIndex, score.optionIndex);
             ctx.save();
             ctx.beginPath();
@@ -138,7 +139,7 @@ export function OverlayCanvas({
         ctx.stroke();
         ctx.restore();
       } else {
-        // Blank question: dashed slate ring + dashed green ring on correct answer
+        // Blank question (auto or manually overridden): dashed gray ring on expected answer
         ctx.save();
         ctx.beginPath();
         ctx.arc(correctPt.x, correctPt.y, outerR, 0, Math.PI * 2);
@@ -206,6 +207,10 @@ export function OverlayCanvas({
         <span className="inline-flex items-center gap-1.5">
           <span className="h-3 w-3 rounded-full border-2 border-dashed border-emerald-600" />
           תשובה נכונה
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-3 w-3 rounded-full border-2 border-dashed border-slate-500" />
+          ריק
         </span>
       </div>
     </div>
