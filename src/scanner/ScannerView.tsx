@@ -693,6 +693,7 @@ export function ScannerView({
 
         const batchOutcome = await processScanForBatch(result, getGraderStore(), {
           sourceLabel: 'צילום במצלמה',
+          expectedSessionSignature: batchStatsRef.current.lastSessionSignature,
         });
 
         if (batchOutcome.outcome === 'auto_saved') {
@@ -701,7 +702,7 @@ export function ScannerView({
           setBatchStats((prev) => ({
             ...prev,
             autoSavedCount: prev.autoSavedCount + 1,
-            lastSessionSignature: batchOutcome.sessionSignature,
+            lastSessionSignature: prev.lastSessionSignature ?? batchOutcome.sessionSignature,
           }));
           showLiveBatchToast({
             kind: 'saved',
@@ -1020,11 +1021,13 @@ export function ScannerView({
           const scan = await gradeAnswerSheetImage(rgba);
           const batchOutcome = await processScanForBatch(scan, store, {
             sourceLabel: file.name,
+            expectedSessionSignature: localStats.lastSessionSignature,
           });
 
           if (batchOutcome.outcome === 'auto_saved') {
             localStats.autoSavedCount += 1;
-            localStats.lastSessionSignature = batchOutcome.sessionSignature;
+            localStats.lastSessionSignature =
+              localStats.lastSessionSignature ?? batchOutcome.sessionSignature;
             onSessionUpdated?.(batchOutcome.sessionSignature);
           } else {
             localStats.lastSessionSignature =
@@ -1087,7 +1090,7 @@ export function ScannerView({
     setBatchStats((prev) => ({
       ...prev,
       resolvedExceptionsCount: prev.resolvedExceptionsCount + 1,
-      lastSessionSignature: sessionSignature,
+      lastSessionSignature: prev.lastSessionSignature ?? sessionSignature,
     }));
     onSessionUpdated?.(sessionSignature);
     void refreshActiveSessionSummary(sessionSignature);
@@ -1159,7 +1162,7 @@ export function ScannerView({
       (prev) => ({
         ...prev,
         resolvedExceptionsCount: prev.resolvedExceptionsCount + 1,
-        lastSessionSignature: sessionSignature,
+        lastSessionSignature: prev.lastSessionSignature ?? sessionSignature,
       }),
       batchQueueRef.current[0]
     );
@@ -1317,6 +1320,7 @@ export function ScannerView({
             onDiscardAndScanAnother={handleQueueItemSkipped}
             saveNextLabel={batchQueue.length > 1 ? 'שמור ועבור לחריג הבא' : 'שמור וסיים בדיקה'}
             discardLabel="דלג על דף זה"
+            showBlankRowCrops
           />
         ) : (
           <div className="mx-auto max-w-3xl px-4 pb-8 sm:px-6">
@@ -1410,6 +1414,7 @@ export function ScannerView({
           onDiscardAndScanAnother={handleLiveBatchExceptionSkipped}
           saveNextLabel="שמור וסרוק הבא"
           discardLabel="דלג והמשך לסרוק"
+          showBlankRowCrops
         />
       </div>
     );

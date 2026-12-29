@@ -268,6 +268,89 @@ describe('Batch scanning classification & exceptions routing', () => {
     expect(saved[0]!.scorePercent).toBe(100);
   });
 
+  it('routes sheets with any blank active question to manual review without auto-saving', async () => {
+    const store = createMemoryStore();
+    const scan = makeSyntheticScan({
+      payload: { t: 'מבחן ביולוגיה', k: '0123', s: 'עומר שרון' },
+      answers: [0, null, 2, 3], // Q2 is blank (unanswered or missed faint/thin mark)
+    });
+
+    const outcome = await processScanForBatch(scan, store, { sourceLabel: 'omer.jpg' });
+    expect(outcome.outcome).toBe('exception');
+    if (outcome.outcome !== 'exception') return;
+
+    expect(outcome.item.reasons).toEqual(['blank_questions']);
+    expect(outcome.item.reasonLabelsHe).toEqual(['שאלה אחת ללא סימון']);
+    expect(await store.listScansForSession(outcome.item.sessionSignature)).toHaveLength(0);
+
+    // Two blank active questions produce plural Hebrew label
+    const twoBlankScan = makeSyntheticScan({
+      payload: { t: 'מבחן ביולוגיה', k: '0123', s: 'עומר שרון' },
+      answers: [null, 1, null, 3],
+    });
+    const twoBlankOutcome = await processScanForBatch(twoBlankScan, store);
+    expect(twoBlankOutcome.outcome).toBe('exception');
+    if (twoBlankOutcome.outcome !== 'exception') return;
+    expect(twoBlankOutcome.item.reasons).toEqual(['blank_questions']);
+    expect(twoBlankOutcome.item.reasonLabelsHe).toEqual(['2 שאלות ללא סימון']);
+  });
+
+  it('allows auto-save when a blank answer is on a retroactively dropped question (all active questions clearly marked)', async () => {
+    const store = createMemoryStore();
+    const payload: QrPayload = { t: 'מבחן כימיה', k: '0123', s: 'יעל בר' };
+    const sig = computeQuizSignature(payload);
+
+    // Seed session and retroactively drop Q2 (index 1)
+    await store.saveScan({
+      payload: { ...payload, s: 'רוני לוי' },
+      studentName: 'רוני לוי',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    await store.updateSessionAdjustments(sig, {
+      0: { 1: { mode: 'dropped' } },
+    });
+
+    const scan = makeSyntheticScan({
+      payload,
+      answers: [0, null, 2, 0], // Q2 is dropped; Q1, Q3, Q4 all clearly marked
+    });
+    const outcome = await processScanForBatch(scan, store, {
+      expectedSessionSignature: sig,
+    });
+    expect(outcome.outcome).toBe('auto_saved');
+    if (outcome.outcome !== 'auto_saved') return;
+    expect(outcome.record.correctCount).toBe(2);
+    expect(outcome.record.totalCount).toBe(3);
+  });
+
+  it('routes a sheet from a different quiz/signature to manual review instead of silently auto-saving', async () => {
+    const store = createMemoryStore();
+    const activeBatchSig = computeQuizSignature({ t: 'מבחן מתמטיקה כיתה ח', k: '0123' });
+
+    const straySheet = makeSyntheticScan({
+      payload: { t: 'מבחן אנגלית כיתה ט', k: '3210', s: 'איתי מזרחי' },
+      answers: [3, 2, 1, 0], // 100% clean sheet, but belongs to a different quiz!
+    });
+
+    const outcome = await processScanForBatch(straySheet, store, {
+      expectedSessionSignature: activeBatchSig,
+    });
+    expect(outcome.outcome).toBe('exception');
+    if (outcome.outcome !== 'exception') return;
+
+    expect(outcome.item.reasons).toEqual(['quiz_mismatch']);
+    expect(outcome.item.reasonLabelsHe).toEqual(['שייך למבחן אחר']);
+    // Must NOT have silently saved under the stray quiz's session
+    expect(await store.listScansForSession(outcome.item.sessionSignature)).toHaveLength(0);
+  });
+
   it('wraps alignment/read failures cleanly into read_error queue items', () => {
     const err = new Error(
       'זוהתה אי-התאמה ביישור הדף (דף מקופל, עקום או פינה לא מדויקת) — יש ליישר את הדף על שולחן ולסרוק שוב.'

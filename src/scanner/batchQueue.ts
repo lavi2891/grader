@@ -13,9 +13,11 @@ export type ScanMode = 'single' | 'batch';
 
 export type BatchExceptionReason =
   | 'flagged_bubbles'
+  | 'blank_questions'
   | 'version_needs_review'
   | 'duplicate_student'
   | 'missing_student_name'
+  | 'quiz_mismatch'
   | 'read_error';
 
 export interface BatchScanExceptionItem {
@@ -163,15 +165,19 @@ export function shouldSuppressSameSheet(params: {
 }
 
 /**
- * Formats concise Hebrew labels describing why a scanned sheet was routed to the exceptions queue.
+ * Formats concise Hebrew labels describing why a scanned sheet was routed to manual review.
  */
 export function formatExceptionReasonsHe(
   reasons: readonly BatchExceptionReason[],
-  flaggedCount: number
+  flaggedCount: number,
+  blankCount = 0
 ): string[] {
   const labels: string[] = [];
   for (const reason of reasons) {
     switch (reason) {
+      case 'quiz_mismatch':
+        labels.push('שייך למבחן אחר');
+        break;
       case 'missing_student_name':
         labels.push('חסר שם תלמיד/ה');
         break;
@@ -183,6 +189,11 @@ export function formatExceptionReasonsHe(
           flaggedCount === 1
             ? 'שאלה אחת לבדיקה ידנית'
             : `${flaggedCount} שאלות לבדיקה ידנית`
+        );
+        break;
+      case 'blank_questions':
+        labels.push(
+          blankCount === 1 ? 'שאלה אחת ללא סימון' : `${blankCount} שאלות ללא סימון`
         );
         break;
       case 'duplicate_student':
@@ -198,16 +209,20 @@ export function formatExceptionReasonsHe(
 
 /**
  * Evaluates a decoded `ScanResult` for Batch Mode:
- * - Clean sheet (QR student name present, valid version if multi-version, 0 flagged bubbles
- *   after any existing session retroactive adjustments, not a duplicate student in session)
+ * - Clean sheet (matches active batch quiz if set, QR student name present, valid version
+ *   if multi-version, 0 flagged bubbles AND 0 blank active questions after any existing
+ *   session retroactive adjustments, not a duplicate student in session)
  *   => immediately auto-saves to `store` and returns `{ outcome: 'auto_saved', ... }`.
- * - Any exception => does NOT save; returns `{ outcome: 'exception', item }` for the
- *   in-memory Exceptions Review Queue.
+ * - Any exception => does NOT save; returns `{ outcome: 'exception', item }` for manual review.
  */
 export async function processScanForBatch(
   scan: ScanResult,
   store: GraderStore,
-  options?: { sourceLabel?: string }
+  options?: {
+    sourceLabel?: string;
+    /** Active batch's quiz signature; a sheet from a different quiz pauses/routes to review instead of silently auto-saving */
+    expectedSessionSignature?: string | null;
+  }
 ): Promise<BatchProcessOutcome> {
   const sessionSignature = computeQuizSignature(scan.payload);
   const [existingScans, existingSession] = await Promise.all([
@@ -240,9 +255,16 @@ export async function processScanForBatch(
           versionAdjustments: activeVersionAdjustments,
         });
 
+  const blankCount = graded.questions.filter((q) => q.status === 'blank').length;
   const reasons: BatchExceptionReason[] = [];
   let duplicateExistingRecord: StoredScanRecord | undefined;
 
+  if (
+    options?.expectedSessionSignature &&
+    sessionSignature !== options.expectedSessionSignature
+  ) {
+    reasons.push('quiz_mismatch');
+  }
   if (!studentName) {
     reasons.push('missing_student_name');
   }
@@ -251,6 +273,9 @@ export async function processScanForBatch(
   }
   if (graded.flaggedCount > 0) {
     reasons.push('flagged_bubbles');
+  }
+  if (blankCount > 0) {
+    reasons.push('blank_questions');
   }
   if (studentName) {
     const duplicates = await store.findDuplicateScans(sessionSignature, studentName);
@@ -293,7 +318,7 @@ export async function processScanForBatch(
       id: makeQueueItemId(),
       kind: 'scan_exception',
       reasons,
-      reasonLabelsHe: formatExceptionReasonsHe(reasons, graded.flaggedCount),
+      reasonLabelsHe: formatExceptionReasonsHe(reasons, graded.flaggedCount, blankCount),
       scan,
       sessionSignature,
       existingSessionScanCount: existingScans.length,
