@@ -95,13 +95,13 @@ export function CreateClassFromQuizModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="create-class-from-quiz-title"
-      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="no-print fixed inset-0 z-50 flex w-full max-w-[100vw] items-center justify-center overflow-x-hidden bg-slate-950/45 p-4 backdrop-blur-[1px]"
       onClick={() => {
         if (!isSaving) onClose();
       }}
     >
       <div
-        className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:p-6"
+        className="w-[calc(100vw-2rem)] max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:w-full sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
