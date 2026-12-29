@@ -50,6 +50,8 @@ export interface LiveProbeResult {
   fiducialsNorm: FiducialQuad | null;
   /** True when a valid GR1: QR code was detected inside the sheet's QR region */
   qrValid: boolean;
+  /** Raw decoded GR1: QR string when readable (used for same-sheet debounce in live batch mode) */
+  qrText: string | null;
   /** Active capture-quality gate blocking auto-capture, if any */
   qualityIssue: LiveQualityIssue | null;
   /** Short Hebrew framing/focus nudge displayed on the live overlay */
@@ -137,7 +139,7 @@ function analyzeQrPatch(
   cv: OpenCv,
   patchRgba: Uint8ClampedArray,
   size: number
-): { qrValid: boolean; sharpnessVariance: number } {
+): { qrValid: boolean; qrText: string | null; sharpnessVariance: number } {
   const src = new cv.Mat(size, size, cv.CV_8UC4);
   const gray = new cv.Mat();
   const otsu = new cv.Mat();
@@ -150,7 +152,7 @@ function analyzeQrPatch(
 
     const direct = jsQR(patchRgba, size, size, { inversionAttempts: 'dontInvert' });
     if (direct?.data?.startsWith(QR_PREFIX)) {
-      return { qrValid: true, sharpnessVariance };
+      return { qrValid: true, qrText: direct.data, sharpnessVariance };
     }
 
     cv.threshold(gray, otsu, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
@@ -158,8 +160,10 @@ function analyzeQrPatch(
     const bin = jsQR(new Uint8ClampedArray(otsuRgba.data), size, size, {
       inversionAttempts: 'dontInvert',
     });
+    const binText = bin?.data?.startsWith(QR_PREFIX) ? bin.data : null;
     return {
-      qrValid: Boolean(bin?.data?.startsWith(QR_PREFIX)),
+      qrValid: Boolean(binText),
+      qrText: binText,
       sharpnessVariance,
     };
   } finally {
@@ -179,7 +183,7 @@ function probeQrAndSharpnessInsideFiducials(
   cv: OpenCv,
   qrSourceImage: RawRgbaImage,
   fiducialsInSource: FiducialQuad
-): { qrValid: boolean; sharpnessVariance: number } {
+): { qrValid: boolean; qrText: string | null; sharpnessVariance: number } {
   const srcMat = new cv.Mat(qrSourceImage.height, qrSourceImage.width, cv.CV_8UC4);
   const unitPts = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, 1, 0, 0, 1, 1, 1]);
   const quadPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
@@ -263,7 +267,11 @@ function probeQrAndSharpnessInsideFiducials(
           maxSharpness = analysis.sharpnessVariance;
         }
         if (analysis.qrValid) {
-          return { qrValid: true, sharpnessVariance: analysis.sharpnessVariance };
+          return {
+            qrValid: true,
+            qrText: analysis.qrText,
+            sharpnessVariance: analysis.sharpnessVariance,
+          };
         }
       } finally {
         qrSrcPts.delete();
@@ -272,7 +280,7 @@ function probeQrAndSharpnessInsideFiducials(
       }
     }
 
-    return { qrValid: false, sharpnessVariance: maxSharpness };
+    return { qrValid: false, qrText: null, sharpnessVariance: maxSharpness };
   } finally {
     srcMat.delete();
     unitPts.delete();
@@ -306,6 +314,7 @@ export function probeLiveCameraFrame(
       state: 'searching',
       fiducialsNorm: null,
       qrValid: false,
+      qrText: null,
       qualityIssue: null,
       nudgeHe: null,
       metrics: null,
@@ -331,6 +340,7 @@ export function probeLiveCameraFrame(
       state: 'quality_warning',
       fiducialsNorm,
       qrValid: false,
+      qrText: null,
       qualityIssue: 'too_far',
       nudgeHe: LIVE_QUALITY_NUDGES_HE.too_far,
       metrics: {
@@ -347,6 +357,7 @@ export function probeLiveCameraFrame(
       state: 'quality_warning',
       fiducialsNorm,
       qrValid: false,
+      qrText: null,
       qualityIssue: 'too_skewed',
       nudgeHe: LIVE_QUALITY_NUDGES_HE.too_skewed,
       metrics: {
@@ -369,7 +380,7 @@ export function probeLiveCameraFrame(
           br: { x: fiducialsNorm.br.x * qrSource.width, y: fiducialsNorm.br.y * qrSource.height },
         };
 
-  const { qrValid, sharpnessVariance } = probeQrAndSharpnessInsideFiducials(
+  const { qrValid, qrText, sharpnessVariance } = probeQrAndSharpnessInsideFiducials(
     cv,
     qrSource,
     fiducialsInQrSource
@@ -387,6 +398,7 @@ export function probeLiveCameraFrame(
       state: 'quality_warning',
       fiducialsNorm,
       qrValid,
+      qrText,
       qualityIssue: 'blurry',
       nudgeHe: LIVE_QUALITY_NUDGES_HE.blurry,
       metrics,
@@ -397,6 +409,7 @@ export function probeLiveCameraFrame(
     state: qrValid ? 'ready' : 'fiducials_only',
     fiducialsNorm,
     qrValid,
+    qrText,
     qualityIssue: null,
     nudgeHe: null,
     metrics,

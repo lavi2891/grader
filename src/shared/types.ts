@@ -186,6 +186,8 @@ export interface QuestionResult {
 
 export interface ScanResult {
   payload: QrPayload;
+  /** Raw decoded GR1: QR text (used for same-sheet debounce in batch mode) */
+  rawQrText?: string;
   questions: QuestionResult[];
   correctCount: number;
   totalCount: number;

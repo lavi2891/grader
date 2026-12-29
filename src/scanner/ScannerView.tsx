@@ -10,6 +10,17 @@ import { gradeAnswerSheetImage } from '../omr/pipeline';
 import type { ScanResult, SessionQuestionAdjustments, StoredScanRecord } from '../shared/types';
 import { getGraderStore, type SessionSummary } from '../storage/db';
 import { computeQuizSignature } from '../storage/signature';
+import {
+  buildSheetFingerprint,
+  createBatchReadErrorItem,
+  createEmptyBatchStats,
+  processScanForBatch,
+  shouldSuppressSameSheet,
+  type BatchQueueItem,
+  type BatchSessionStats,
+  type SameSheetDebounceState,
+  type ScanMode,
+} from './batchQueue';
 import { ResultsView } from './ResultsView';
 
 export interface ScannerViewProps {
@@ -18,7 +29,7 @@ export interface ScannerViewProps {
   onOpenClassResults?: (sessionSignature: string) => void;
 }
 
-type CaptureSource = 'live' | 'native' | 'file';
+type CaptureSource = 'live' | 'file';
 
 interface ExtendedTrackCapabilities extends MediaTrackCapabilities {
   torch?: boolean;
@@ -30,6 +41,19 @@ interface ExtendedConstraintSet extends MediaTrackConstraintSet {
   focusMode?: string;
 }
 
+interface BatchUploadProgress {
+  current: number;
+  total: number;
+  fileName: string;
+  autoSaved: number;
+  exceptions: number;
+}
+
+interface LiveBatchToast {
+  kind: 'saved' | 'exception';
+  text: string;
+}
+
 const MAX_UPLOAD_DIMENSION = 2400;
 const LIVE_PREVIEW_MAX_WIDTH = 640;
 const LIVE_QR_MAX_DIM = 1440;
@@ -39,6 +63,26 @@ const LIVE_PROBE_INTERVAL_MS = 280;
 const AUTO_CAPTURE_STABLE_FRAMES = 2;
 /** Max wait time for hardware still capture before falling back to <video> frame */
 const TAKE_PHOTO_TIMEOUT_MS = 3000;
+/** Auto-dismiss delay for live batch toast feedback */
+const LIVE_BATCH_TOAST_MS = 2400;
+
+function vibrateSafe(pattern: number | number[]) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // Non-fatal on browsers/devices without haptics
+  }
+}
+
+function revokeQueuePreviewUrls(items: readonly BatchQueueItem[]) {
+  for (const item of items) {
+    if (item.kind === 'read_error' && item.previewUrl) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+}
 
 async function decodeBlobToRgba(blob: Blob): Promise<RawRgbaImage> {
   const objectUrl = URL.createObjectURL(blob);
@@ -209,6 +253,9 @@ export function ScannerView({
   );
   const [cvError, setCvError] = useState<string | null>(null);
 
+  // Single vs. Batch mode (defaults to Single Scan)
+  const [scanMode, setScanMode] = useState<ScanMode>('single');
+
   const [cameraActive, setCameraActive] = useState(false);
   const [isStartingCamera, setIsStartingCamera] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -231,7 +278,16 @@ export function ScannerView({
   const [autoCapture, setAutoCapture] = useState(true);
   const [liveState, setLiveState] = useState<LiveDetectionState>('searching');
   const [liveNudge, setLiveNudge] = useState<string | null>(null);
+  const [liveDebounceHold, setLiveDebounceHold] = useState(false);
   const [stableStreak, setStableStreak] = useState(0);
+
+  // Batch scanning & Exceptions-Only Review Queue state (strictly in-memory for active session)
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const [batchStats, setBatchStats] = useState<BatchSessionStats>(createEmptyBatchStats);
+  const [reviewingQueue, setReviewingQueue] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<BatchSessionStats | null>(null);
+  const [batchUploadProgress, setBatchUploadProgress] = useState<BatchUploadProgress | null>(null);
+  const [liveBatchToast, setLiveBatchToast] = useState<LiveBatchToast | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -242,13 +298,35 @@ export function ScannerView({
     state: 'searching',
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
   const lastCaptureSourceRef = useRef<CaptureSource>('file');
 
+  // Refs synced with reactive state for the throttled live probe loop & cleanup
+  const scanModeRef = useRef(scanMode);
+  scanModeRef.current = scanMode;
   const autoCaptureRef = useRef(autoCapture);
   autoCaptureRef.current = autoCapture;
   const isProcessingRef = useRef(isProcessing);
   isProcessingRef.current = isProcessing;
+  const batchQueueRef = useRef(batchQueue);
+  batchQueueRef.current = batchQueue;
+  const batchStatsRef = useRef(batchStats);
+  batchStatsRef.current = batchStats;
+
+  // Same-sheet debounce tracking for live batch mode
+  const lastBatchCaptureRef = useRef<SameSheetDebounceState | null>(null);
+  const sheetClearedSinceLastCaptureRef = useRef(true);
+  const liveBatchToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showLiveBatchToast = useCallback((toast: LiveBatchToast) => {
+    setLiveBatchToast(toast);
+    if (liveBatchToastTimerRef.current !== null) {
+      clearTimeout(liveBatchToastTimerRef.current);
+    }
+    liveBatchToastTimerRef.current = setTimeout(() => {
+      setLiveBatchToast(null);
+      liveBatchToastTimerRef.current = null;
+    }, LIVE_BATCH_TOAST_MS);
+  }, []);
 
   const refreshActiveSessionSummary = useCallback(async (preferredSignature?: string | null) => {
     try {
@@ -289,7 +367,7 @@ export function ScannerView({
       .catch((err: unknown) => {
         if (!cancelled) {
           setCvStatus('error');
-          setCvError(err instanceof Error ? err.message : 'שגיאה בטעינת OpenCV.js');
+          setCvError(err instanceof Error ? err.message : 'שגיאה בטעינת מנוע הסריקה');
         }
       });
 
@@ -316,28 +394,39 @@ export function ScannerView({
     setTorchEnabled(false);
     setLiveState('searching');
     setLiveNudge(null);
+    setLiveDebounceHold(false);
     setStableStreak(0);
+    setLiveBatchToast(null);
+    if (liveBatchToastTimerRef.current !== null) {
+      clearTimeout(liveBatchToastTimerRef.current);
+      liveBatchToastTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
     return () => {
       stopCamera();
+      revokeQueuePreviewUrls(batchQueueRef.current);
     };
   }, [stopCamera]);
 
   const startCamera = useCallback(async () => {
     setCameraError(null);
     setScanError(null);
+    setBatchSummary(null);
     setLiveState('searching');
     setLiveNudge(null);
+    setLiveDebounceHold(false);
     setStableStreak(0);
     setTorchSupported(false);
     setTorchEnabled(false);
     lastOverlayRef.current = { quad: null, state: 'searching' };
+    lastBatchCaptureRef.current = null;
+    sheetClearedSinceLastCaptureRef.current = true;
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError(
-        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להשתמש בכפתור "מצלמת הטלפון (חדות גבוהה)".'
+        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להעלות תמונות מהמכשיר באמצעות הכפתור למטה.'
       );
       return;
     }
@@ -407,9 +496,26 @@ export function ScannerView({
     } catch {
       if (requestToken !== cameraStartTokenRef.current) return;
       setCameraError(
-        'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונה).'
+        'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונות מהמכשיר).'
       );
       stopCamera();
+    }
+  }, [stopCamera]);
+
+  const finishLiveBatchSession = useCallback(() => {
+    stopCamera();
+    const pendingQueue = batchQueueRef.current;
+    const stats = batchStatsRef.current;
+    if (pendingQueue.length > 0) {
+      setReviewingQueue(true);
+      window.scrollTo({ top: 0 });
+    } else if (
+      stats.autoSavedCount > 0 ||
+      stats.resolvedExceptionsCount > 0 ||
+      stats.failedCount > 0
+    ) {
+      setBatchSummary({ ...stats });
+      setBatchStats(createEmptyBatchStats());
     }
   }, [stopCamera]);
 
@@ -433,7 +539,7 @@ export function ScannerView({
 
   // Attach active MediaStream reliably whenever the fullscreen <video> mounts
   useEffect(() => {
-    if (!cameraActive || scanResult) return;
+    if (!cameraActive || scanResult || reviewingQueue) return;
     const video = videoRef.current;
     const stream = streamRef.current;
     if (!video || !stream) return;
@@ -444,11 +550,11 @@ export function ScannerView({
     video.play().catch(() => {
       // Autoplay fallback handled by playsInline + muted
     });
-  }, [cameraActive, scanResult]);
+  }, [cameraActive, scanResult, reviewingQueue]);
 
   // Lock background page scroll and allow Escape key to close while fullscreen camera is open
   useEffect(() => {
-    if (!cameraActive || scanResult) return;
+    if (!cameraActive || scanResult || reviewingQueue) return;
 
     const prevBodyOverflow = document.body.style.overflow;
     const prevHtmlOverflow = document.documentElement.style.overflow;
@@ -457,7 +563,14 @@ export function ScannerView({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isProcessingRef.current) {
-        stopCamera();
+        if (
+          scanModeRef.current === 'batch' &&
+          (batchQueueRef.current.length > 0 || batchStatsRef.current.autoSavedCount > 0)
+        ) {
+          finishLiveBatchSession();
+        } else {
+          stopCamera();
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -467,11 +580,11 @@ export function ScannerView({
       document.documentElement.style.overflow = prevHtmlOverflow;
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [cameraActive, scanResult, stopCamera]);
+  }, [cameraActive, scanResult, reviewingQueue, stopCamera, finishLiveBatchSession]);
 
   // Keep fiducial overlay aligned pixel-for-pixel across mobile orientation & viewport resizes
   useEffect(() => {
-    if (!cameraActive || scanResult) return;
+    if (!cameraActive || scanResult || reviewingQueue) return;
 
     const redrawOverlay = () => {
       const video = videoRef.current;
@@ -494,9 +607,9 @@ export function ScannerView({
       window.removeEventListener('resize', redrawOverlay);
       window.removeEventListener('orientationchange', redrawOverlay);
     };
-  }, [cameraActive, scanResult]);
+  }, [cameraActive, scanResult, reviewingQueue]);
 
-  const processRgbaImage = useCallback(
+  const processSingleRgbaImage = useCallback(
     async (image: RawRgbaImage, source: CaptureSource) => {
       lastCaptureSourceRef.current = source;
       setIsProcessing(true);
@@ -540,6 +653,83 @@ export function ScannerView({
       }
     },
     [stopCamera]
+  );
+
+  const processLiveBatchImage = useCallback(
+    async (image: RawRgbaImage) => {
+      lastCaptureSourceRef.current = 'live';
+      setIsProcessing(true);
+      isProcessingRef.current = true;
+      setScanError(null);
+
+      try {
+        const result = await gradeAnswerSheetImage(image);
+        const nowMs = Date.now();
+        const fingerprint = buildSheetFingerprint(result);
+
+        // Safety-net same-sheet debounce after full decode
+        if (
+          shouldSuppressSameSheet({
+            fingerprint,
+            nowMs,
+            lastCapture: lastBatchCaptureRef.current,
+            sheetClearedSinceLastCapture: sheetClearedSinceLastCaptureRef.current,
+          })
+        ) {
+          setLiveDebounceHold(true);
+          return;
+        }
+
+        lastBatchCaptureRef.current = { fingerprint, timestampMs: nowMs };
+        sheetClearedSinceLastCaptureRef.current = false;
+        setLiveDebounceHold(true);
+
+        const batchOutcome = await processScanForBatch(result, getGraderStore(), {
+          sourceLabel: 'צילום במצלמה',
+        });
+
+        if (batchOutcome.outcome === 'auto_saved') {
+          vibrateSafe(40);
+          setBatchStats((prev) => ({
+            ...prev,
+            autoSavedCount: prev.autoSavedCount + 1,
+            lastSessionSignature: batchOutcome.sessionSignature,
+          }));
+          showLiveBatchToast({
+            kind: 'saved',
+            text: `נשמר: ${batchOutcome.record.studentName} — ${batchOutcome.record.scorePercent}`,
+          });
+          onSessionUpdated?.(batchOutcome.sessionSignature);
+          void refreshActiveSessionSummary(batchOutcome.sessionSignature);
+        } else {
+          vibrateSafe([30, 40, 30]);
+          setBatchQueue((prev) => [...prev, batchOutcome.item]);
+          setBatchStats((prev) => ({
+            ...prev,
+            lastSessionSignature: prev.lastSessionSignature ?? batchOutcome.item.sessionSignature,
+          }));
+          const labelName = batchOutcome.item.scan.payload.s?.trim() || 'דף ללא שם';
+          const firstReason = batchOutcome.item.reasonLabelsHe[0] ?? 'נדרשת בדיקה';
+          showLiveBatchToast({
+            kind: 'exception',
+            text: `נוסף לבדיקה: ${labelName} (${firstReason})`,
+          });
+        }
+      } catch (err: unknown) {
+        // In live batch mode, never interrupt the stack—route alignment/read failures to the exception queue
+        vibrateSafe([30, 40, 30]);
+        const errItem = createBatchReadErrorItem(err, 'צילום במצלמה');
+        setBatchQueue((prev) => [...prev, errItem]);
+        showLiveBatchToast({
+          kind: 'exception',
+          text: 'שגיאת קריאה — נוסף לתור החריגים',
+        });
+      } finally {
+        setIsProcessing(false);
+        isProcessingRef.current = false;
+      }
+    },
+    [onSessionUpdated, refreshActiveSessionSummary, showLiveBatchToast]
   );
 
   const handleCaptureLiveFrame = useCallback(async () => {
@@ -603,16 +793,20 @@ export function ScannerView({
         };
       }
 
-      await processRgbaImage(capturedImage, 'live');
+      if (scanModeRef.current === 'batch') {
+        await processLiveBatchImage(capturedImage);
+      } else {
+        await processSingleRgbaImage(capturedImage, 'live');
+      }
     } finally {
       setIsProcessing(false);
       isProcessingRef.current = false;
     }
-  }, [processRgbaImage]);
+  }, [processLiveBatchImage, processSingleRgbaImage]);
 
   // Throttled ~3.5 FPS live fiducial + QR feedback loop while rear camera is active
   useEffect(() => {
-    if (!cameraActive || cvStatus !== 'ready') return;
+    if (!cameraActive || cvStatus !== 'ready' || scanResult || reviewingQueue) return;
 
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -670,7 +864,7 @@ export function ScannerView({
         previewCtx.drawImage(video, 0, 0, pw, ph);
         const previewData = previewCtx.getImageData(0, 0, pw, ph);
 
-        // Lazily capture sharper frame ONLY when all 4 fiducials are detected
+        // Lazily capture sharper frame ONLY when all 4 fiducials pass geometry gates
         const getQrFrame = (): RawRgbaImage => {
           const qrScale = Math.min(
             1,
@@ -693,12 +887,34 @@ export function ScannerView({
 
         if (cancelled) return;
 
-        lastOverlayRef.current = { quad: probe.fiducialsNorm, state: probe.state };
-        drawLiveOverlay(overlay, video, probe.fiducialsNorm, probe.state);
+        if (probe.state === 'searching') {
+          sheetClearedSinceLastCaptureRef.current = true;
+          setLiveDebounceHold(false);
+        }
+
+        // Same-sheet debounce check in live batch mode using live-decoded GR1 QR fingerprint
+        const isSameSheetSuppressed =
+          scanModeRef.current === 'batch' &&
+          probe.state === 'ready' &&
+          shouldSuppressSameSheet({
+            fingerprint: probe.qrText,
+            nowMs: Date.now(),
+            lastCapture: lastBatchCaptureRef.current,
+            sheetClearedSinceLastCapture: sheetClearedSinceLastCaptureRef.current,
+          });
+
+        setLiveDebounceHold(isSameSheetSuppressed);
+
+        const visualState: LiveDetectionState = isSameSheetSuppressed
+          ? 'fiducials_only'
+          : probe.state;
+
+        lastOverlayRef.current = { quad: probe.fiducialsNorm, state: visualState };
+        drawLiveOverlay(overlay, video, probe.fiducialsNorm, visualState);
         setLiveState(probe.state);
         setLiveNudge(probe.nudgeHe);
 
-        if (probe.state === 'ready' && probe.fiducialsNorm) {
+        if (probe.state === 'ready' && probe.fiducialsNorm && !isSameSheetSuppressed) {
           if (areFiducialsStable(lastReadyQuad, probe.fiducialsNorm)) {
             consecutiveReady += 1;
           } else {
@@ -734,44 +950,115 @@ export function ScannerView({
       cancelled = true;
       if (timerId !== null) clearTimeout(timerId);
     };
-  }, [cameraActive, cvStatus, handleCaptureLiveFrame]);
+  }, [cameraActive, cvStatus, scanResult, reviewingQueue, handleCaptureLiveFrame]);
 
-  async function handleFileSelected(
-    event: React.ChangeEvent<HTMLInputElement>,
-    source: 'native' | 'file'
-  ) {
-    const file = event.target.files?.[0];
-    // Reset input value so picking the same file again triggers onChange
+  async function handleFilesSelected(event: React.ChangeEvent<HTMLInputElement>) {
+    const fileList = event.target.files;
+    const files = fileList ? Array.from(fileList) : [];
+    // Reset input value so picking the same file(s) again triggers onChange
     event.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
 
+    setScanError(null);
+    setBatchSummary(null);
+
+    // Single photo in Single Scan mode => classic direct review in ResultsView
+    if (files.length === 1 && scanMode === 'single') {
+      const file = files[0]!;
+      setIsProcessing(true);
+      isProcessingRef.current = true;
+      try {
+        const rgba = await decodeBlobToRgba(file);
+        await processSingleRgbaImage(rgba, 'file');
+      } catch (err: unknown) {
+        setIsProcessing(false);
+        isProcessingRef.current = false;
+        setScanError(err instanceof Error ? err.message : 'שגיאה בקריאת התמונה.');
+      }
+      return;
+    }
+
+    // Multiple photos OR Batch Mode => sequential batch ingestion with strict per-image cleanup
+    revokeQueuePreviewUrls(batchQueueRef.current);
+    setBatchQueue([]);
+    setReviewingQueue(false);
     setIsProcessing(true);
     isProcessingRef.current = true;
-    setScanError(null);
+
+    const store = getGraderStore();
+    const collectedQueue: BatchQueueItem[] = [];
+    const localStats = createEmptyBatchStats();
+
     try {
-      const rgba = await decodeBlobToRgba(file);
-      await processRgbaImage(rgba, source);
-    } catch (err: unknown) {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i]!;
+        setBatchUploadProgress({
+          current: i + 1,
+          total: files.length,
+          fileName: file.name,
+          autoSaved: localStats.autoSavedCount,
+          exceptions: collectedQueue.length,
+        });
+
+        // Yield briefly so mobile browser repaints progress indicator between images
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        try {
+          const rgba = await decodeBlobToRgba(file);
+          const scan = await gradeAnswerSheetImage(rgba);
+          const batchOutcome = await processScanForBatch(scan, store, {
+            sourceLabel: file.name,
+          });
+
+          if (batchOutcome.outcome === 'auto_saved') {
+            localStats.autoSavedCount += 1;
+            localStats.lastSessionSignature = batchOutcome.sessionSignature;
+            onSessionUpdated?.(batchOutcome.sessionSignature);
+          } else {
+            localStats.lastSessionSignature =
+              localStats.lastSessionSignature ?? batchOutcome.item.sessionSignature;
+            collectedQueue.push(batchOutcome.item);
+          }
+        } catch (err: unknown) {
+          const previewUrl = URL.createObjectURL(file);
+          collectedQueue.push(createBatchReadErrorItem(err, file.name, previewUrl));
+        }
+      }
+
+      if (localStats.lastSessionSignature) {
+        void refreshActiveSessionSummary(localStats.lastSessionSignature);
+      }
+
+      if (collectedQueue.length > 0) {
+        setBatchStats(localStats);
+        setBatchQueue(collectedQueue);
+        setReviewingQueue(true);
+        window.scrollTo({ top: 0 });
+      } else {
+        setBatchStats(createEmptyBatchStats());
+        setBatchSummary(localStats);
+      }
+    } finally {
+      setBatchUploadProgress(null);
       setIsProcessing(false);
       isProcessingRef.current = false;
-      setScanError(err instanceof Error ? err.message : 'שגיאה בקריאת התמונה.');
     }
   }
 
-  function handleSavedAndScanNext(sessionSignature: string, record: StoredScanRecord) {
+  function handleSingleSavedAndScanNext(sessionSignature: string, record: StoredScanRecord) {
     setScanResult(null);
     setScanError(null);
     setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
     onSessionUpdated?.(sessionSignature);
     void refreshActiveSessionSummary(sessionSignature);
 
-    // Seamless continuous batch scanning: reopen fullscreen live camera automatically
+    // Seamless continuous scanning: reopen fullscreen live camera automatically
     if (lastCaptureSourceRef.current === 'live') {
       void startCamera();
     }
   }
 
-  function handleSavedAndViewResults(sessionSignature: string, record: StoredScanRecord) {
+  function handleSingleSavedAndViewResults(sessionSignature: string, record: StoredScanRecord) {
     setScanResult(null);
     setScanError(null);
     setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
@@ -780,12 +1067,101 @@ export function ScannerView({
     onOpenClassResults?.(sessionSignature);
   }
 
+  function advanceQueue(
+    updater: (prev: BatchSessionStats) => BatchSessionStats,
+    consumedItem?: BatchQueueItem
+  ) {
+    if (consumedItem?.kind === 'read_error' && consumedItem.previewUrl) {
+      URL.revokeObjectURL(consumedItem.previewUrl);
+    }
+
+    const nextStats = updater(batchStatsRef.current);
+    const remaining = batchQueueRef.current.slice(1);
+
+    setBatchQueue(remaining);
+    if (remaining.length === 0) {
+      setReviewingQueue(false);
+      setBatchStats(createEmptyBatchStats());
+      setBatchSummary(nextStats);
+      window.scrollTo({ top: 0 });
+    } else {
+      setBatchStats(nextStats);
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  function handleQueueItemSaved(sessionSignature: string, record: StoredScanRecord) {
+    onSessionUpdated?.(sessionSignature);
+    void refreshActiveSessionSummary(sessionSignature);
+    setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
+    advanceQueue(
+      (prev) => ({
+        ...prev,
+        resolvedExceptionsCount: prev.resolvedExceptionsCount + 1,
+        lastSessionSignature: sessionSignature,
+      }),
+      batchQueueRef.current[0]
+    );
+  }
+
+  function handleQueueItemSkipped() {
+    const current = batchQueueRef.current[0];
+    advanceQueue(
+      (prev) => ({
+        ...prev,
+        skippedCount: prev.skippedCount + 1,
+      }),
+      current
+    );
+  }
+
+  function handleQueueReadErrorAcknowledged() {
+    const current = batchQueueRef.current[0];
+    advanceQueue(
+      (prev) => ({
+        ...prev,
+        failedCount: prev.failedCount + 1,
+      }),
+      current
+    );
+  }
+
+  function handleExitQueueEarly() {
+    const remaining = batchQueueRef.current;
+    let extraFailed = 0;
+    let extraSkipped = 0;
+    for (const item of remaining) {
+      if (item.kind === 'read_error') {
+        extraFailed += 1;
+      } else {
+        extraSkipped += 1;
+      }
+    }
+    revokeQueuePreviewUrls(remaining);
+    const finalStats: BatchSessionStats = {
+      ...batchStatsRef.current,
+      failedCount: batchStatsRef.current.failedCount + extraFailed,
+      skippedCount: batchStatsRef.current.skippedCount + extraSkipped,
+    };
+    setBatchQueue([]);
+    setReviewingQueue(false);
+    setBatchStats(createEmptyBatchStats());
+    setBatchSummary(finalStats);
+  }
+
   const liveStatusBadge = (() => {
     if (isProcessing) {
       return {
         text: 'מעבד ובודק תשובות...',
         cls: 'bg-blue-600/90 text-white border-blue-400/40',
         dotCls: 'animate-ping bg-white',
+      };
+    }
+    if (liveDebounceHold && scanMode === 'batch') {
+      return {
+        text: 'הדף כבר נסרק — החלף לדף הבא',
+        cls: 'bg-emerald-700/95 text-white border-emerald-300/50',
+        dotCls: 'bg-emerald-200',
       };
     }
     if (liveState === 'ready') {
@@ -819,14 +1195,117 @@ export function ScannerView({
     };
   })();
 
+  // 1. Exceptions-Only Review Queue (steps through only flagged / failed sheets one by one)
+  if (reviewingQueue && batchQueue.length > 0) {
+    const activeItem = batchQueue[0]!;
+    const completedExceptions =
+      batchStats.resolvedExceptionsCount + batchStats.failedCount + batchStats.skippedCount;
+    const totalExceptionsInBatch = completedExceptions + batchQueue.length;
+    const currentNumber = completedExceptions + 1;
+
+    return (
+      <div className="space-y-4">
+        {/* Compact Exceptions Queue Progress Banner */}
+        <div className="mx-auto max-w-6xl px-4 pt-5 sm:px-6 lg:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-3.5 shadow-2xs">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-lg bg-amber-500 px-2.5 py-0.5 text-xs font-extrabold text-white">
+                  חריג {currentNumber} מתוך {totalExceptionsInBatch}
+                </span>
+                {batchStats.autoSavedCount > 0 && (
+                  <span className="rounded-lg bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800">
+                    נשמרו אוטומטית: {batchStats.autoSavedCount}
+                  </span>
+                )}
+                {activeItem.sourceLabel && (
+                  <span className="text-xs font-semibold text-amber-950/80">
+                    מקור: {activeItem.sourceLabel}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeItem.reasonLabelsHe.map((label, idx) => (
+                  <span
+                    key={`${activeItem.id}-r-${idx}`}
+                    className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-xs font-bold text-amber-950"
+                  >
+                    {label}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleExitQueueEarly}
+              className="rounded-xl border border-amber-300 bg-white px-3.5 py-2 text-xs font-bold text-amber-950 transition hover:bg-amber-100"
+            >
+              סיים בדיקה
+            </button>
+          </div>
+        </div>
+
+        {activeItem.kind === 'scan_exception' ? (
+          <ResultsView
+            key={activeItem.id}
+            scan={activeItem.scan}
+            existingSessionScanCount={activeItem.existingSessionScanCount}
+            existingSessionAdjustments={activeItem.existingSessionAdjustments}
+            onSavedAndScanNext={handleQueueItemSaved}
+            onDiscardAndScanAnother={handleQueueItemSkipped}
+            saveNextLabel={batchQueue.length > 1 ? 'שמור ועבור לחריג הבא' : 'שמור וסיים בדיקה'}
+            discardLabel="דלג על דף זה"
+          />
+        ) : (
+          <div className="mx-auto max-w-3xl px-4 pb-8 sm:px-6">
+            <section className="space-y-4 rounded-2xl border border-red-200 bg-white p-6 shadow-sm">
+              <div className="space-y-1.5">
+                <h3 className="text-lg font-extrabold text-red-900">
+                  לא ניתן היה לקרוא את הדף באופן אוטומטי
+                </h3>
+                <p className="text-sm font-semibold text-red-800">{activeItem.errorMessage}</p>
+                <p className="text-xs text-slate-500">
+                  מקור: <strong>{activeItem.sourceLabel}</strong> — ניתן לצלם דף זה מחדש לאחר סיום
+                  בדיקת החריגים.
+                </p>
+              </div>
+
+              {activeItem.previewUrl && (
+                <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
+                  <img
+                    src={activeItem.previewUrl}
+                    alt={`תמונה שנכשלה: ${activeItem.sourceLabel}`}
+                    className="mx-auto max-h-80 w-auto object-contain"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleQueueReadErrorAcknowledged}
+                  className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-extrabold text-white shadow-xs transition hover:bg-slate-800"
+                >
+                  {batchQueue.length > 1 ? 'המשך לחריג הבא' : 'סיים בדיקת חריגים'}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // 2. Single Scan Results View
   if (scanResult) {
     return (
       <ResultsView
         scan={scanResult}
         existingSessionScanCount={currentScanSessionCount}
         existingSessionAdjustments={currentSessionAdjustments}
-        onSavedAndScanNext={handleSavedAndScanNext}
-        onSavedAndViewResults={onOpenClassResults ? handleSavedAndViewResults : undefined}
+        onSavedAndScanNext={handleSingleSavedAndScanNext}
+        onSavedAndViewResults={onOpenClassResults ? handleSingleSavedAndViewResults : undefined}
         onDiscardAndScanAnother={() => {
           setScanResult(null);
           setCurrentSessionAdjustments(undefined);
@@ -836,7 +1315,11 @@ export function ScannerView({
     );
   }
 
+  // 3. Fullscreen Live Camera Viewfinder (supports both Single and Batch Mode)
   if (cameraActive) {
+    const hasLiveBatchActivity =
+      scanMode === 'batch' && (batchStats.autoSavedCount > 0 || batchQueue.length > 0);
+
     return (
       <div
         role="dialog"
@@ -874,7 +1357,7 @@ export function ScannerView({
         {/* Subtle corner framing guides while searching for the 4 black fiducials */}
         {liveState === 'searching' && (
           <div
-            className="pointer-events-none absolute inset-x-6 top-24 bottom-36 rounded-2xl border border-dashed border-white/30 sm:inset-x-12 sm:top-24 sm:bottom-40"
+            className="pointer-events-none absolute inset-x-6 top-24 bottom-40 rounded-2xl border border-dashed border-white/30 sm:inset-x-12 sm:top-24 sm:bottom-44"
             aria-hidden="true"
           >
             <span className="absolute top-2 right-2 h-7 w-7 border-t-4 border-r-4 border-white/80" />
@@ -884,48 +1367,104 @@ export function ScannerView({
           </div>
         )}
 
-        {/* Top Floating Bar: Close button, Live Status Pill, Active Session Counter */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/80 via-black/45 to-transparent pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-8 pl-[max(1rem,env(safe-area-inset-left))]">
-          <div className="mx-auto grid max-w-3xl grid-cols-2 items-center gap-2 sm:grid-cols-[1fr_auto_1fr]">
-            <div className="justify-self-start">
-              <button
-                type="button"
-                onClick={stopCamera}
-                disabled={isProcessing}
-                className="pointer-events-auto inline-flex min-h-10 items-center gap-1.5 rounded-full border border-white/25 bg-black/55 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm backdrop-blur-sm transition hover:bg-black/75 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
-              >
-                <span aria-hidden="true">✕</span>
-                <span>סגור</span>
-              </button>
-            </div>
-
-            <div className="col-span-2 order-3 flex justify-center sm:col-span-1 sm:order-2">
-              <span
-                role="status"
-                aria-live="polite"
-                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-extrabold shadow-md backdrop-blur-sm transition-colors sm:text-sm ${liveStatusBadge.cls}`}
-              >
-                <span className={`h-2 w-2 rounded-full ${liveStatusBadge.dotCls}`} />
-                <span>{liveStatusBadge.text}</span>
-              </span>
-            </div>
-
-            <div className="order-2 justify-self-end sm:order-3">
-              {activeSessionSummary && activeSessionSummary.scanCount > 0 && (
-                <span
-                  aria-label={`נסרקו בסשן הפעיל ${activeSessionSummary.scanCount} דפים`}
-                  className="inline-flex min-h-10 items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-950/75 px-3.5 py-2 text-xs font-extrabold text-emerald-100 shadow-sm backdrop-blur-sm sm:text-sm"
+        {/* Top Floating Bar: Close/Finish Batch, Live Status Pill, Live Counters */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/85 via-black/50 to-transparent pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-8 pl-[max(1rem,env(safe-area-inset-left))]">
+          <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {hasLiveBatchActivity ? (
+                <button
+                  type="button"
+                  onClick={finishLiveBatchSession}
+                  disabled={isProcessing}
+                  className={`pointer-events-auto inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-extrabold shadow-sm backdrop-blur-sm transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm ${
+                    batchQueue.length > 0
+                      ? 'border-amber-300/70 bg-amber-500 text-slate-950 hover:bg-amber-400'
+                      : 'border-emerald-300/70 bg-emerald-600 text-white hover:bg-emerald-500'
+                  }`}
                 >
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
-                  <span>נסרקו: {activeSessionSummary.scanCount}</span>
-                </span>
+                  <span>
+                    {batchQueue.length > 0
+                      ? `סיום ובדיקת חריגים (${batchQueue.length})`
+                      : `סיום (${batchStats.autoSavedCount} נשמרו)`}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={stopCamera}
+                  disabled={isProcessing}
+                  className="pointer-events-auto inline-flex min-h-10 items-center gap-1.5 rounded-full border border-white/25 bg-black/55 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm backdrop-blur-sm transition hover:bg-black/75 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+                >
+                  <span aria-hidden="true">✕</span>
+                  <span>סגור</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {scanMode === 'batch' ? (
+                <>
+                  <span
+                    aria-label={`נשמרו אוטומטית באצווה ${batchStats.autoSavedCount} דפים`}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-emerald-400/45 bg-emerald-950/80 px-3 py-1 text-xs font-extrabold text-emerald-100 backdrop-blur-sm"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                    <span>נשמרו: {batchStats.autoSavedCount}</span>
+                  </span>
+                  {batchQueue.length > 0 && (
+                    <span
+                      aria-label={`חריגים לבדיקה: ${batchQueue.length}`}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-amber-300/60 bg-amber-500/90 px-3 py-1 text-xs font-extrabold text-slate-950 backdrop-blur-sm"
+                    >
+                      <span>חריגים לבדיקה: {batchQueue.length}</span>
+                    </span>
+                  )}
+                </>
+              ) : (
+                activeSessionSummary &&
+                activeSessionSummary.scanCount > 0 && (
+                  <span
+                    aria-label={`נסרקו בסשן הפעיל ${activeSessionSummary.scanCount} דפים`}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-950/75 px-3 py-1 text-xs font-extrabold text-emerald-100 backdrop-blur-sm"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                    <span>נסרקו: {activeSessionSummary.scanCount}</span>
+                  </span>
+                )
               )}
             </div>
           </div>
+
+          {/* Centered Live Status Pill + Transient Batch Auto-Save / Exception Toast */}
+          <div className="mx-auto mt-2.5 flex max-w-3xl flex-col items-center gap-2">
+            <span
+              role="status"
+              aria-live="polite"
+              className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-extrabold shadow-md backdrop-blur-sm transition-colors sm:text-sm ${liveStatusBadge.cls}`}
+            >
+              <span className={`h-2 w-2 rounded-full ${liveStatusBadge.dotCls}`} />
+              <span>{liveStatusBadge.text}</span>
+            </span>
+
+            {liveBatchToast && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`rounded-full border px-4 py-1.5 text-xs font-extrabold shadow-lg backdrop-blur-sm ${
+                  liveBatchToast.kind === 'saved'
+                    ? 'border-emerald-300 bg-emerald-600/95 text-white'
+                    : 'border-amber-300 bg-amber-400/95 text-slate-950'
+                }`}
+              >
+                {liveBatchToast.kind === 'saved' ? '✓ ' : '! '}
+                {liveBatchToast.text}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Bottom Floating Controls: Error toast (if any), Auto-capture, Shutter, Optional Torch */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/55 to-transparent pt-10 pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1.25rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]">
+        {/* Bottom Floating Controls: Mode Toggle, Error toast, Auto-capture, Shutter, Optional Torch */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/90 via-black/60 to-transparent pt-10 pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1.25rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]">
           {scanError && (
             <div
               role="alert"
@@ -942,6 +1481,49 @@ export function ScannerView({
               </button>
             </div>
           )}
+
+          {/* Single vs. Batch Mode Segmented Switch inside Live Camera */}
+          <div className="mb-3 flex justify-center">
+            <div
+              role="radiogroup"
+              aria-label="מצב סריקה במצלמה"
+              className="pointer-events-auto inline-flex rounded-full border border-white/20 bg-black/65 p-1 backdrop-blur-sm"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={scanMode === 'single'}
+                onClick={() => {
+                  setScanMode('single');
+                  setLiveDebounceHold(false);
+                }}
+                className={`rounded-full px-3.5 py-1 text-xs font-extrabold transition ${
+                  scanMode === 'single'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                סריקה בודדת
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={scanMode === 'batch'}
+                onClick={() => {
+                  setScanMode('batch');
+                  lastBatchCaptureRef.current = null;
+                  sheetClearedSinceLastCaptureRef.current = true;
+                }}
+                className={`rounded-full px-3.5 py-1 text-xs font-extrabold transition ${
+                  scanMode === 'batch'
+                    ? 'bg-emerald-500 text-white shadow-xs'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                מצב אצווה (רציף)
+              </button>
+            </div>
+          </div>
 
           <div className="mx-auto grid max-w-md grid-cols-3 items-center gap-3">
             {/* Compact Auto-Capture Toggle */}
@@ -969,7 +1551,7 @@ export function ScannerView({
               </button>
             </div>
 
-            {/* Large Centered Shutter Button */}
+            {/* Large Centered Shutter Button (never blocked by live preview nudges) */}
             <div className="justify-self-center">
               <button
                 type="button"
@@ -979,7 +1561,7 @@ export function ScannerView({
               >
                 <span
                   className={`flex h-[72px] w-[72px] items-center justify-center rounded-full border-4 p-1 shadow-xl transition-transform active:scale-95 ${
-                    liveState === 'ready'
+                    liveState === 'ready' && !liveDebounceHold
                       ? 'border-emerald-400 bg-emerald-500/20'
                       : 'border-white/95 bg-white/10'
                   }`}
@@ -988,7 +1570,7 @@ export function ScannerView({
                     className={`flex h-full w-full items-center justify-center rounded-full transition-colors ${
                       isProcessing
                         ? 'bg-blue-500'
-                        : liveState === 'ready'
+                        : liveState === 'ready' && !liveDebounceHold
                           ? 'bg-emerald-500 group-hover:bg-emerald-400'
                           : 'bg-white group-hover:bg-slate-100'
                     }`}
@@ -1040,6 +1622,10 @@ export function ScannerView({
     );
   }
 
+  // 4. Cleaner Scanner Entry View
+  const summarySessionSig =
+    batchSummary?.lastSessionSignature ?? activeSessionSummary?.signature ?? null;
+
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-6 sm:px-6">
       {/* Persistent Batch Session Status Banner */}
@@ -1075,8 +1661,84 @@ export function ScannerView({
         </div>
       )}
 
-      {/* Confirmation Toast after "שמור וסרוק הבא" */}
-      {lastSavedNotice && (
+      {/* Batch Completion Summary Card */}
+      {batchSummary && (
+        <section
+          role="status"
+          aria-label="סיכום סריקת אצווה"
+          className="space-y-3 rounded-2xl border-2 border-emerald-300 bg-white p-5 shadow-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-extrabold text-emerald-950">סריקת האצווה הושלמה</h3>
+            <button
+              type="button"
+              onClick={() => setBatchSummary(null)}
+              className="rounded-lg px-2 py-1 text-xs font-semibold text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              aria-label="סגור סיכום"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold sm:text-sm">
+            <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-900">
+              נשמרו אוטומטית: {batchSummary.autoSavedCount}
+            </span>
+            <span className="rounded-full bg-blue-100 px-3 py-1 text-blue-900">
+              חריגים שטופלו: {batchSummary.resolvedExceptionsCount}
+            </span>
+            <span className="rounded-full bg-red-100 px-3 py-1 text-red-900">
+              נכשלו: {batchSummary.failedCount}
+            </span>
+            {batchSummary.skippedCount > 0 && (
+              <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-700">
+                דולגו: {batchSummary.skippedCount}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            {onOpenClassResults && summarySessionSig && (
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchSummary(null);
+                  onOpenClassResults(summarySessionSig);
+                }}
+                className="rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-2xs transition hover:bg-emerald-700 sm:text-sm"
+              >
+                צפה בתוצאות הכיתה וייצוא
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBatchSummary(null)}
+              className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              סריקה חדשה
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Pending Exceptions Banner (if user exited camera without reviewing yet) */}
+      {!reviewingQueue && batchQueue.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm">
+          <div className="font-bold text-amber-950">
+            ממתינים לבדיקה: <strong>{batchQueue.length}</strong> חריגים מהסריקה האחרונה
+          </div>
+          <button
+            type="button"
+            onClick={() => setReviewingQueue(true)}
+            className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-extrabold text-white shadow-2xs transition hover:bg-amber-600"
+          >
+            פתח בדיקת חריגים ({batchQueue.length})
+          </button>
+        </div>
+      )}
+
+      {/* Confirmation Toast after single save */}
+      {lastSavedNotice && !batchSummary && (
         <div
           role="status"
           className="flex items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-white px-4 py-2.5 text-xs font-bold text-emerald-800 shadow-2xs"
@@ -1096,9 +1758,9 @@ export function ScannerView({
       <section className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-lg font-extrabold text-slate-900">סריקה ובדיקת דף תשובות</h2>
+            <h2 className="text-lg font-extrabold text-slate-900">סריקה ובדיקת דפי תשובות</h2>
             <p className="mt-0.5 text-sm text-slate-500">
-              עיבוד תמונה קלאסי מקומי (OpenCV.js + jsQR) — התמונה לעולם לא נשלחת לשרת.
+              עיבוד מקומי בדפדפן — התמונות לעולם לא נשלחות לשרת.
             </p>
           </div>
 
@@ -1121,10 +1783,10 @@ export function ScannerView({
               }`}
             />
             {cvStatus === 'ready'
-              ? 'מנוע OMR מוכן'
+              ? 'הסורק מוכן'
               : cvStatus === 'error'
-                ? 'שגיאה בטעינת מנוע OMR'
-                : 'טוען OpenCV.js...'}
+                ? 'שגיאה בטעינת הסורק'
+                : 'טוען סורק...'}
           </span>
         </div>
 
@@ -1134,75 +1796,135 @@ export function ScannerView({
           </div>
         )}
 
-        <div className="space-y-4">
-          {/* Capture / Upload Action Cards */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {/* Prominent Single vs. Batch Mode Selector */}
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div
+            role="radiogroup"
+            aria-label="מצב סריקה"
+            className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-200/70 p-1"
+          >
             <button
               type="button"
-              onClick={() => void startCamera()}
-              disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
-              className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-blue-700 px-5 py-6 text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+              role="radio"
+              aria-checked={scanMode === 'single'}
+              onClick={() => setScanMode('single')}
+              className={`rounded-lg px-3 py-2 text-xs font-extrabold transition sm:text-sm ${
+                scanMode === 'single'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <span className="text-2xl" aria-hidden="true">
-                📷
-              </span>
-              <span className="text-base font-extrabold">
-                {isStartingCamera ? 'פותח מצלמה...' : 'פתיחת מצלמה חיה'}
-              </span>
-              <span className="text-xs text-blue-100">
-                זיהוי חי של 4 פינות + QR וצילום אוטומטי
-              </span>
+              סריקה בודדת
             </button>
-
             <button
               type="button"
-              onClick={() => cameraCaptureInputRef.current?.click()}
-              disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
-              className="flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-blue-200 bg-blue-50/70 px-5 py-6 text-blue-950 transition hover:bg-blue-100/70 disabled:cursor-not-allowed disabled:opacity-50"
+              role="radio"
+              aria-checked={scanMode === 'batch'}
+              onClick={() => setScanMode('batch')}
+              className={`rounded-lg px-3 py-2 text-xs font-extrabold transition sm:text-sm ${
+                scanMode === 'batch'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <span className="text-2xl" aria-hidden="true">
-                📱
-              </span>
-              <span className="text-base font-extrabold">מצלמת הטלפון (חדות גבוהה)</span>
-              <span className="text-xs text-blue-800/80">
-                מומלץ באייפון / תאורה מאתגרת
-              </span>
+              מצב אצווה / סריקה רציפה
             </button>
           </div>
 
-          <div className="flex items-center justify-center">
+          <p className="px-1 text-xs text-slate-600">
+            {scanMode === 'single'
+              ? 'כל דף נפתח מיד לצפייה, תיקון ושמירה לפני המעבר לדף הבא.'
+              : 'דפים תקינים נשמרים אוטומטית ברצף; רק חריגים (סימון כפול, טור לא ברור או כפילות) נאספים לבדיקה מרוכזת בסוף.'}
+          </p>
+        </div>
+
+        {/* Single Primary Action: Live Scan */}
+        <div className="space-y-3">
+          <button
+            type="button"
+            onClick={() => void startCamera()}
+            disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
+            className={`flex w-full flex-col items-center justify-center gap-2 rounded-2xl px-5 py-7 text-white shadow-sm transition disabled:cursor-not-allowed disabled:bg-slate-300 ${
+              scanMode === 'batch'
+                ? 'bg-emerald-600 hover:bg-emerald-700'
+                : 'bg-blue-700 hover:bg-blue-800'
+            }`}
+          >
+            <span className="text-3xl" aria-hidden="true">
+              📷
+            </span>
+            <span className="text-lg font-extrabold">
+              {isStartingCamera
+                ? 'פותח מצלמה...'
+                : scanMode === 'batch'
+                  ? 'סריקה חיה — מצב אצווה'
+                  : 'סריקה חיה'}
+            </span>
+            <span className="text-xs text-white/90">
+              {scanMode === 'batch'
+                ? 'שמירה אוטומטית לדפים תקינים • סרוק את כל הערימה ברצף'
+                : 'זיהוי אוטומטי של 4 פינות + QR וצילום מהיר'}
+            </span>
+          </button>
+
+          {/* Discreet Secondary Action: Upload Single or Multiple Photos from Device */}
+          <div className="flex justify-center pt-1">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={isProcessing || isStartingCamera || cvStatus === 'error'}
-              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-slate-600 underline decoration-slate-300 underline-offset-4 transition hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
             >
-              בחירת תמונה קיימת מהגלריה / מחשב
+              <span>העלאת תמונות מהמכשיר</span>
+              <span className="text-[11px] font-medium text-slate-400 no-underline">
+                (תמונה אחת או אצווה)
+              </span>
             </button>
           </div>
 
-          {/* Hidden inputs for native camera capture and gallery upload */}
-          <input
-            ref={cameraCaptureInputRef}
-            id="scanner-camera-input"
-            type="file"
-            accept="image/*"
-            capture="environment"
-            onChange={(e) => void handleFileSelected(e, 'native')}
-            className="hidden"
-          />
           <input
             ref={fileInputRef}
             id="scanner-file-input"
             type="file"
             accept="image/*"
-            onChange={(e) => void handleFileSelected(e, 'file')}
+            multiple
+            onChange={(e) => void handleFilesSelected(e)}
             className="hidden"
           />
         </div>
 
-        {/* Processing Spinner */}
-        {isProcessing && (
+        {/* Multi-Image Batch Upload Progress Indicator */}
+        {batchUploadProgress && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="space-y-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3.5 text-sm text-blue-950"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+              <div className="flex items-center gap-2.5">
+                <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-700 border-t-transparent" />
+                <span>
+                  מעבד {batchUploadProgress.current} מתוך {batchUploadProgress.total}...
+                </span>
+              </div>
+              <span className="text-xs font-semibold text-blue-800">
+                נשמרו: {batchUploadProgress.autoSaved} • חריגים: {batchUploadProgress.exceptions}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-blue-200/70">
+              <div
+                className="h-full rounded-full bg-blue-700 transition-all duration-200"
+                style={{
+                  width: `${Math.round((batchUploadProgress.current / batchUploadProgress.total) * 100)}%`,
+                }}
+              />
+            </div>
+            <div className="truncate text-xs text-blue-800/80">{batchUploadProgress.fileName}</div>
+          </div>
+        )}
+
+        {/* Single-Image Processing Spinner */}
+        {isProcessing && !batchUploadProgress && (
           <div className="flex items-center justify-center gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3.5 text-sm font-bold text-blue-900">
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-700 border-t-transparent" />
             <span>מזהה 4 פינות, מיישר פרספקטיבה, מפענח QR ובודק סימונים...</span>
@@ -1227,12 +1949,11 @@ export function ScannerView({
 
         {/* Practical scanning tips in Hebrew */}
         <div className="rounded-xl bg-slate-50 p-4 text-xs text-slate-600">
-          <div className="mb-1.5 font-bold text-slate-800">טיפים לסריקה מדויקת במיוחד:</div>
+          <div className="mb-1.5 font-bold text-slate-800">טיפים לסריקה מדויקת:</div>
           <ul className="list-disc space-y-1 pr-4">
             <li>הנח את הדף על שולחן ישר כך שכל 4 הריבועים השחורים בפינות גלויים במלואם.</li>
-            <li>צלם מלמעלה בתאורה אחידה (המערכת מתקנת אוטומטית הטיה ודף הפוך ב-180°).</li>
-            <li>שאלות עם סימון כפול או חלש יסומנו אוטומטית בכתום לבדיקה ידנית מהירה.</li>
-            <li>לחיצה על &ldquo;שמור וסרוק הבא&rdquo; שומרת את הציון מקומית וממשיכה אוטומטית לדף הבא.</li>
+            <li>במצב אצווה, החלף דף לאחר שמופיעה הודעת &ldquo;נשמר&rdquo; — חריגים ימתינו לבדיקה מהירה בסוף.</li>
+            <li>ניתן גם לבחור מספר תמונות יחד מהגלריה להעלאת אצווה רציפה.</li>
           </ul>
         </div>
       </section>

@@ -184,6 +184,7 @@ export async function gradeAnswerSheetImage(input: RawRgbaImage): Promise<ScanRe
 
   const result: ScanResult = {
     payload: qr.payload,
+    rawQrText: qr.rawQrText,
     questions: summary.questions,
     correctCount: summary.correctCount,
     totalCount: summary.totalCount,

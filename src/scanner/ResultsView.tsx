@@ -46,6 +46,10 @@ export interface ResultsViewProps {
   onSavedAndViewResults?: (sessionSignature: string, record: StoredScanRecord) => void;
   /** Stateless discard: scan another sheet without persisting to local IndexedDB */
   onDiscardAndScanAnother: () => void;
+  /** Optional custom label for the primary save-and-continue button (e.g. in batch exception review) */
+  saveNextLabel?: string;
+  /** Optional custom label for the discard/skip button */
+  discardLabel?: string;
 }
 
 interface DuplicatePromptState {
@@ -171,6 +175,8 @@ export function ResultsView({
   onSavedAndScanNext,
   onSavedAndViewResults,
   onDiscardAndScanAnother,
+  saveNextLabel,
+  discardLabel,
 }: ResultsViewProps) {
   const isMultiVersion = isMultiVersionPayload(scan.payload);
   const versionCount = getPayloadVersionCount(scan.payload);
@@ -809,7 +815,7 @@ export function ResultsView({
               ? 'שומר...'
               : isAwaitingVersionChoice
                 ? 'בחר טור לפני השמירה'
-                : 'שמור וסרוק הבא'}
+                : (saveNextLabel ?? 'שמור וסרוק הבא')}
           </button>
 
           {onSavedAndViewResults && (
@@ -845,7 +851,7 @@ export function ResultsView({
             onClick={onDiscardAndScanAnother}
             className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
           >
-            סרוק שוב ללא שמירה
+            {discardLabel ?? 'סרוק שוב ללא שמירה'}
           </button>
 
           {overrideCount > 0 && (
