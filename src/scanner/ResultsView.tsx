@@ -46,6 +46,12 @@ export interface ResultsViewProps {
   onSavedAndViewResults?: (sessionSignature: string, record: StoredScanRecord) => void;
   /** Stateless discard: scan another sheet without persisting to local IndexedDB */
   onDiscardAndScanAnother: () => void;
+  /** Optional custom label for the primary save-and-continue button (e.g. in batch exception review) */
+  saveNextLabel?: string;
+  /** Optional custom label for the discard/skip button */
+  discardLabel?: string;
+  /** When true (batch exception review), include zoomed row crops for blank questions alongside flagged ones */
+  showBlankRowCrops?: boolean;
 }
 
 interface DuplicatePromptState {
@@ -171,6 +177,9 @@ export function ResultsView({
   onSavedAndScanNext,
   onSavedAndViewResults,
   onDiscardAndScanAnother,
+  saveNextLabel,
+  discardLabel,
+  showBlankRowCrops = false,
 }: ResultsViewProps) {
   const isMultiVersion = isMultiVersionPayload(scan.payload);
   const versionCount = getPayloadVersionCount(scan.payload);
@@ -273,6 +282,14 @@ export function ResultsView({
   const flaggedQuestions = useMemo(
     () => graded.questions.filter((q) => q.needsReview),
     [graded.questions]
+  );
+
+  const reviewCropQuestions = useMemo(
+    () =>
+      showBlankRowCrops
+        ? graded.questions.filter((q) => q.needsReview || q.status === 'blank')
+        : flaggedQuestions,
+    [showBlankRowCrops, graded.questions, flaggedQuestions]
   );
 
   const wrongCount = useMemo(
@@ -809,7 +826,7 @@ export function ResultsView({
               ? 'שומר...'
               : isAwaitingVersionChoice
                 ? 'בחר טור לפני השמירה'
-                : 'שמור וסרוק הבא'}
+                : (saveNextLabel ?? 'שמור וסרוק הבא')}
           </button>
 
           {onSavedAndViewResults && (
@@ -845,7 +862,7 @@ export function ResultsView({
             onClick={onDiscardAndScanAnother}
             className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
           >
-            סרוק שוב ללא שמירה
+            {discardLabel ?? 'סרוק שוב ללא שמירה'}
           </button>
 
           {overrideCount > 0 && (
@@ -860,8 +877,8 @@ export function ResultsView({
         </div>
       </section>
 
-      {/* Manual Review Flags Alert Section */}
-      {!isAwaitingVersionChoice && flaggedQuestions.length > 0 && (
+      {/* Manual Review Flags (& Blank Row Crops in Batch Mode) Section */}
+      {!isAwaitingVersionChoice && reviewCropQuestions.length > 0 && (
         <section
           aria-label="שאלות לבדיקה ידנית"
           className="rounded-2xl border-2 border-amber-300 bg-amber-50/80 p-5 shadow-xs"
@@ -869,17 +886,17 @@ export function ResultsView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-base font-extrabold text-amber-950">
-                נדרשת בדיקה ידנית ({flaggedQuestions.length}{' '}
-                {flaggedQuestions.length === 1 ? 'שאלה' : 'שאלות'})
+                נדרשת בדיקה ידנית ({reviewCropQuestions.length}{' '}
+                {reviewCropQuestions.length === 1 ? 'שאלה' : 'שאלות'})
               </h3>
               <p className="mt-0.5 text-xs text-amber-900/80">
-                בחר את התשובה שהתלמיד/ה סימן בפועל כדי לעדכן את הציון הסופי מיידית.
+                בדוק את התקריב ובחר את התשובה שהתלמיד/ה סימן בפועל (או השאר ריק) לפני השמירה.
               </p>
             </div>
           </div>
 
           <div className="mt-4 space-y-3">
-            {flaggedQuestions.map((q) => (
+            {reviewCropQuestions.map((q) => (
               <div
                 key={q.questionIndex}
                 onMouseEnter={() => setHighlightedQ(q.questionIndex)}
@@ -887,7 +904,10 @@ export function ResultsView({
               >
                 <div className="space-y-2">
                   <div className="text-sm font-bold text-amber-950">
-                    {q.reviewMessageHe ?? `שאלה ${q.questionNumber} לבדיקה ידנית`}
+                    {q.reviewMessageHe ??
+                      (q.status === 'blank'
+                        ? `שאלה ${q.questionNumber} — ללא סימון (בדוק אם קיים סימון חלש)`
+                        : `שאלה ${q.questionNumber} לבדיקה ידנית`)}
                   </div>
                   <div className="text-xs text-slate-600">
                     תשובה נכונה במפתח:{' '}
