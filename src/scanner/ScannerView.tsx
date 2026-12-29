@@ -230,6 +230,7 @@ export function ScannerView({
   // Live viewfinder detection & auto-capture state
   const [autoCapture, setAutoCapture] = useState(true);
   const [liveState, setLiveState] = useState<LiveDetectionState>('searching');
+  const [liveNudge, setLiveNudge] = useState<string | null>(null);
   const [stableStreak, setStableStreak] = useState(0);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -314,6 +315,7 @@ export function ScannerView({
     setTorchSupported(false);
     setTorchEnabled(false);
     setLiveState('searching');
+    setLiveNudge(null);
     setStableStreak(0);
   }, []);
 
@@ -327,6 +329,7 @@ export function ScannerView({
     setCameraError(null);
     setScanError(null);
     setLiveState('searching');
+    setLiveNudge(null);
     setStableStreak(0);
     setTorchSupported(false);
     setTorchEnabled(false);
@@ -693,6 +696,7 @@ export function ScannerView({
         lastOverlayRef.current = { quad: probe.fiducialsNorm, state: probe.state };
         drawLiveOverlay(overlay, video, probe.fiducialsNorm, probe.state);
         setLiveState(probe.state);
+        setLiveNudge(probe.nudgeHe);
 
         if (probe.state === 'ready' && probe.fiducialsNorm) {
           if (areFiducialsStable(lastReadyQuad, probe.fiducialsNorm)) {
@@ -792,6 +796,13 @@ export function ScannerView({
             : 'הטופס מזוהה ומוכן!',
         cls: 'bg-emerald-600/95 text-white border-emerald-300/50',
         dotCls: 'bg-white',
+      };
+    }
+    if (liveState === 'quality_warning' && liveNudge) {
+      return {
+        text: liveNudge,
+        cls: 'bg-amber-500/95 text-slate-950 border-amber-300/60',
+        dotCls: 'animate-pulse bg-slate-950',
       };
     }
     if (liveState === 'fiducials_only') {

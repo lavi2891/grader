@@ -52,6 +52,37 @@ export const OMR_THRESHOLDS = {
   minBgLuminance: 40,
 } as const;
 
+export const ALIGNMENT_SANITY_THRESHOLDS = {
+  /** Number of angular rays sampled around each checked bubble's printed #888888 ring */
+  ringAngles: 16,
+  /** Radial search half-width around bubbleRadiusWarpPx (+/- 3.5 px ≈ +/- 0.44 mm) */
+  ringBandHalfWidthPx: 3.5,
+  /** Minimum relative contrast `(bgMean - ringMin) / Math.max(bgMean, minBgLuminance)` for a ring hit */
+  ringContrastRatio: 0.09,
+  /** Minimum fraction of angular samples around a bubble that must hit the printed ring (10/16) */
+  minRingAngleHitFraction: 0.625,
+  /** Minimum fraction of sampled bubbles whose printed #888888 ring must be confirmed */
+  minMatchedBubbleRatio: 0.65,
+  /** Minimum median grayscale luminance of expected pure-white margin strips */
+  minWhiteMarginLuminance: 85,
+  /** Grayscale ceiling below which a margin pixel counts as dark occlusion/ink (tolerates cast shadows) */
+  marginDarkPixelMaxGray: 75,
+  /** Maximum fraction of dark-occluded pixels allowed inside a white margin strip */
+  maxMarginDarkFraction: 0.2,
+  /** Minimum number of the 4 margin strips that must pass luminance & cleanliness checks */
+  minValidMarginStrips: 3,
+} as const;
+
+export interface AlignmentSanityResult {
+  ok: boolean;
+  ringMatchRatio: number;
+  matchedBubbles: number;
+  checkedBubbles: number;
+  validMarginStrips: number;
+  medianMarginLuminance: number;
+  reason?: 'rings_misaligned' | 'margins_invalid';
+}
+
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
 
 function clamp01(v: number): number {
@@ -67,24 +98,19 @@ function isSingleClearMarkDominant(top1Score: number, top2Score: number): boolea
   );
 }
 
-function sampleSingleBubble(
+function sampleLocalBackgroundLuminance(
   grayData: Uint8Array,
   width: number,
   height: number,
   cx: number,
-  cy: number,
-  optionIndex: OptionIndex
-): BubbleScore {
+  cy: number
+): number {
   const r = SHEET_LAYOUT.bubbleRadiusWarpPx;
-  const rInner = r * SHEET_LAYOUT.innerSampleRatio;
-  const rInnerSq = rInner * rInner;
-
   const rBgIn = r * SHEET_LAYOUT.bgRingInnerRatio;
   const rBgOut = r * SHEET_LAYOUT.bgRingOuterRatio;
   const rBgInSq = rBgIn * rBgIn;
   const rBgOutSq = rBgOut * rBgOut;
 
-  // 1. Sample local white-paper annulus around bubble to normalize uneven lighting/shadows
   const bx0 = Math.max(0, Math.floor(cx - rBgOut));
   const bx1 = Math.min(width - 1, Math.ceil(cx + rBgOut));
   const by0 = Math.max(0, Math.floor(cy - rBgOut));
@@ -104,12 +130,264 @@ function sampleSingleBubble(
     }
   }
 
-  let bgMean = 240;
-  if (bgSamples.length > 0) {
-    bgSamples.sort((a, b) => a - b);
-    // 75th percentile ignores any stray ink or nearby printed text touching one side of the ring
-    bgMean = bgSamples[Math.floor(bgSamples.length * 0.75)]!;
+  if (bgSamples.length === 0) return 240;
+  bgSamples.sort((a, b) => a - b);
+  // 75th percentile ignores any stray ink or nearby printed text touching one side of the ring
+  return bgSamples[Math.floor(bgSamples.length * 0.75)]!;
+}
+
+function selectSanityCheckQuestionIndices(questionCount: number): number[] {
+  const clamped = Math.max(1, Math.min(SHEET_LAYOUT.maxQuestions, questionCount));
+  const picked = new Set<number>();
+
+  // Column 0 (Right side): first, middle, last active row
+  const col0Last = Math.min(clamped, SHEET_LAYOUT.rowsPerColumn) - 1;
+  picked.add(0);
+  picked.add(Math.floor(col0Last / 2));
+  picked.add(col0Last);
+
+  // Column 1 (Left side, when > 15 questions): first, middle, last active row
+  if (clamped > SHEET_LAYOUT.rowsPerColumn) {
+    const col1First = SHEET_LAYOUT.rowsPerColumn;
+    const col1Last = clamped - 1;
+    picked.add(col1First);
+    picked.add(Math.floor((col1First + col1Last) / 2));
+    picked.add(col1Last);
   }
+
+  return Array.from(picked).sort((a, b) => a - b);
+}
+
+function measureBubbleRingHitFraction(
+  grayData: Uint8Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  bgMean: number
+): number {
+  const r = SHEET_LAYOUT.bubbleRadiusWarpPx;
+  const halfBand = ALIGNMENT_SANITY_THRESHOLDS.ringBandHalfWidthPx;
+  const angles = ALIGNMENT_SANITY_THRESHOLDS.ringAngles;
+  const effectiveBg = Math.max(bgMean, OMR_THRESHOLDS.minBgLuminance);
+  const ringCutoff = bgMean - effectiveBg * ALIGNMENT_SANITY_THRESHOLDS.ringContrastRatio;
+
+  let hits = 0;
+  for (let a = 0; a < angles; a++) {
+    const theta = (2 * Math.PI * a) / angles;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+
+    let minVal = 255;
+    for (let dr = -halfBand; dr <= halfBand; dr += 1) {
+      const px = Math.round(cx + (r + dr) * cosT);
+      const py = Math.round(cy + (r + dr) * sinT);
+      if (px < 0 || px >= width || py < 0 || py >= height) continue;
+      const val = grayData[py * width + px]!;
+      if (val < minVal) minVal = val;
+    }
+
+    if (minVal < ringCutoff) {
+      hits++;
+    }
+  }
+
+  return hits / angles;
+}
+
+function sampleRectStripLuminance(
+  grayData: Uint8Array,
+  width: number,
+  height: number,
+  x0Px: number,
+  y0Px: number,
+  x1Px: number,
+  y1Px: number
+): { median: number; darkFraction: number } {
+  const ix0 = Math.max(0, Math.floor(x0Px));
+  const ix1 = Math.min(width - 1, Math.ceil(x1Px));
+  const iy0 = Math.max(0, Math.floor(y0Px));
+  const iy1 = Math.min(height - 1, Math.ceil(y1Px));
+
+  const samples: number[] = [];
+  for (let y = iy0; y <= iy1; y += 3) {
+    const rowOff = y * width;
+    for (let x = ix0; x <= ix1; x += 3) {
+      samples.push(grayData[rowOff + x]!);
+    }
+  }
+
+  if (samples.length === 0) {
+    return { median: 0, darkFraction: 1 };
+  }
+
+  samples.sort((a, b) => a - b);
+  const median = samples[Math.floor(samples.length * 0.5)]!;
+  const darkCutoff = Math.min(
+    ALIGNMENT_SANITY_THRESHOLDS.marginDarkPixelMaxGray,
+    median * 0.48
+  );
+  let darkCount = 0;
+  for (const v of samples) {
+    if (v < darkCutoff) darkCount++;
+  }
+
+  return {
+    median,
+    darkFraction: darkCount / samples.length,
+  };
+}
+
+/**
+ * Post-warp alignment sanity check executed before trusting OMR bubble scores:
+ * 1. Verifies that expected pure-white margin strips (derived exclusively from SHEET_LAYOUT)
+ *    have paper-like luminance and are not occluded by dark desk/folds/mis-cropped borders.
+ * 2. Samples a distributed subset of expected bubble positions to confirm the printed `#888888`
+ *    circle rings actually exist around the expected centers (catching shifted, curled, or
+ *    mis-warped sheets before silently outputting blank/wrong grades).
+ */
+export function verifyPostWarpAlignment(
+  grayData: Uint8Array,
+  width: number,
+  height: number,
+  questionCount: number
+): AlignmentSanityResult {
+  const px = SHEET_LAYOUT.warpPxPerMm;
+  const fidHalf = SHEET_LAYOUT.fiducialHalfMm;
+  const frameW = SHEET_LAYOUT.frameMm.w;
+  const frameH = SHEET_LAYOUT.frameMm.h;
+
+  // 4 guaranteed empty white-paper margin strips derived strictly from SHEET_LAYOUT
+  const topY = SHEET_LAYOUT.qrFrameMm.y / 2;
+  const bottomY = (SHEET_LAYOUT.columnSeparatorFrameMm.y2 + (frameH - fidHalf)) / 2;
+  const leftX = (fidHalf + SHEET_LAYOUT.columns[1].colLeftFrameMm) / 2;
+  const rightX = (SHEET_LAYOUT.columns[0].colRightFrameMm + (frameW - fidHalf)) / 2;
+
+  const marginStrips = [
+    // Top white margin (above QR & header, between TL & TR fiducials)
+    sampleRectStripLuminance(
+      grayData,
+      width,
+      height,
+      (fidHalf + 20) * px,
+      (topY - 1.5) * px,
+      (frameW - fidHalf - 20) * px,
+      (topY + 1.5) * px
+    ),
+    // Bottom white margin (below bubble grid & column separator, between BL & BR fiducials)
+    sampleRectStripLuminance(
+      grayData,
+      width,
+      height,
+      (fidHalf + 20) * px,
+      (bottomY - 1.5) * px,
+      (frameW - fidHalf - 20) * px,
+      (bottomY + 1.5) * px
+    ),
+    // Left white margin (strictly between TL/BL fiducials and Column 1)
+    sampleRectStripLuminance(
+      grayData,
+      width,
+      height,
+      (leftX - 1.2) * px,
+      SHEET_LAYOUT.firstRowYFrameMm * px,
+      (leftX + 1.2) * px,
+      SHEET_LAYOUT.columnSeparatorFrameMm.y2 * px
+    ),
+    // Right white margin (strictly between Column 0 and TR/BR fiducials)
+    sampleRectStripLuminance(
+      grayData,
+      width,
+      height,
+      (rightX - 1.2) * px,
+      SHEET_LAYOUT.firstRowYFrameMm * px,
+      (rightX + 1.2) * px,
+      SHEET_LAYOUT.columnSeparatorFrameMm.y2 * px
+    ),
+  ];
+
+  let validMarginStrips = 0;
+  const stripMedians: number[] = [];
+  for (const strip of marginStrips) {
+    stripMedians.push(strip.median);
+    if (
+      strip.median >= ALIGNMENT_SANITY_THRESHOLDS.minWhiteMarginLuminance &&
+      strip.darkFraction <= ALIGNMENT_SANITY_THRESHOLDS.maxMarginDarkFraction
+    ) {
+      validMarginStrips++;
+    }
+  }
+  stripMedians.sort((a, b) => a - b);
+  const medianMarginLuminance =
+    (stripMedians[1]! + stripMedians[2]!) / 2;
+
+  // Sample distributed expected bubble centers and verify printed #888888 circle rings
+  const checkRows = selectSanityCheckQuestionIndices(questionCount);
+  let checkedBubbles = 0;
+  let matchedBubbles = 0;
+
+  for (const qIdx of checkRows) {
+    for (const optIdx of OPTION_INDICES) {
+      const pt = getBubbleWarpPx(qIdx, optIdx);
+      const bgMean = sampleLocalBackgroundLuminance(grayData, width, height, pt.x, pt.y);
+      const hitFrac = measureBubbleRingHitFraction(grayData, width, height, pt.x, pt.y, bgMean);
+      checkedBubbles++;
+      if (hitFrac >= ALIGNMENT_SANITY_THRESHOLDS.minRingAngleHitFraction) {
+        matchedBubbles++;
+      }
+    }
+  }
+
+  const ringMatchRatio = checkedBubbles > 0 ? matchedBubbles / checkedBubbles : 0;
+
+  if (validMarginStrips < ALIGNMENT_SANITY_THRESHOLDS.minValidMarginStrips) {
+    return {
+      ok: false,
+      ringMatchRatio,
+      matchedBubbles,
+      checkedBubbles,
+      validMarginStrips,
+      medianMarginLuminance,
+      reason: 'margins_invalid',
+    };
+  }
+
+  if (ringMatchRatio < ALIGNMENT_SANITY_THRESHOLDS.minMatchedBubbleRatio) {
+    return {
+      ok: false,
+      ringMatchRatio,
+      matchedBubbles,
+      checkedBubbles,
+      validMarginStrips,
+      medianMarginLuminance,
+      reason: 'rings_misaligned',
+    };
+  }
+
+  return {
+    ok: true,
+    ringMatchRatio,
+    matchedBubbles,
+    checkedBubbles,
+    validMarginStrips,
+    medianMarginLuminance,
+  };
+}
+
+function sampleSingleBubble(
+  grayData: Uint8Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  optionIndex: OptionIndex
+): BubbleScore {
+  const r = SHEET_LAYOUT.bubbleRadiusWarpPx;
+  const rInner = r * SHEET_LAYOUT.innerSampleRatio;
+  const rInnerSq = rInner * rInner;
+
+  // 1. Sample local white-paper annulus around bubble to normalize uneven lighting/shadows
+  const bgMean = sampleLocalBackgroundLuminance(grayData, width, height, cx, cy);
 
   // 2. Sample strictly inside the pure #FFFFFF bubble interior (excluding #888888 border ring)
   const ix0 = Math.max(0, Math.floor(cx - rInner));
@@ -351,6 +629,18 @@ export function readSheetBubbles(
     cv.GaussianBlur(gray, blurred, new cv.Size(3, 3), 0);
 
     const grayBytes = blurred.data;
+    const alignmentSanity = verifyPostWarpAlignment(
+      grayBytes,
+      width,
+      height,
+      options.questionCount
+    );
+    if (!alignmentSanity.ok) {
+      throw new Error(
+        'זוהתה אי-התאמה ביישור הדף (דף מקופל, עקום או פינה לא מדויקת) — יש ליישר את הדף על שולחן ולסרוק שוב.'
+      );
+    }
+
     let versionDetection: VersionDetectionResult | undefined;
 
     if (options.versionCount && options.versionCount > 1) {
