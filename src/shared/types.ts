@@ -82,6 +82,8 @@ export interface RosterStudent {
 export interface ClassRoster {
   id: string;
   name: string;
+  /** Optional school year label (e.g. "תשפ״ז"), backward-compatible with older saved rosters */
+  schoolYear?: string;
   /** Structured student entries (legacy IndexedDB string[] entries are normalized transparently on read) */
   students: RosterStudent[];
   createdAt: number;
@@ -89,11 +91,13 @@ export interface ClassRoster {
 }
 
 /**
- * Local-only quiz document link metadata stored in IndexedDB keyed by quiz signature.
+ * Local-only quiz metadata (document links & linked class) stored in IndexedDB keyed by quiz signature.
  * Never encoded inside the QR code and never printed on the A4 sheet.
  */
 export interface QuizLocalMetadata {
   signature: string;
+  /** Optional linked ClassRoster ID (local-only, never encoded in QR) */
+  classId?: string;
   quizUrl?: string;
   quizUrls?: string[];
   updatedAt: number;
@@ -104,6 +108,8 @@ export interface QuizSession {
   signature: string;
   title: string;
   version: string;
+  /** Optional linked ClassRoster ID for the Class Quiz Archive */
+  classId?: string;
   /** Compact '0'-'3' answer key digits (for multi-version, equals answerKeys[0] for question count) */
   answerKey: string;
   /** Multi-version answer keys (present only for 2..4 version sessions, indexed 0..3 for א..ד) */
@@ -120,6 +126,25 @@ export interface QuizSession {
   questionAdjustments?: SessionQuestionAdjustments;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface GraderBackupData {
+  format: 'hebrew-omr-grader-backup';
+  version: 1;
+  exportedAt: number;
+  rosters: ClassRoster[];
+  sessions: QuizSession[];
+  scans: StoredScanRecord[];
+  quizMetadata: QuizLocalMetadata[];
+}
+
+export type BackupImportMode = 'merge' | 'replace';
+
+export interface ImportBackupSummary {
+  mode: BackupImportMode;
+  rostersCount: number;
+  sessionsCount: number;
+  scansCount: number;
 }
 
 export interface StoredScanRecord {

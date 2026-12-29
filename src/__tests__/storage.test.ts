@@ -505,4 +505,190 @@ describe('GraderStore (rosters, sessions, scans, duplicate guard)', () => {
     expect(danaReset.scorePercent).toBe(60);
     expect(danaReset.statuses[2]).toBe('blank');
   });
+
+  it('supports optional schoolYear on ClassRoster and links quizzes to a class archive without losing legacy quizzes on roster delete', async () => {
+    const store = createMemoryStore();
+
+    // Create class with optional schoolYear
+    const cls = await store.saveRoster({
+      name: 'ח׳2 — מתמטיקה',
+      schoolYear: ' תשפ״ז ',
+      students: [
+        { name: 'נועה ישראלי', studentId: '034567891' },
+        { name: 'יוסי כהן', studentId: '098765432' },
+      ],
+    });
+    expect(cls.schoolYear).toBe('תשפ״ז');
+
+    // Legacy roster without schoolYear remains 100% compatible
+    const legacyRoster = normalizeStoredRoster({
+      id: 'legacy-no-year',
+      name: 'ט׳1',
+      students: ['דנה לוי'],
+      createdAt: 100,
+      updatedAt: 200,
+    });
+    expect(legacyRoster.schoolYear).toBeUndefined();
+    expect(legacyRoster.students).toEqual([{ name: 'דנה לוי' }]);
+
+    // Link quiz via local metadata before scanning (as GeneratorView does)
+    const quizPayload = { t: 'בוחן אלגברה', v: '', k: '0123' };
+    const sig = computeQuizSignature(quizPayload);
+    await store.saveQuizLocalMetadata({
+      signature: sig,
+      classId: cls.id,
+      quizUrl: 'https://docs.google.com/document/d/1234567890abcdef/edit',
+    });
+
+    // Scanning hydrates both classId and quizUrl onto the QuizSession
+    const saved = await store.saveScan({
+      payload: { ...quizPayload, s: 'נועה ישראלי', id: '034567891' },
+      studentName: 'נועה ישראלי',
+      studentId: '034567891',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(saved.session.classId).toBe(cls.id);
+    expect(saved.session.quizUrl).toBe('https://docs.google.com/document/d/1234567890abcdef/edit');
+
+    // Unassigned / legacy quiz (no classId) stays accessible alongside linked quizzes
+    const unassignedPayload = { t: 'מבחן היסטוריה ישן', v: 'טור א', k: '3210' };
+    const unassigned = await store.saveScan({
+      payload: unassignedPayload,
+      studentName: 'דנה לוי',
+      fromQrStudent: false,
+      answers: [3, 2, 1, 0],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(unassigned.session.classId).toBeUndefined();
+
+    // Assign legacy quiz to class via updateSessionClass, preserving existing metadata
+    const linked = await store.updateSessionClass(unassigned.session.signature, cls.id);
+    expect(linked.classId).toBe(cls.id);
+
+    // Unlink explicitly
+    const unlinked = await store.updateSessionClass(unassigned.session.signature, null);
+    expect(unlinked.classId).toBeUndefined();
+
+    // Partial metadata update preserves quizUrl while keeping classId
+    await store.saveQuizLocalMetadata({ signature: sig, classId: cls.id });
+    const metaAfter = await store.getQuizLocalMetadata(sig);
+    expect(metaAfter?.classId).toBe(cls.id);
+    expect(metaAfter?.quizUrl).toBe('https://docs.google.com/document/d/1234567890abcdef/edit');
+
+    // Deleting a class roster unlinks sessions cleanly without deleting any quiz or grades
+    await store.deleteRoster(cls.id);
+    expect(await store.listRosters()).toHaveLength(0);
+    const sessionsAfterDelete = await store.listSessions();
+    expect(sessionsAfterDelete).toHaveLength(2);
+    expect(sessionsAfterDelete.every((s) => s.classId === undefined)).toBe(true);
+    expect(await store.listScansForSession(sig)).toHaveLength(1);
+  });
+
+  it('round-trips full local JSON backup (rosters, class links, grades, adjustments) across merge, replace, validation, and clearAllData', async () => {
+    const sourceStore = createMemoryStore();
+    const cls = await sourceStore.saveRoster({
+      name: 'י׳1 — פיזיקה',
+      schoolYear: 'תשפ״ז',
+      students: [
+        { name: 'נועה ישראלי', studentId: '001234567' },
+        { name: 'יוסי כהן', studentId: '098765432' },
+      ],
+    });
+
+    const payload = { t: 'מבחן מכניקה', v: '', k: '0123' };
+    const sig = computeQuizSignature(payload);
+    await sourceStore.saveQuizLocalMetadata({
+      signature: sig,
+      classId: cls.id,
+      quizUrl: 'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0j/view',
+    });
+    await sourceStore.saveScan({
+      payload: { ...payload, s: 'נועה ישראלי', id: '001234567' },
+      studentName: 'נועה ישראלי',
+      studentId: '001234567',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 0],
+      statuses: ['correct', 'correct', 'correct', 'wrong'],
+      correctCount: 3,
+      totalCount: 4,
+      scorePercent: 75,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    await sourceStore.updateSessionAdjustments(sig, {
+      0: { 3: { mode: 'dropped' } },
+    });
+
+    const backup = await sourceStore.exportBackup();
+    const serialized = JSON.stringify(backup);
+
+    // Import into a second device (targetStore) that already has its own unrelated roster
+    const targetStore = createMemoryStore();
+    await targetStore.saveRoster({
+      name: 'ז׳3 — אנגלית',
+      students: [{ name: 'דנה לוי' }],
+    });
+
+    // Merge mode keeps existing roster AND imports source roster + linked quiz + adjusted scan
+    const mergeSummary = await targetStore.importBackup(serialized, 'merge');
+    expect(mergeSummary).toEqual({
+      mode: 'merge',
+      rostersCount: 1,
+      sessionsCount: 1,
+      scansCount: 1,
+    });
+    expect(await targetStore.listRosters()).toHaveLength(2);
+    const mergedSessions = await targetStore.listSessions();
+    expect(mergedSessions).toHaveLength(1);
+    expect(mergedSessions[0]?.classId).toBe(cls.id);
+    expect(mergedSessions[0]?.averageScore).toBe(100); // Q4 dropped -> 3/3 = 100
+    expect(mergedSessions[0]?.questionAdjustments).toEqual({ 0: { 3: { mode: 'dropped' } } });
+    const mergedScans = await targetStore.listScansForSession(sig);
+    expect(mergedScans[0]?.studentId).toBe('001234567');
+
+    // Replace mode wipes pre-existing target data and restores exact backup contents
+    const replaceSummary = await targetStore.importBackup(serialized, 'replace');
+    expect(replaceSummary.mode).toBe('replace');
+    const replacedRosters = await targetStore.listRosters();
+    expect(replacedRosters).toHaveLength(1);
+    expect(replacedRosters[0]?.name).toBe('י׳1 — פיזיקה');
+    expect(replacedRosters[0]?.schoolYear).toBe('תשפ״ז');
+
+    // Malformed / invalid backups fail with clear errors and do not corrupt existing data
+    await expect(targetStore.importBackup('not valid json')).rejects.toThrow();
+    await expect(
+      targetStore.importBackup({ format: 'wrong', version: 1, rosters: [], sessions: [], scans: [] })
+    ).rejects.toThrow();
+    expect(await targetStore.listRosters()).toHaveLength(1);
+
+    // Unsafe URLs inside a hand-edited backup are stripped on import
+    const tampered = {
+      ...backup,
+      sessions: backup.sessions.map((s) => ({ ...s, quizUrl: 'javascript:alert(1)' })),
+      quizMetadata: backup.quizMetadata.map((m) => ({ ...m, quizUrl: 'javascript:alert(1)' })),
+    };
+    await targetStore.importBackup(tampered, 'replace');
+    const sanitizedSession = await targetStore.getSession(sig);
+    expect(sanitizedSession?.quizUrl).toBeUndefined();
+    const sanitizedMeta = await targetStore.getQuizLocalMetadata(sig);
+    expect(sanitizedMeta?.quizUrl).toBeUndefined();
+
+    // Clear all local data wipes every store cleanly
+    await targetStore.clearAllData();
+    expect(await targetStore.listRosters()).toHaveLength(0);
+    expect(await targetStore.listSessions()).toHaveLength(0);
+    expect(await targetStore.getQuizLocalMetadata(sig)).toBeNull();
+  });
 });

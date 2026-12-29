@@ -1733,12 +1733,12 @@ export function ScannerView({
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-6 sm:px-6">
-      {/* Persistent Batch Session Status Banner */}
+      {/* Persistent Active Quiz Status Banner */}
       {activeSessionSummary && activeSessionSummary.scanCount > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm">
           <div className="space-y-0.5">
             <div className="flex flex-wrap items-center gap-2 font-bold text-emerald-950">
-              <span>סשן כיתתי פעיל: {activeSessionSummary.title}</span>
+              <span>מבחן פעיל: {activeSessionSummary.title}</span>
               {activeSessionSummary.version && (
                 <span className="rounded-md bg-emerald-800 px-2 py-0.5 text-[11px] font-bold text-white">
                   {activeSessionSummary.version}
@@ -1750,7 +1750,6 @@ export function ScannerView({
               {activeSessionSummary.averageScore !== null
                 ? ` • ממוצע נוכחי: ${activeSessionSummary.averageScore}`
                 : ''}
-              {' • '}נשמר מקומית בדפדפן
             </div>
           </div>
 
@@ -1760,7 +1759,7 @@ export function ScannerView({
               onClick={() => onOpenClassResults(activeSessionSummary.signature)}
               className="rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white shadow-2xs transition hover:bg-emerald-800"
             >
-              תוצאות כיתה וייצוא
+              לציונים וייצוא
             </button>
           )}
         </div>
@@ -1812,7 +1811,7 @@ export function ScannerView({
                 }}
                 className="rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-2xs transition hover:bg-emerald-700 sm:text-sm"
               >
-                צפה בתוצאות הכיתה וייצוא
+                צפה בציונים וייצוא
               </button>
             )}
             <button
@@ -1863,7 +1862,7 @@ export function ScannerView({
       <section className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-lg font-extrabold text-slate-900">סריקה ובדיקת דפי תשובות</h2>
+            <h2 className="text-lg font-extrabold text-slate-900">סריקת דפי תשובות</h2>
             <p className="mt-0.5 text-sm text-slate-500">
               עיבוד מקומי בדפדפן — התמונות לעולם לא נשלחות לשרת.
             </p>
@@ -1968,7 +1967,7 @@ export function ScannerView({
             <span className="text-xs text-white/90">
               {scanMode === 'batch'
                 ? 'שמירה אוטומטית לדפים תקינים • סרוק את כל הערימה ברצף'
-                : 'זיהוי אוטומטי של 4 פינות + QR וצילום מהיר'}
+                : 'זיהוי אוטומטי של הדף וצילום מהיר'}
             </span>
           </button>
 
@@ -2032,7 +2031,7 @@ export function ScannerView({
         {isProcessing && !batchUploadProgress && (
           <div className="flex items-center justify-center gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3.5 text-sm font-bold text-blue-900">
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-700 border-t-transparent" />
-            <span>מזהה 4 פינות, מיישר פרספקטיבה, מפענח QR ובודק סימונים...</span>
+            <span>סורק ובודק תשובות...</span>
           </div>
         )}
 

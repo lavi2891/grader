@@ -1,21 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ClassesView } from './classes/ClassesView';
+import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
 import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
 import { getGraderStore } from './storage/db';
 
-type AppTab = 'generate' | 'scan' | 'results';
+type AppTab = 'classes' | 'generate' | 'scan' | 'results';
+type AppView = 'home' | AppTab;
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('generate');
+  const [activeView, setActiveView] = useState<AppView>('home');
   const [activeSessionSignature, setActiveSessionSignature] = useState<string | null>(null);
   const [totalSavedScans, setTotalSavedScans] = useState(0);
+  const [savedClassesCount, setSavedClassesCount] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [dataVersion, setDataVersion] = useState(0);
+  const [preselectedClassForGenerator, setPreselectedClassForGenerator] = useState<string | null>(
+    null
+  );
 
   const refreshSavedCount = useCallback(async () => {
     try {
-      const sessions = await getGraderStore().listSessions();
+      const store = getGraderStore();
+      const [sessions, rosters] = await Promise.all([store.listSessions(), store.listRosters()]);
       const total = sessions.reduce((sum, s) => sum + s.scanCount, 0);
       setTotalSavedScans(total);
+      setSavedClassesCount(rosters.length);
       if (sessions.length > 0) {
         setActiveSessionSignature((prev) =>
           prev && sessions.some((s) => s.signature === prev) ? prev : sessions[0]!.signature
@@ -30,7 +41,7 @@ export function App() {
 
   useEffect(() => {
     void refreshSavedCount();
-  }, [refreshSavedCount]);
+  }, [refreshSavedCount, dataVersion]);
 
   function handleSessionUpdated(signature: string) {
     setActiveSessionSignature(signature);
@@ -39,89 +50,367 @@ export function App() {
 
   function handleOpenClassResults(signature: string) {
     setActiveSessionSignature(signature);
-    setActiveTab('results');
+    setActiveView('results');
     void refreshSavedCount();
   }
+
+  function handleCreateQuizForClass(rosterId: string) {
+    setPreselectedClassForGenerator(rosterId);
+    setActiveView('generate');
+  }
+
+  function handleDataChangedFromSettings() {
+    setDataVersion((v) => v + 1);
+    void refreshSavedCount();
+  }
+
+  const isHome = activeView === 'home';
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="no-print sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900 text-sm font-black text-white">
-              OMR
+          <button
+            type="button"
+            onClick={() => setActiveView('home')}
+            title={isHome ? undefined : 'חזרה למסך הבית'}
+            aria-label={isHome ? 'בודק מבחנים אמריקאיים' : 'חזרה למסך הבית'}
+            className="flex items-center gap-3 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            <div
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white"
+              aria-hidden="true"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-5 w-5"
+              >
+                <path d="M9 11l3 3L22 4" />
+                <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+              </svg>
             </div>
             <div>
               <h1 className="text-base font-bold text-slate-900 sm:text-lg">
                 בודק מבחנים אמריקאיים
               </h1>
               <p className="text-xs text-slate-500">
-                100% מקומי בדפדפן • ללא שרת • OMR קלאסי (א׳–ד׳)
+                100% מקומי בדפדפן • ללא שרת • שאלות א׳–ד׳
               </p>
             </div>
-          </div>
+          </button>
 
-          <nav className="flex flex-wrap rounded-xl bg-slate-100 p-1" aria-label="ניווט ראשי">
+          <div className="flex flex-wrap items-center gap-2">
+            {!isHome && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('home')}
+                  aria-label="מסך הבית"
+                  title="מסך הבית"
+                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-5 w-5"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 10.5 12 3l9 7.5" />
+                    <path d="M5 9.5V20a1 1 0 0 0 1 1h4.5v-6h3v6H18a1 1 0 0 0 1-1V9.5" />
+                  </svg>
+                </button>
+
+                <nav
+                  className="flex flex-wrap rounded-xl bg-slate-100 p-1"
+                  aria-label="ניווט ראשי"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('classes')}
+                    className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                      activeView === 'classes'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    כיתות
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('generate')}
+                    className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                      activeView === 'generate'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    בניית מחוון
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('scan')}
+                    className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                      activeView === 'scan'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    סריקה
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('results')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                      activeView === 'results'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>ציונים</span>
+                    {totalSavedScans > 0 && (
+                      <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[11px] leading-none font-extrabold text-white">
+                        {totalSavedScans}
+                      </span>
+                    )}
+                  </button>
+                </nav>
+              </>
+            )}
+
             <button
               type="button"
-              onClick={() => setActiveTab('generate')}
-              className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
-                activeTab === 'generate'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              onClick={() => setSettingsOpen(true)}
+              aria-label="הגדרות וגיבוי"
+              title="הגדרות וגיבוי מקומי"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
-              יצירת דף תשובות
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-5 w-5"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('scan')}
-              className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
-                activeTab === 'scan'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              סריקה ובדיקה
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('results')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
-                activeTab === 'results'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <span>תוצאות כיתה</span>
-              {totalSavedScans > 0 && (
-                <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[11px] leading-none font-extrabold text-white">
-                  {totalSavedScans}
-                </span>
-              )}
-            </button>
-          </nav>
+          </div>
         </div>
       </header>
 
       <main>
-        {activeTab === 'generate' && <GeneratorView />}
-        {activeTab === 'scan' && (
+        {isHome && (
+          <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
+            <div className="mb-6 text-center sm:mb-8">
+              <h2 className="text-xl font-extrabold text-slate-900 sm:text-2xl">
+                מה נרצה לעשות היום?
+              </h2>
+              <p className="mt-1 text-sm text-slate-500">
+                בחר פעולה כדי להתחיל — כל הנתונים נשמרים מקומית במכשיר שלך.
+              </p>
+            </div>
+
+            <div
+              role="navigation"
+              aria-label="תפריט ראשי"
+              className="grid grid-cols-2 gap-3.5 sm:gap-5"
+            >
+              {/* 1. Classes */}
+              <button
+                type="button"
+                onClick={() => setActiveView('classes')}
+                className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-blue-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
+              >
+                {savedClassesCount > 0 && (
+                  <span className="absolute top-3 left-3 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-700">
+                    {savedClassesCount}
+                  </span>
+                )}
+                <div
+                  className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-700 transition group-hover:bg-blue-100 sm:h-16 sm:w-16"
+                  aria-hidden="true"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-7 w-7 sm:h-8 sm:w-8"
+                  >
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                    <circle cx="9" cy="7" r="4" />
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                  </svg>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-base font-extrabold text-slate-900 sm:text-lg">כיתות</div>
+                  <p className="text-xs leading-snug text-slate-500 sm:text-sm">
+                    ניהול רשימות תלמידים וארכיון בחנים
+                  </p>
+                </div>
+              </button>
+
+              {/* 2. Generator */}
+              <button
+                type="button"
+                onClick={() => setActiveView('generate')}
+                className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-indigo-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
+              >
+                <div
+                  className="flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-700 transition group-hover:bg-indigo-100 sm:h-16 sm:w-16"
+                  aria-hidden="true"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-7 w-7 sm:h-8 sm:w-8"
+                  >
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="9" y1="13" x2="15" y2="13" />
+                    <line x1="9" y1="17" x2="13" y2="17" />
+                  </svg>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-base font-extrabold text-slate-900 sm:text-lg">
+                    בניית מחוון
+                  </div>
+                  <p className="text-xs leading-snug text-slate-500 sm:text-sm">
+                    יצירת דף תשובות והדפסה
+                  </p>
+                </div>
+              </button>
+
+              {/* 3. Scanner */}
+              <button
+                type="button"
+                onClick={() => setActiveView('scan')}
+                className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-emerald-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
+              >
+                <div
+                  className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700 transition group-hover:bg-emerald-100 sm:h-16 sm:w-16"
+                  aria-hidden="true"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-7 w-7 sm:h-8 sm:w-8"
+                  >
+                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                    <circle cx="12" cy="13" r="4" />
+                  </svg>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-base font-extrabold text-slate-900 sm:text-lg">סריקה</div>
+                  <p className="text-xs leading-snug text-slate-500 sm:text-sm">
+                    בדיקה במצלמה (בודד או אצווה)
+                  </p>
+                </div>
+              </button>
+
+              {/* 4. Grades */}
+              <button
+                type="button"
+                onClick={() => setActiveView('results')}
+                className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-amber-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
+              >
+                {totalSavedScans > 0 && (
+                  <span className="absolute top-3 left-3 rounded-full bg-emerald-600 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                    {totalSavedScans}
+                  </span>
+                )}
+                <div
+                  className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-700 transition group-hover:bg-amber-100 sm:h-16 sm:w-16"
+                  aria-hidden="true"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-7 w-7 sm:h-8 sm:w-8"
+                  >
+                    <line x1="18" y1="20" x2="18" y2="10" />
+                    <line x1="12" y1="20" x2="12" y2="4" />
+                    <line x1="6" y1="20" x2="6" y2="14" />
+                  </svg>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-base font-extrabold text-slate-900 sm:text-lg">ציונים</div>
+                  <p className="text-xs leading-snug text-slate-500 sm:text-sm">
+                    צפייה בתוצאות וייצוא למשו״ב
+                  </p>
+                </div>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeView === 'classes' && (
+          <ClassesView
+            dataVersion={dataVersion}
+            onOpenQuizResults={handleOpenClassResults}
+            onCreateQuizForClass={handleCreateQuizForClass}
+            onDataChanged={() => void refreshSavedCount()}
+          />
+        )}
+        {activeView === 'generate' && (
+          <GeneratorView
+            initialClassId={preselectedClassForGenerator}
+            onClearInitialClass={() => setPreselectedClassForGenerator(null)}
+            onGoToClasses={() => setActiveView('classes')}
+            dataVersion={dataVersion}
+          />
+        )}
+        {activeView === 'scan' && (
           <ScannerView
             activeSessionSignature={activeSessionSignature}
             onSessionUpdated={handleSessionUpdated}
             onOpenClassResults={handleOpenClassResults}
           />
         )}
-        {activeTab === 'results' && (
+        {activeView === 'results' && (
           <ClassResultsView
             selectedSessionSignature={activeSessionSignature}
             onSelectSession={setActiveSessionSignature}
-            onGoToScanner={() => setActiveTab('scan')}
+            onGoToScanner={() => setActiveView('scan')}
             onSessionsChanged={() => void refreshSavedCount()}
+            dataVersion={dataVersion}
           />
         )}
       </main>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onDataChanged={handleDataChangedFromSettings}
+      />
     </div>
   );
 }
