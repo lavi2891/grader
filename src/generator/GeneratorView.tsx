@@ -26,12 +26,21 @@ import {
   roundPoints,
 } from '../shared/scoring';
 import { SHEET_LAYOUT } from '../shared/sheetLayout';
-import { HEBREW_OPTIONS, type OptionIndex } from '../shared/types';
+import { HEBREW_OPTIONS, type ClassRoster, type OptionIndex } from '../shared/types';
 import { getGraderStore } from '../storage/db';
 import { computeQuizSignature } from '../storage/signature';
 import { PrintableSheet } from './PrintableSheet';
 import { buildQrSvgData, type QrSvgData } from './qrSvg';
 import { RosterManager, type RosterSelection } from './RosterManager';
+
+export interface GeneratorViewProps {
+  /** Optional class ID preselected when navigating from the Classes tab */
+  initialClassId?: string | null;
+  onClearInitialClass?: () => void;
+  onGoToClasses?: () => void;
+  /** Incremented when local storage is imported/cleared from Settings */
+  dataVersion?: number;
+}
 
 type PrintMode = 'single' | 'named_class';
 type VersionCount = 1 | 2 | 3 | 4;
@@ -71,11 +80,24 @@ function buildShiftedAnswers(base: readonly OptionIndex[], shift: number): Optio
   return base.map((ans) => ((ans + shift) % 4) as OptionIndex);
 }
 
-export function GeneratorView() {
-  const [printMode, setPrintMode] = useState<PrintMode>('single');
-  const [title, setTitle] = useState('מבחן במתמטיקה — כיתה ח׳');
+export function GeneratorView({
+  initialClassId = null,
+  onClearInitialClass,
+  onGoToClasses,
+  dataVersion = 0,
+}: GeneratorViewProps = {}) {
+  const [printMode, setPrintMode] = useState<PrintMode>(
+    initialClassId ? 'named_class' : 'single'
+  );
+  const [title, setTitle] = useState('');
+  const [titleTouched, setTitleTouched] = useState(false);
   const [versionCount, setVersionCount] = useState<VersionCount>(1);
   const [activeVersionTab, setActiveVersionTab] = useState<OptionIndex>(0);
+
+  // Saved classes for optional class-to-quiz linking in single-sheet mode
+  const [savedClasses, setSavedClasses] = useState<ClassRoster[]>([]);
+  const [singleModeClassId, setSingleModeClassId] = useState<string>('');
+  const [preselectedRosterId, setPreselectedRosterId] = useState<string | null>(initialClassId);
 
   // 4-slot per-version answer drafts initialized unselected (null) — NEVER auto-filled with 'א'
   const [versionAnswers, setVersionAnswers] = useState<
@@ -102,7 +124,7 @@ export function GeneratorView() {
     '',
   ]);
 
-  // Pre-print missing-answer validation alert & auto-scroll/focus target
+  // Pre-print validation alert & auto-scroll/focus target
   const [showMissingAlert, setShowMissingAlert] = useState(false);
   const [pendingFocusTarget, setPendingFocusTarget] = useState<PendingFocusTarget | null>(null);
   const [questionCountDraft, setQuestionCountDraft] = useState(String(DEFAULT_QUESTION_COUNT));
@@ -124,7 +146,8 @@ export function GeneratorView() {
   );
   const hasUserEditedWeightsRef = useRef(false);
 
-  // Refs for scrolling to and focusing the first missing question row
+  // Refs for scrolling to and focusing fields / first missing question row
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const questionRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const firstOptionBtnRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const pasteFlagRef = useRef(false);
@@ -139,10 +162,40 @@ export function GeneratorView() {
   const [isEncodingBatch, setIsEncodingBatch] = useState(false);
   const [previewStudentIndex, setPreviewStudentIndex] = useState(0);
 
+  // Load saved classes for single-mode optional linking
+  useEffect(() => {
+    let cancelled = false;
+    getGraderStore()
+      .listRosters()
+      .then((list) => {
+        if (!cancelled) {
+          setSavedClasses(list);
+          setSingleModeClassId((prev) => (prev && list.some((r) => r.id === prev) ? prev : ''));
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dataVersion]);
+
+  // Honor class preselection when navigating from the Classes tab
+  useEffect(() => {
+    if (!initialClassId) return;
+    setPreselectedRosterId(initialClassId);
+    setPrintMode('named_class');
+    onClearInitialClass?.();
+  }, [initialClassId, onClearInitialClass]);
+
   const isMultiVersion = versionCount > 1;
   const effectiveTab: OptionIndex = isMultiVersion
     ? (Math.min(activeVersionTab, versionCount - 1) as OptionIndex)
     : 0;
+
+  const activeLinkedClassId =
+    printMode === 'named_class' ? rosterSelection.rosterId : singleModeClassId || undefined;
 
   const handleRosterChange = useCallback((selection: RosterSelection) => {
     setRosterSelection(selection);
@@ -367,11 +420,11 @@ export function GeneratorView() {
       : undefined;
   }, [customScoringEnabled, customScoringStats.bonusIndices]);
 
-  // Persist optional quiz document link(s) strictly as local app metadata (never encoded in QR or printed)
+  // Persist optional quiz document link(s) & linked class strictly as local app metadata (never encoded in QR or printed)
   const persistLocalQuizLinks = useCallback(() => {
     if (!isFormValid || !activeCompactKeys) return;
     const hasAnyUrl = activeTrimmedUrls.some(Boolean);
-    if (!hasAnyUrl) return;
+    if (!hasAnyUrl && !activeLinkedClassId) return;
 
     const expectedLen = activeCompactKeys[0]!.length;
     const weightsForSig =
@@ -399,8 +452,16 @@ export function GeneratorView() {
     void getGraderStore()
       .saveQuizLocalMetadata(
         isMultiVersion
-          ? { signature, quizUrls: activeTrimmedUrls }
-          : { signature, quizUrl: activeTrimmedUrls[0] || undefined }
+          ? {
+              signature,
+              ...(activeLinkedClassId ? { classId: activeLinkedClassId } : {}),
+              ...(hasAnyUrl ? { quizUrls: activeTrimmedUrls } : {}),
+            }
+          : {
+              signature,
+              ...(activeLinkedClassId ? { classId: activeLinkedClassId } : {}),
+              ...(hasAnyUrl ? { quizUrl: activeTrimmedUrls[0] || undefined } : {}),
+            }
       )
       .catch(() => {
         // Non-fatal; printing still succeeds offline
@@ -409,6 +470,7 @@ export function GeneratorView() {
     isFormValid,
     activeCompactKeys,
     activeTrimmedUrls,
+    activeLinkedClassId,
     isMultiVersion,
     title,
     qrCustomWeights,
@@ -416,12 +478,13 @@ export function GeneratorView() {
   ]);
 
   useEffect(() => {
-    if (!isFormValid || !activeCompactKeys || !activeTrimmedUrls.some(Boolean)) return;
+    if (!isFormValid || !activeCompactKeys) return;
+    if (!activeTrimmedUrls.some(Boolean) && !activeLinkedClassId) return;
     const timer = setTimeout(() => {
       persistLocalQuizLinks();
     }, 250);
     return () => clearTimeout(timer);
-  }, [isFormValid, activeCompactKeys, activeTrimmedUrls, persistLocalQuizLinks]);
+  }, [isFormValid, activeCompactKeys, activeTrimmedUrls, activeLinkedClassId, persistLocalQuizLinks]);
 
   // Encode single-sheet QR (instant, only when all answers are complete & valid — never encodes URLs)
   useEffect(() => {
@@ -612,10 +675,10 @@ export function GeneratorView() {
         !isEncodingBatch &&
         batchSheets.length === rosterSelection.students.length;
 
-  // Keep Print / Download SVG clickable when missing answers are the blocker so clicking alerts + scrolls to first missing question
+  // Keep Print clickable when missing title or answers are the blocker so clicking alerts + scrolls to the missing field
   const canClickPrintOrValidate =
     canPrint ||
-    (hasAnyMissingAnswers &&
+    ((hasAnyMissingAnswers || !isTitleValid) &&
       !isEncodingBatch &&
       (printMode === 'single' || rosterSelection.students.length > 0));
 
@@ -803,6 +866,13 @@ export function GeneratorView() {
   }
 
   function validateMissingAnswersBeforeAction(): boolean {
+    if (!isTitleValid) {
+      setTitleTouched(true);
+      titleInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      titleInputRef.current?.focus({ preventScroll: true });
+      return false;
+    }
+
     if (!hasAnyMissingAnswers) return true;
 
     // Prefer the active tab if it has missing answers; otherwise jump to the first incomplete version tab
@@ -1079,9 +1149,9 @@ export function GeneratorView() {
           {/* Teacher Configuration Form (Right column in RTL) */}
           <section className="space-y-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 lg:col-span-5">
             <div>
-              <h2 className="text-lg font-bold text-slate-900">הגדרת דף תשובות (A4)</h2>
+              <h2 className="text-lg font-bold text-slate-900">בניית מחוון ודף תשובות (A4)</h2>
               <p className="mt-1 text-sm text-slate-500">
-                כל נתוני המבחן ומפתח התשובות מוצפנים בתוך קוד ה-QR שעל הדף — ללא שמירה בשרת.
+                מפתח התשובות מוצפן בתוך הקוד שעל הדף — ללא צורך בשרת או בהרשמה.
               </p>
             </div>
 
@@ -1119,8 +1189,41 @@ export function GeneratorView() {
               </button>
             </div>
 
-            {/* Named Class Roster Manager (shown only in named batch mode) */}
-            {printMode === 'named_class' && <RosterManager onChange={handleRosterChange} />}
+            {/* Named Class Quick Selector (shown in named batch mode) */}
+            {printMode === 'named_class' && (
+              <RosterManager
+                onChange={handleRosterChange}
+                initialRosterId={preselectedRosterId}
+                onManageClasses={onGoToClasses}
+                dataVersion={dataVersion}
+              />
+            )}
+
+            {/* Optional Class Archive link selector in Single Sheet mode (only when saved classes exist) */}
+            {printMode === 'single' && savedClasses.length > 0 && (
+              <div>
+                <label
+                  htmlFor="single-mode-class-select"
+                  className="block text-sm font-semibold text-slate-800"
+                >
+                  שיוך לכיתה <span className="font-normal text-slate-400">(אופציונלי)</span>
+                </label>
+                <select
+                  id="single-mode-class-select"
+                  value={singleModeClassId}
+                  onChange={(e) => setSingleModeClassId(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                >
+                  <option value="">ללא שיוך לכיתה</option>
+                  {savedClasses.map((cls) => (
+                    <option key={cls.id} value={cls.id}>
+                      {cls.name}
+                      {cls.schoolYear ? ` (${cls.schoolYear})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Quiz Title */}
             <div>
@@ -1128,15 +1231,21 @@ export function GeneratorView() {
                 שם המבחן <span className="text-red-500">*</span>
               </label>
               <input
+                ref={titleInputRef}
                 id="quiz-title"
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder='לדוגמה: מבחן במתמטיקה — כיתה ח׳'
+                onBlur={() => setTitleTouched(true)}
+                placeholder="לדוגמה: מבחן במתמטיקה — פרק 3"
                 maxLength={80}
-                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                className={`mt-1.5 w-full rounded-xl border bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition focus:ring-2 focus:outline-none ${
+                  !isTitleValid && titleTouched
+                    ? 'border-red-400 focus:border-red-500 focus:ring-red-500/20'
+                    : 'border-slate-300 focus:border-blue-600 focus:ring-blue-600/20'
+                }`}
               />
-              {!isTitleValid && (
+              {!isTitleValid && titleTouched && (
                 <p className="mt-1 text-xs font-medium text-red-600">יש להזין שם למבחן.</p>
               )}
             </div>
@@ -1568,46 +1677,30 @@ export function GeneratorView() {
               </p>
             )}
 
-            {/* QR pending notice while answers are incomplete */}
-            {!qrMetrics && hasAnyMissingAnswers && !qrError && (
+            {/* Pending notice while title or answers are incomplete */}
+            {!qrMetrics && (hasAnyMissingAnswers || !isTitleValid) && !qrError && (
               <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs font-medium text-amber-900">
-                קוד ה-QR ייווצר אוטומטית לאחר השלמת כל התשובות במפתח.
+                {!isTitleValid
+                  ? 'הזן שם למבחן והשלם את כל התשובות כדי ליצור את הדף להדפסה.'
+                  : 'הדף יהיה מוכן להדפסה מיד לאחר השלמת כל התשובות במפתח.'}
               </div>
             )}
 
-            {/* QR density diagnostics & warning */}
-            {qrMetrics && (
-              <div
-                className={`rounded-xl border px-3.5 py-2.5 text-xs ${
-                  qrMetrics.version > 10
-                    ? 'border-amber-300 bg-amber-50 text-amber-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-600'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold">
-                    צפיפות QR{printMode === 'named_class' ? ' (מקסימלית בכיתה)' : ''}: גרסה{' '}
-                    {qrMetrics.version} ({qrMetrics.matrixModules}×{qrMetrics.matrixModules} יחידות)
-                  </span>
-                  <span>
-                    {qrMetrics.moduleSizeMm.toFixed(2)} מ״מ ליחידה • תיקון שגיאות M
-                  </span>
-                </div>
-                {qrMetrics.version > 10 && (
-                  <p className="mt-1 font-medium">
-                    מספר הטורים, הניקוד המותאם או אורך השמות מעלים את צפיפות ה-QR. מומלץ לקצר כותרת ארוכה כדי לשפר את קלות הסריקה בטלפון.
-                  </p>
-                )}
+            {/* Plain-Hebrew high-density warning (only shown if QR gets unusually dense) */}
+            {qrMetrics && qrMetrics.version > 10 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                מספר הטורים, הניקוד המותאם או אורך השמות מגדילים את צפיפות הקוד. מומלץ לקצר כותרת
+                ארוכה כדי לשפר את מהירות הסריקה בטלפון.
               </div>
             )}
 
-            {/* Action buttons */}
-            <div className="flex flex-wrap gap-3 pt-1">
+            {/* Primary Print Action */}
+            <div className="space-y-2.5 pt-1">
               <button
                 type="button"
                 onClick={handlePrint}
                 disabled={!canClickPrintOrValidate}
-                className="flex-1 rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+                className="w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
                 {printMode === 'single'
                   ? 'הדפסת דף תשובות (A4)'
@@ -1615,28 +1708,40 @@ export function GeneratorView() {
                     ? `מכין ${rosterSelection.students.length} דפים שמיים...`
                     : rosterSelection.students.length > 0
                       ? `הדפסת ${rosterSelection.students.length} דפים שמיים (A4)`
-                      : 'הזן שמות תלמידים להדפסה'}
+                      : 'בחר כיתה או הזן שמות להדפסה'}
               </button>
-              <button
-                type="button"
-                onClick={handleDownloadSvg}
-                disabled={!canClickPrintOrValidate}
-                className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {printMode === 'named_class' ? 'הורדת SVG נוכחי' : 'הורדת SVG'}
-              </button>
+
+              {/* Advanced options & technical diagnostics hidden behind a collapsible toggle */}
+              <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-xs text-slate-600">
+                <summary className="cursor-pointer font-semibold text-slate-600 select-none hover:text-slate-900">
+                  אפשרויות מתקדמות
+                </summary>
+                <div className="mt-2.5 space-y-2.5 border-t border-slate-200/80 pt-2.5">
+                  <button
+                    type="button"
+                    onClick={handleDownloadSvg}
+                    disabled={!canClickPrintOrValidate}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {printMode === 'named_class' ? 'הורדת קובץ דף נוכחי' : 'הורדת קובץ להדפסה'}
+                  </button>
+
+                  {qrMetrics && (
+                    <div className="text-[11px] text-slate-500">
+                      צפיפות קוד{printMode === 'named_class' ? ' (מקסימלית בכיתה)' : ''}: גרסה{' '}
+                      {qrMetrics.version} ({qrMetrics.matrixModules}×{qrMetrics.matrixModules}) •{' '}
+                      {qrMetrics.moduleSizeMm.toFixed(2)} מ״מ ליחידה
+                    </div>
+                  )}
+                </div>
+              </details>
             </div>
           </section>
 
           {/* Live A4 Sheet Preview (Left column in RTL) */}
           <section className="lg:col-span-7">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-slate-700">
-                תצוגה מקדימה להדפסה (A4 — 210×297 מ״מ)
-              </h2>
-              <span className="text-xs text-slate-500">
-                עיגולים ריקים לבנים לחלוטין • אותיות בכותרת העמודה בלבד
-              </span>
+              <h2 className="text-sm font-bold text-slate-700">תצוגה מקדימה להדפסה (A4)</h2>
             </div>
 
             {/* Student preview pager in named class mode */}

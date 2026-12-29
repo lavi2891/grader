@@ -7,7 +7,10 @@ import {
 } from '../shared/qrCodec';
 import { areAllWeightsOne, pruneSessionAdjustments } from '../shared/scoring';
 import type {
+  BackupImportMode,
   ClassRoster,
+  GraderBackupData,
+  ImportBackupSummary,
   OptionIndex,
   QrPayload,
   QuestionAdjustment,
@@ -18,6 +21,7 @@ import type {
   SessionQuestionAdjustments,
   StoredScanRecord,
 } from '../shared/types';
+import { BACKUP_FORMAT, BACKUP_VERSION, parseAndValidateBackup } from './backup';
 import {
   computeQuizSignature,
   getSessionKeyForVersion,
@@ -43,12 +47,16 @@ export interface SessionSummary extends QuizSession {
 export interface SaveRosterInput {
   id?: string;
   name: string;
+  /** Optional school year label (e.g. "תשפ״ז") */
+  schoolYear?: string;
   /** Accepts structured RosterStudent entries or legacy string[] for backward compatibility */
   students: readonly (RosterStudent | string)[];
 }
 
 export interface SaveQuizLocalMetadataInput {
   signature: string;
+  /** Optional linked class roster ID; pass null or '' to unlink, undefined to preserve existing */
+  classId?: string | null;
   quizUrl?: string;
   quizUrls?: string[];
 }
@@ -107,8 +115,13 @@ export interface GraderStore {
     signature: string,
     adjustments: SessionQuestionAdjustments | undefined
   ): Promise<{ session: QuizSession; records: StoredScanRecord[] }>;
+  updateSessionClass(signature: string, classId: string | null): Promise<QuizSession>;
   deleteScanRecord(id: string): Promise<void>;
   deleteSession(signature: string): Promise<void>;
+
+  exportBackup(): Promise<GraderBackupData>;
+  importBackup(raw: unknown, mode?: BackupImportMode): Promise<ImportBackupSummary>;
+  clearAllData(): Promise<void>;
 }
 
 function generateId(): string {
@@ -122,16 +135,24 @@ function cloneRosterStudents(students: readonly RosterStudent[]): RosterStudent[
   return students.map((s) => (s.studentId ? { name: s.name, studentId: s.studentId } : { name: s.name }));
 }
 
+function normalizeSchoolYear(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().slice(0, 24).trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Normalizes a ClassRoster read from IndexedDB, transparently upgrading legacy `string[]`
  * student lists to structured `RosterStudent[]` without losing data.
  */
 export function normalizeStoredRoster(
-  raw: Omit<ClassRoster, 'students'> & { students: unknown }
+  raw: Omit<ClassRoster, 'students'> & { students: unknown; schoolYear?: unknown }
 ): ClassRoster {
+  const schoolYear = normalizeSchoolYear(raw.schoolYear);
   return {
     id: raw.id,
     name: raw.name,
+    ...(schoolYear ? { schoolYear } : {}),
     students: normalizeRosterStudents(raw.students),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
@@ -210,6 +231,7 @@ function buildSessionFromPayload(
   const questionWeights = payloadWeights ?? existingSession?.questionWeights;
   const bonusQuestions = payloadBonus ?? existingSession?.bonusQuestions;
   const questionAdjustments = existingSession?.questionAdjustments;
+  const resolvedClassId = existingSession?.classId ?? localMeta?.classId;
 
   if (isMultiVersionPayload(payload)) {
     const answerKeys = payload.ks!.map((k) => k.trim());
@@ -221,6 +243,7 @@ function buildSessionFromPayload(
       signature,
       title: payload.t.trim(),
       version: getMultiVersionSummaryLabel(answerKeys.length),
+      ...(resolvedClassId ? { classId: resolvedClassId } : {}),
       answerKey: answerKeys[0]!,
       answerKeys,
       ...(resolvedUrls ? { quizUrls: resolvedUrls } : {}),
@@ -242,6 +265,7 @@ function buildSessionFromPayload(
     signature,
     title: payload.t.trim(),
     version: (payload.v ?? '').trim(),
+    ...(resolvedClassId ? { classId: resolvedClassId } : {}),
     answerKey: (payload.k ?? '').trim(),
     ...(resolvedUrl ? { quizUrl: resolvedUrl } : {}),
     ...(questionWeights ? { questionWeights } : {}),
@@ -396,12 +420,31 @@ function applyScanRecordPatch(
 
 function buildSanitizedQuizLocalMetadata(
   input: SaveQuizLocalMetadataInput,
+  existingMeta: QuizLocalMetadata | undefined,
   now: number
 ): QuizLocalMetadata {
-  const safeUrl = input.quizUrl ? (sanitizeExternalUrl(input.quizUrl) ?? undefined) : undefined;
-  const safeUrls = sanitizeQuizUrlsArray(input.quizUrls);
+  const safeUrl =
+    input.quizUrl !== undefined
+      ? input.quizUrl.trim()
+        ? (sanitizeExternalUrl(input.quizUrl) ?? undefined)
+        : undefined
+      : existingMeta?.quizUrl;
+  const safeUrls =
+    input.quizUrls !== undefined
+      ? sanitizeQuizUrlsArray(input.quizUrls)
+      : existingMeta?.quizUrls
+        ? [...existingMeta.quizUrls]
+        : undefined;
+  const resolvedClassId =
+    input.classId === undefined
+      ? existingMeta?.classId
+      : input.classId === null
+        ? undefined
+        : input.classId.trim() || undefined;
+
   return {
     signature: input.signature,
+    ...(resolvedClassId ? { classId: resolvedClassId } : {}),
     ...(safeUrl ? { quizUrl: safeUrl } : {}),
     ...(safeUrls ? { quizUrls: safeUrls } : {}),
     updatedAt: now,
@@ -538,13 +581,19 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       const now = Date.now();
       const existing = input.id
         ? ((await idbRequest(store.get(input.id))) as
-            | (Omit<ClassRoster, 'students'> & { students: unknown })
+            | (Omit<ClassRoster, 'students'> & { students: unknown; schoolYear?: unknown })
             | undefined)
         : undefined;
+
+      const resolvedSchoolYear =
+        input.schoolYear !== undefined
+          ? normalizeSchoolYear(input.schoolYear)
+          : normalizeSchoolYear(existing?.schoolYear);
 
       const roster: ClassRoster = {
         id: existing?.id ?? input.id ?? generateId(),
         name,
+        ...(resolvedSchoolYear ? { schoolYear: resolvedSchoolYear } : {}),
         students,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -557,8 +606,32 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
 
     async deleteRoster(id: string): Promise<void> {
       const db = await getDb();
-      const tx = db.transaction(STORE_ROSTERS, 'readwrite');
+      const tx = db.transaction([STORE_ROSTERS, STORE_SESSIONS, STORE_QUIZ_META], 'readwrite');
       tx.objectStore(STORE_ROSTERS).delete(id);
+
+      // Keep all quizzes & grades intact; simply unlink deleted classId so quizzes become unassigned
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const metaStore = tx.objectStore(STORE_QUIZ_META);
+      const [allSessions, allMeta] = (await Promise.all([
+        idbRequest(sessionStore.getAll()),
+        idbRequest(metaStore.getAll()),
+      ])) as [QuizSession[], QuizLocalMetadata[]];
+
+      for (const session of allSessions) {
+        if (session.classId === id) {
+          const unlinked: QuizSession = { ...session };
+          delete unlinked.classId;
+          sessionStore.put(unlinked);
+        }
+      }
+      for (const meta of allMeta) {
+        if (meta.classId === id) {
+          const unlinked: QuizLocalMetadata = { ...meta };
+          delete unlinked.classId;
+          metaStore.put(unlinked);
+        }
+      }
+
       await idbTransactionDone(tx);
     },
 
@@ -578,12 +651,14 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       const sessionStore = tx.objectStore(STORE_SESSIONS);
       const now = Date.now();
 
-      const meta = buildSanitizedQuizLocalMetadata(input, now);
+      const [existingMeta, existingSession] = (await Promise.all([
+        idbRequest(metaStore.get(input.signature)),
+        idbRequest(sessionStore.get(input.signature)),
+      ])) as [QuizLocalMetadata | undefined, QuizSession | undefined];
+
+      const meta = buildSanitizedQuizLocalMetadata(input, existingMeta, now);
       metaStore.put(meta);
 
-      const existingSession = (await idbRequest(sessionStore.get(input.signature))) as
-        | QuizSession
-        | undefined;
       if (existingSession) {
         const nextSession: QuizSession = { ...existingSession, updatedAt: now };
         if (meta.quizUrl) {
@@ -591,6 +666,13 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
         }
         if (meta.quizUrls) {
           nextSession.quizUrls = [...meta.quizUrls];
+        }
+        if (input.classId !== undefined) {
+          if (meta.classId) {
+            nextSession.classId = meta.classId;
+          } else {
+            delete nextSession.classId;
+          }
         }
         sessionStore.put(nextSession);
       }
@@ -769,6 +851,43 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       return { session: updatedSession, records: recalculated };
     },
 
+    async updateSessionClass(signature: string, classId: string | null): Promise<QuizSession> {
+      const db = await getDb();
+      const tx = db.transaction([STORE_SESSIONS, STORE_QUIZ_META], 'readwrite');
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const metaStore = tx.objectStore(STORE_QUIZ_META);
+
+      const existingSession = (await idbRequest(sessionStore.get(signature))) as
+        | QuizSession
+        | undefined;
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const cleanClassId = classId && classId.trim() ? classId.trim() : undefined;
+      const updatedSession: QuizSession = { ...existingSession, updatedAt: now };
+      if (cleanClassId) {
+        updatedSession.classId = cleanClassId;
+      } else {
+        delete updatedSession.classId;
+      }
+      sessionStore.put(updatedSession);
+
+      const existingMeta = (await idbRequest(metaStore.get(signature))) as
+        | QuizLocalMetadata
+        | undefined;
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature, classId: cleanClassId ?? null },
+        existingMeta,
+        now
+      );
+      metaStore.put(nextMeta);
+
+      await idbTransactionDone(tx);
+      return cloneSession(updatedSession);
+    },
+
     async deleteScanRecord(id: string): Promise<void> {
       const db = await getDb();
       const tx = db.transaction([STORE_SESSIONS, STORE_SCANS], 'readwrite');
@@ -804,6 +923,89 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
 
       await idbTransactionDone(tx);
     },
+
+    async exportBackup(): Promise<GraderBackupData> {
+      const db = await getDb();
+      const tx = db.transaction(
+        [STORE_ROSTERS, STORE_SESSIONS, STORE_SCANS, STORE_QUIZ_META],
+        'readonly'
+      );
+      const [rawRosters, rawSessions, rawScans, rawMeta] = await Promise.all([
+        idbRequest(tx.objectStore(STORE_ROSTERS).getAll()) as Promise<
+          Array<Omit<ClassRoster, 'students'> & { students: unknown; schoolYear?: unknown }>
+        >,
+        idbRequest(tx.objectStore(STORE_SESSIONS).getAll()) as Promise<QuizSession[]>,
+        idbRequest(tx.objectStore(STORE_SCANS).getAll()) as Promise<StoredScanRecord[]>,
+        idbRequest(tx.objectStore(STORE_QUIZ_META).getAll()) as Promise<QuizLocalMetadata[]>,
+      ]);
+
+      return {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        exportedAt: Date.now(),
+        rosters: rawRosters.map(normalizeStoredRoster).sort((a, b) => b.updatedAt - a.updatedAt),
+        sessions: rawSessions.map(cloneSession).sort((a, b) => b.updatedAt - a.updatedAt),
+        scans: rawScans.map(cloneRecord).sort((a, b) => a.scannedAt - b.scannedAt),
+        quizMetadata: rawMeta.map(cloneQuizLocalMetadata),
+      };
+    },
+
+    async importBackup(
+      raw: unknown,
+      mode: BackupImportMode = 'merge'
+    ): Promise<ImportBackupSummary> {
+      const validated = parseAndValidateBackup(raw);
+      const db = await getDb();
+      const tx = db.transaction(
+        [STORE_ROSTERS, STORE_SESSIONS, STORE_SCANS, STORE_QUIZ_META],
+        'readwrite'
+      );
+      const rosterStore = tx.objectStore(STORE_ROSTERS);
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const scanStore = tx.objectStore(STORE_SCANS);
+      const metaStore = tx.objectStore(STORE_QUIZ_META);
+
+      if (mode === 'replace') {
+        rosterStore.clear();
+        sessionStore.clear();
+        scanStore.clear();
+        metaStore.clear();
+      }
+
+      for (const roster of validated.rosters) {
+        rosterStore.put(roster);
+      }
+      for (const meta of validated.quizMetadata) {
+        metaStore.put(meta);
+      }
+      for (const session of validated.sessions) {
+        sessionStore.put(session);
+      }
+      for (const scan of validated.scans) {
+        scanStore.put(scan);
+      }
+
+      await idbTransactionDone(tx);
+      return {
+        mode,
+        rostersCount: validated.rosters.length,
+        sessionsCount: validated.sessions.length,
+        scansCount: validated.scans.length,
+      };
+    },
+
+    async clearAllData(): Promise<void> {
+      const db = await getDb();
+      const tx = db.transaction(
+        [STORE_ROSTERS, STORE_SESSIONS, STORE_SCANS, STORE_QUIZ_META],
+        'readwrite'
+      );
+      tx.objectStore(STORE_ROSTERS).clear();
+      tx.objectStore(STORE_SESSIONS).clear();
+      tx.objectStore(STORE_SCANS).clear();
+      tx.objectStore(STORE_QUIZ_META).clear();
+      await idbTransactionDone(tx);
+    },
   };
 }
 
@@ -832,9 +1034,15 @@ export function createMemoryStore(): GraderStore {
 
       const now = Date.now();
       const existing = input.id ? rosters.get(input.id) : undefined;
+      const resolvedSchoolYear =
+        input.schoolYear !== undefined
+          ? normalizeSchoolYear(input.schoolYear)
+          : normalizeSchoolYear(existing?.schoolYear);
+
       const roster: ClassRoster = {
         id: existing?.id ?? input.id ?? generateId(),
         name,
+        ...(resolvedSchoolYear ? { schoolYear: resolvedSchoolYear } : {}),
         students: cloneRosterStudents(students),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -845,6 +1053,20 @@ export function createMemoryStore(): GraderStore {
 
     async deleteRoster(id: string): Promise<void> {
       rosters.delete(id);
+      for (const [sig, session] of sessions.entries()) {
+        if (session.classId === id) {
+          const unlinked: QuizSession = { ...session };
+          delete unlinked.classId;
+          sessions.set(sig, unlinked);
+        }
+      }
+      for (const [sig, meta] of quizMeta.entries()) {
+        if (meta.classId === id) {
+          const unlinked: QuizLocalMetadata = { ...meta };
+          delete unlinked.classId;
+          quizMeta.set(sig, unlinked);
+        }
+      }
     },
 
     async getQuizLocalMetadata(signature: string): Promise<QuizLocalMetadata | null> {
@@ -854,7 +1076,8 @@ export function createMemoryStore(): GraderStore {
 
     async saveQuizLocalMetadata(input: SaveQuizLocalMetadataInput): Promise<QuizLocalMetadata> {
       const now = Date.now();
-      const meta = buildSanitizedQuizLocalMetadata(input, now);
+      const existingMeta = quizMeta.get(input.signature);
+      const meta = buildSanitizedQuizLocalMetadata(input, existingMeta, now);
       quizMeta.set(meta.signature, meta);
 
       const existingSession = sessions.get(input.signature);
@@ -865,6 +1088,13 @@ export function createMemoryStore(): GraderStore {
         }
         if (meta.quizUrls) {
           nextSession.quizUrls = [...meta.quizUrls];
+        }
+        if (input.classId !== undefined) {
+          if (meta.classId) {
+            nextSession.classId = meta.classId;
+          } else {
+            delete nextSession.classId;
+          }
         }
         sessions.set(input.signature, nextSession);
       }
@@ -1000,6 +1230,33 @@ export function createMemoryStore(): GraderStore {
       };
     },
 
+    async updateSessionClass(signature: string, classId: string | null): Promise<QuizSession> {
+      const existingSession = sessions.get(signature);
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const cleanClassId = classId && classId.trim() ? classId.trim() : undefined;
+      const updatedSession: QuizSession = { ...existingSession, updatedAt: now };
+      if (cleanClassId) {
+        updatedSession.classId = cleanClassId;
+      } else {
+        delete updatedSession.classId;
+      }
+      sessions.set(signature, updatedSession);
+
+      const existingMeta = quizMeta.get(signature);
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature, classId: cleanClassId ?? null },
+        existingMeta,
+        now
+      );
+      quizMeta.set(signature, nextMeta);
+
+      return cloneSession(updatedSession);
+    },
+
     async deleteScanRecord(id: string): Promise<void> {
       const existing = scans.get(id);
       if (!existing) return;
@@ -1017,6 +1274,62 @@ export function createMemoryStore(): GraderStore {
           scans.delete(id);
         }
       }
+    },
+
+    async exportBackup(): Promise<GraderBackupData> {
+      return {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        exportedAt: Date.now(),
+        rosters: [...rosters.values()]
+          .map((r) => normalizeStoredRoster(r))
+          .sort((a, b) => b.updatedAt - a.updatedAt),
+        sessions: [...sessions.values()]
+          .map(cloneSession)
+          .sort((a, b) => b.updatedAt - a.updatedAt),
+        scans: [...scans.values()].map(cloneRecord).sort((a, b) => a.scannedAt - b.scannedAt),
+        quizMetadata: [...quizMeta.values()].map(cloneQuizLocalMetadata),
+      };
+    },
+
+    async importBackup(
+      raw: unknown,
+      mode: BackupImportMode = 'merge'
+    ): Promise<ImportBackupSummary> {
+      const validated = parseAndValidateBackup(raw);
+      if (mode === 'replace') {
+        rosters.clear();
+        sessions.clear();
+        scans.clear();
+        quizMeta.clear();
+      }
+
+      for (const roster of validated.rosters) {
+        rosters.set(roster.id, normalizeStoredRoster(roster));
+      }
+      for (const meta of validated.quizMetadata) {
+        quizMeta.set(meta.signature, cloneQuizLocalMetadata(meta));
+      }
+      for (const session of validated.sessions) {
+        sessions.set(session.signature, cloneSession(session));
+      }
+      for (const scan of validated.scans) {
+        scans.set(scan.id, cloneRecord(scan));
+      }
+
+      return {
+        mode,
+        rostersCount: validated.rosters.length,
+        sessionsCount: validated.sessions.length,
+        scansCount: validated.scans.length,
+      };
+    },
+
+    async clearAllData(): Promise<void> {
+      rosters.clear();
+      sessions.clear();
+      scans.clear();
+      quizMeta.clear();
     },
   };
 }
