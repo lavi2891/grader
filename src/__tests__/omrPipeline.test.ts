@@ -7,7 +7,11 @@ import {
   classifyVersionRow,
   verifyPostWarpAlignment,
 } from '../omr/bubbleReader';
-import { FIDUCIAL_QUALITY_THRESHOLDS, detectFiducialsAndWarp } from '../omr/fiducials';
+import {
+  FIDUCIAL_QUALITY_THRESHOLDS,
+  FULL_CAPTURE_FIDUCIAL_THRESHOLDS,
+  detectFiducialsAndWarp,
+} from '../omr/fiducials';
 import {
   LIVE_QUALITY_NUDGES_HE,
   LIVE_QUALITY_THRESHOLDS,
@@ -1124,45 +1128,105 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
   );
 
   it(
-    'blocks live auto-capture with Hebrew nudges for distant (<25%), skewed (>1.25x), and blurry frames while allowing crisp well-framed sheets',
+    'enforces live auto-capture gates (<25% coverage, >1.32x skew, blur) with Hebrew nudges while keeping full/file capture permissive (0.15 / 1.5x)',
     async () => {
       const { cv } = await loadOpenCv();
+      const answerKey = '0123012301';
       const encoded = await encodeQrPayload({
         t: 'בוחן איכות צילום',
-        k: '0123012301',
+        k: answerKey,
       });
+      const marks: BubbleMark[] = Array.from({ length: 10 }, (_, q) => ({
+        questionIndex: q,
+        optionIndex: Number(answerKey[q]) as OptionIndex,
+        intensity: 30,
+        radiusRatio: 0.78,
+      }));
 
-      // 1. Distant sheet (~15% frame coverage < 25%) -> quality_warning ('too_far' / "קרב את המצלמה")
-      const distantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, [], {
-        customDstCorners: [430, 553, 1090, 553, 430, 1487, 1090, 1487],
+      // 1a. Moderately distant (~19% coverage: <25% live gate, >=15% full-capture gate)
+      //     -> blocks live auto-capture with "קרב את המצלמה", but manual/file capture succeeds!
+      const mediumDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [390, 497, 1130, 497, 390, 1543, 1130, 1543],
       });
-      const distantProbe = probeLiveCameraFrame(cv, distantPhoto, () => distantPhoto);
-      expect(distantProbe.state).toBe('quality_warning');
-      expect(distantProbe.qualityIssue).toBe('too_far');
-      expect(distantProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_far);
-      expect(distantProbe.fiducialsNorm).not.toBeNull();
-      expect(distantProbe.metrics?.coverage).toBeLessThan(LIVE_QUALITY_THRESHOLDS.minCoverage);
-      await expect(gradeAnswerSheetImage(distantPhoto)).rejects.toThrow(/הדף רחוק מדי/);
-
-      // 2. Heavily tilted trapezoid (~1.42x skew > 1.25x, adequate coverage) -> quality_warning ('too_skewed' / "יישר מעל הדף")
-      const tiltedPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, [], {
-        customDstCorners: [340, 140, 1180, 140, 140, 1900, 1380, 1900],
-      });
-      const tiltedProbe = probeLiveCameraFrame(cv, tiltedPhoto, () => tiltedPhoto);
-      expect(tiltedProbe.state).toBe('quality_warning');
-      expect(tiltedProbe.qualityIssue).toBe('too_skewed');
-      expect(tiltedProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_skewed);
-      expect(tiltedProbe.fiducialsNorm).not.toBeNull();
-      expect(tiltedProbe.metrics?.coverage).toBeGreaterThanOrEqual(
-        FIDUCIAL_QUALITY_THRESHOLDS.minCoverage
+      const mediumDistantProbe = probeLiveCameraFrame(
+        cv,
+        mediumDistantPhoto,
+        () => mediumDistantPhoto
       );
-      expect(tiltedProbe.metrics?.maxSkewRatio).toBeGreaterThan(
+      expect(mediumDistantProbe.state).toBe('quality_warning');
+      expect(mediumDistantProbe.qualityIssue).toBe('too_far');
+      expect(mediumDistantProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_far);
+      expect(mediumDistantProbe.fiducialsNorm).not.toBeNull();
+      expect(mediumDistantProbe.metrics!.coverage).toBeLessThan(
+        LIVE_QUALITY_THRESHOLDS.minCoverage
+      );
+      expect(mediumDistantProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage
+      );
+      const mediumDistantResult = await gradeAnswerSheetImage(mediumDistantPhoto);
+      expect(mediumDistantResult.correctCount).toBe(10);
+      expect(mediumDistantResult.scorePercent).toBe(100);
+
+      // 1b. Very distant (~11% coverage: <15% full-capture gate) -> rejected on full capture too
+      const veryDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [475, 617, 1045, 617, 475, 1423, 1045, 1423],
+      });
+      await expect(gradeAnswerSheetImage(veryDistantPhoto)).rejects.toThrow(/הדף רחוק מדי/);
+
+      // 2a. Slight shadow-avoidance tilt (~1.27x skew <= 1.32x live gate) -> allowed for live auto-capture
+      const shadowTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [295, 140, 1225, 140, 150, 1900, 1370, 1900],
+      });
+      const shadowTiltProbe = probeLiveCameraFrame(cv, shadowTiltPhoto, () => shadowTiltPhoto);
+      expect(shadowTiltProbe.state).toBe('ready');
+      expect(shadowTiltProbe.qualityIssue).toBeNull();
+      expect(shadowTiltProbe.nudgeHe).toBeNull();
+      expect(shadowTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(1.2);
+      expect(shadowTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
         LIVE_QUALITY_THRESHOLDS.maxSkewRatio
       );
-      await expect(gradeAnswerSheetImage(tiltedPhoto)).rejects.toThrow(/זווית הצילום/);
+
+      // 2b. Moderate tilt (~1.42x skew: >1.32x live gate, <=1.5x full-capture gate)
+      //     -> blocks live auto-capture with "יישר מעל הדף", but manual/file capture succeeds!
+      const moderateTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [340, 140, 1180, 140, 140, 1900, 1380, 1900],
+      });
+      const moderateTiltProbe = probeLiveCameraFrame(
+        cv,
+        moderateTiltPhoto,
+        () => moderateTiltPhoto
+      );
+      expect(moderateTiltProbe.state).toBe('quality_warning');
+      expect(moderateTiltProbe.qualityIssue).toBe('too_skewed');
+      expect(moderateTiltProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_skewed);
+      expect(moderateTiltProbe.fiducialsNorm).not.toBeNull();
+      expect(moderateTiltProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+        FIDUCIAL_QUALITY_THRESHOLDS.minCoverage
+      );
+      expect(moderateTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(
+        LIVE_QUALITY_THRESHOLDS.maxSkewRatio
+      );
+      expect(moderateTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
+        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      );
+      const moderateTiltResult = await gradeAnswerSheetImage(moderateTiltPhoto);
+      expect(moderateTiltResult.correctCount).toBe(10);
+      expect(moderateTiltResult.scorePercent).toBe(100);
+
+      // 2c. Extreme tilt (~1.54x skew: >1.5x full-capture gate) -> rejected on both live & full capture
+      const extremeTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [365, 140, 1155, 140, 130, 1900, 1390, 1900],
+      });
+      const extremeTiltProbe = probeLiveCameraFrame(cv, extremeTiltPhoto, () => extremeTiltPhoto);
+      expect(extremeTiltProbe.state).toBe('quality_warning');
+      expect(extremeTiltProbe.qualityIssue).toBe('too_skewed');
+      expect(extremeTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(
+        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      );
+      await expect(gradeAnswerSheetImage(extremeTiltPhoto)).rejects.toThrow(/זווית הצילום/);
 
       // 3. Out-of-focus / blurry frame -> quality_warning ('blurry' / "המתן לפוקוס")
-      const blurryPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, [], {
+      const blurryPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
         addPerspectiveSkew: true,
         blurKernelSize: 21,
       });
@@ -1177,7 +1241,7 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
       );
 
       // 4. Clean well-framed sheet (with normal handheld tilt ~1.12x + shadow gradient) -> ready without false warnings
-      const sharpPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, [], {
+      const sharpPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
         addPerspectiveSkew: true,
         addShadowGradient: true,
       });
@@ -1204,7 +1268,7 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
   );
 
   it(
-    'rejects post-warp misaligned/shifted bubble grids and occluded margins while passing clean sheets',
+    'rejects post-warp misaligned/shifted bubble grids and occluded margins while passing clean & heavily filled sheets',
     async () => {
       const { cv } = await loadOpenCv();
       const answerKey = '01230123012301230123'; // 20 questions across both columns
@@ -1305,6 +1369,43 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
       } finally {
         cleanSrc.delete();
         cleanGray.delete();
+      }
+
+      // 4. Heavily solid-black filled bubbles (all 4 bubbles darkened on every row) still pass
+      //    because ring contrast compares against the outer white-paper annulus, not the bubble interior
+      const heavilyFilledMarks: BubbleMark[] = [];
+      for (let q = 0; q < 20; q++) {
+        for (const o of [0, 1, 2, 3] as OptionIndex[]) {
+          heavilyFilledMarks.push({
+            questionIndex: q,
+            optionIndex: o,
+            intensity: 10,
+            radiusRatio: 0.92,
+          });
+        }
+      }
+      const heavyPhoto = renderSyntheticPhoto(cv, encoded.qrText, 20, heavilyFilledMarks, {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+      });
+      const warpedHeavy = detectFiducialsAndWarp(cv, heavyPhoto);
+      const heavySrc = new cv.Mat(warpedHeavy.height, warpedHeavy.width, cv.CV_8UC4);
+      const heavyGray = new cv.Mat();
+      try {
+        heavySrc.data.set(warpedHeavy.warpedRgba);
+        cv.cvtColor(heavySrc, heavyGray, cv.COLOR_RGBA2GRAY);
+        const sanity = verifyPostWarpAlignment(
+          heavyGray.data,
+          warpedHeavy.width,
+          warpedHeavy.height,
+          20
+        );
+        expect(sanity.ok).toBe(true);
+        expect(sanity.ringMatchRatio).toBe(1);
+        expect(sanity.validMarginStrips).toBe(4);
+      } finally {
+        heavySrc.delete();
+        heavyGray.delete();
       }
     },
     30_000

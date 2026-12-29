@@ -26,11 +26,27 @@ interface FiducialCandidate {
   score: number;
 }
 
+/**
+ * Stricter framing thresholds enforced by live viewfinder auto-capture (`livePreview.ts`).
+ * Allows slight tilt (~1.32x) so teachers can angle the phone away from overhead shadows.
+ */
 export const FIDUCIAL_QUALITY_THRESHOLDS = {
   /** Minimum enclosed fiducial-quad area as a fraction of frame area (~25%) */
   minCoverage: 0.25,
   /** Maximum ratio between opposite quad sides (top/bottom or left/right) */
-  maxSkewRatio: 1.25,
+  maxSkewRatio: 1.32,
+} as const;
+
+/**
+ * More permissive thresholds used by `detectFiducialsAndWarp` (manual shutter, native camera,
+ * gallery uploads, and batch scans), relying on post-warp `verifyPostWarpAlignment` to reject
+ * genuinely curled, folded, or misaligned sheets.
+ */
+export const FULL_CAPTURE_FIDUCIAL_THRESHOLDS = {
+  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~15%) */
+  minCoverage: 0.15,
+  /** Maximum ratio between opposite quad sides (top/bottom or left/right) */
+  maxSkewRatio: 1.5,
 } as const;
 
 /**
@@ -265,7 +281,7 @@ function selectBestFiducialQuad(
   candidates: FiducialCandidate[],
   workW: number,
   workH: number,
-  constraints: { minCoverage: number; maxSkewRatio: number } = FIDUCIAL_QUALITY_THRESHOLDS
+  constraints: { minCoverage: number; maxSkewRatio: number } = FULL_CAPTURE_FIDUCIAL_THRESHOLDS
 ): FiducialQuad | null {
   if (candidates.length < 4) return null;
 
@@ -309,7 +325,7 @@ function selectBestFiducialQuad(
           const areas = tuple.map((c) => c.area);
           const minA = Math.min(...areas);
           const maxA = Math.max(...areas);
-          if (maxA / minA > 3.2) continue;
+          if (maxA / minA > 4.5) continue;
 
           const quad = orderQuadPortrait(tuple);
           if (!quad) continue;
@@ -378,12 +394,12 @@ export function detectFiducialsInImage(
       : (optionsOrMaxDim.maxWorkDimension ?? MAX_WORK_DIMENSION);
   const minCoverage =
     typeof optionsOrMaxDim === 'number'
-      ? FIDUCIAL_QUALITY_THRESHOLDS.minCoverage
-      : (optionsOrMaxDim.minCoverage ?? FIDUCIAL_QUALITY_THRESHOLDS.minCoverage);
+      ? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage
+      : (optionsOrMaxDim.minCoverage ?? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage);
   const maxSkewRatio =
     typeof optionsOrMaxDim === 'number'
-      ? FIDUCIAL_QUALITY_THRESHOLDS.maxSkewRatio
-      : (optionsOrMaxDim.maxSkewRatio ?? FIDUCIAL_QUALITY_THRESHOLDS.maxSkewRatio);
+      ? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      : (optionsOrMaxDim.maxSkewRatio ?? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio);
 
   const srcRgba = new cv.Mat(input.height, input.width, cv.CV_8UC4);
   const srcGray = new cv.Mat();
@@ -458,7 +474,7 @@ export function detectFiducialsInImage(
         if (rw <= 0 || rh <= 0) continue;
 
         const aspect = Math.min(rw, rh) / Math.max(rw, rh);
-        if (aspect < 0.62) continue;
+        if (aspect < 0.5) continue;
 
         const rectangularity = area / (rw * rh);
         if (rectangularity < 0.75) continue;
@@ -536,12 +552,12 @@ export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpRes
   }
 
   const metrics = measureFiducialQuadMetrics(fiducials, input.width, input.height);
-  if (metrics.coverage < FIDUCIAL_QUALITY_THRESHOLDS.minCoverage) {
+  if (metrics.coverage < FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage) {
     throw new Error(
       'הדף רחוק מדי — יש לקרב את המצלמה כך שהטופס ימלא חלק גדול יותר מהמסך ולצלם שוב.'
     );
   }
-  if (metrics.maxSkewRatio > FIDUCIAL_QUALITY_THRESHOLDS.maxSkewRatio) {
+  if (metrics.maxSkewRatio > FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio) {
     throw new Error(
       'זווית הצילום חדה מדי — יש ליישר את המצלמה מעל הדף ולצלם שוב.'
     );

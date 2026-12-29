@@ -22,7 +22,7 @@ export type LiveQualityIssue = 'too_far' | 'too_skewed' | 'blurry';
 export const LIVE_QUALITY_THRESHOLDS = {
   /** Minimum enclosed fiducial-quad area as a fraction of the camera frame (~25%) */
   minCoverage: FIDUCIAL_QUALITY_THRESHOLDS.minCoverage,
-  /** Maximum opposite-edge trapezoid skew ratio (~1.25x) */
+  /** Maximum opposite-edge trapezoid skew ratio (~1.32x — allows slight tilt to avoid shadows) */
   maxSkewRatio: FIDUCIAL_QUALITY_THRESHOLDS.maxSkewRatio,
   /**
    * Minimum lighting-normalized 3x3 Laplacian variance on the warped 240x240 QR patch.
@@ -288,7 +288,7 @@ function probeQrAndSharpnessInsideFiducials(
  *    so distant/tilted sheets still produce actionable Hebrew nudges.
  * 2. Enforces capture-quality gates before allowing auto-capture:
  *    - Sheet coverage >= 25% of frame ("קרב את המצלמה")
- *    - Trapezoid skew ratio <= 1.25x ("יישר מעל הדף")
+ *    - Trapezoid skew ratio <= 1.32x ("יישר מעל הדף")
  *    - Normalized Laplacian sharpness >= minSharpnessVariance ("המתן לפוקוס")
  * 3. Warps ONLY the 240x240 QR ROI on `qrFrame` (or `previewFrame`) to verify `GR1:`.
  */
@@ -341,7 +341,7 @@ export function probeLiveCameraFrame(
     };
   }
 
-  // Gate 2: Excessive perspective tilt (> 1.25x opposite-edge trapezoid skew)
+  // Gate 2: Excessive perspective tilt (> 1.32x opposite-edge trapezoid skew)
   if (quadMetrics.maxSkewRatio > LIVE_QUALITY_THRESHOLDS.maxSkewRatio) {
     return {
       state: 'quality_warning',
