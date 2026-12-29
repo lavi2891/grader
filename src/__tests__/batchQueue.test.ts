@@ -339,6 +339,35 @@ describe('Live batch same-sheet debounce & fingerprinting', () => {
     ).toBe(false);
   });
 
+  it('uses a shorter 1.5s cooldown without 6s sticky hold for generic (unnamed) sheets', () => {
+    const t0 = 20_000;
+    const lastGeneric = {
+      fingerprint: 'GR1:GENERIC_QUIZ_QR',
+      timestampMs: t0,
+      isGenericSheet: true,
+    };
+
+    // Within 1.5s generic cooldown -> suppressed
+    expect(
+      shouldSuppressSameSheet({
+        fingerprint: 'GR1:GENERIC_QUIZ_QR',
+        nowMs: t0 + SAME_SHEET_DEBOUNCE_DEFAULTS.genericCooldownMs - 200,
+        lastCapture: lastGeneric,
+        sheetClearedSinceLastCapture: false,
+      })
+    ).toBe(true);
+
+    // Just past 1.5s (even without clearing the viewfinder!) -> allowed so consecutive generic sheets aren't blocked
+    expect(
+      shouldSuppressSameSheet({
+        fingerprint: 'GR1:GENERIC_QUIZ_QR',
+        nowMs: t0 + SAME_SHEET_DEBOUNCE_DEFAULTS.genericCooldownMs + 50,
+        lastCapture: lastGeneric,
+        sheetClearedSinceLastCapture: false,
+      })
+    ).toBe(false);
+  });
+
   it('builds distinct sheet fingerprints preferring rawQrText and falling back cleanly', () => {
     const withRaw = makeSyntheticScan({
       payload: { t: 'בוחן', k: '0123', s: 'נועה' },

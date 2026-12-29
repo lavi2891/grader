@@ -17,6 +17,7 @@ import {
   processScanForBatch,
   shouldSuppressSameSheet,
   type BatchQueueItem,
+  type BatchScanExceptionItem,
   type BatchSessionStats,
   type SameSheetDebounceState,
   type ScanMode,
@@ -50,7 +51,7 @@ interface BatchUploadProgress {
 }
 
 interface LiveBatchToast {
-  kind: 'saved' | 'exception';
+  kind: 'saved' | 'error';
   text: string;
 }
 
@@ -281,9 +282,10 @@ export function ScannerView({
   const [liveDebounceHold, setLiveDebounceHold] = useState(false);
   const [stableStreak, setStableStreak] = useState(0);
 
-  // Batch scanning & Exceptions-Only Review Queue state (strictly in-memory for active session)
+  // Multi-file upload Exceptions-Only Review Queue + Live Batch fix-as-you-go state (in-memory only)
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
   const [batchStats, setBatchStats] = useState<BatchSessionStats>(createEmptyBatchStats);
+  const [liveBatchException, setLiveBatchException] = useState<BatchScanExceptionItem | null>(null);
   const [reviewingQueue, setReviewingQueue] = useState(false);
   const [batchSummary, setBatchSummary] = useState<BatchSessionStats | null>(null);
   const [batchUploadProgress, setBatchUploadProgress] = useState<BatchUploadProgress | null>(null);
@@ -410,109 +412,112 @@ export function ScannerView({
     };
   }, [stopCamera]);
 
-  const startCamera = useCallback(async () => {
-    setCameraError(null);
-    setScanError(null);
-    setBatchSummary(null);
-    setLiveState('searching');
-    setLiveNudge(null);
-    setLiveDebounceHold(false);
-    setStableStreak(0);
-    setTorchSupported(false);
-    setTorchEnabled(false);
-    lastOverlayRef.current = { quad: null, state: 'searching' };
-    lastBatchCaptureRef.current = null;
-    sheetClearedSinceLastCaptureRef.current = true;
-
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError(
-        'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להעלות תמונות מהמכשיר באמצעות הכפתור למטה.'
-      );
-      return;
-    }
-
-    // Stop any previous stream before requesting a new one
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
+  const startCamera = useCallback(
+    async (options?: { preserveLiveBatchStats?: boolean }) => {
+      setCameraError(null);
+      setScanError(null);
+      setBatchSummary(null);
+      setLiveBatchException(null);
+      if (!options?.preserveLiveBatchStats && batchQueueRef.current.length === 0) {
+        setBatchStats(createEmptyBatchStats());
       }
-      streamRef.current = null;
-    }
+      setLiveState('searching');
+      setLiveNudge(null);
+      setLiveDebounceHold(false);
+      setStableStreak(0);
+      setTorchSupported(false);
+      setTorchEnabled(false);
+      lastOverlayRef.current = { quad: null, state: 'searching' };
+      lastBatchCaptureRef.current = null;
+      sheetClearedSinceLastCaptureRef.current = true;
 
-    const requestToken = ++cameraStartTokenRef.current;
-    setIsStartingCamera(true);
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-
-      // If camera was closed or restarted while awaiting permission, release this stale stream
-      if (requestToken !== cameraStartTokenRef.current) {
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setCameraError(
+          'הדפדפן אינו תומך בגישה ישירה למצלמה חיה — ניתן להעלות תמונות מהמכשיר באמצעות הכפתור למטה.'
+        );
         return;
       }
 
-      const videoTrack = stream.getVideoTracks()[0];
-      const capabilities = videoTrack?.getCapabilities?.() as
-        | ExtendedTrackCapabilities
-        | undefined;
-      setTorchSupported(Boolean(capabilities?.torch));
-      setTorchEnabled(false);
-
-      if (
-        videoTrack &&
-        Array.isArray(capabilities?.focusMode) &&
-        capabilities.focusMode.includes('continuous')
-      ) {
-        try {
-          const focusConstraint: ExtendedConstraintSet = { focusMode: 'continuous' };
-          await videoTrack.applyConstraints({
-            advanced: [focusConstraint],
-          });
-        } catch {
-          // Best-effort: some devices advertise continuous focus but reject runtime applyConstraints
+      // Stop any previous stream before requesting a new one
+      if (streamRef.current) {
+        for (const track of streamRef.current.getTracks()) {
+          track.stop();
         }
+        streamRef.current = null;
+      }
 
-        // Re-check stale token after async applyConstraints
+      const requestToken = ++cameraStartTokenRef.current;
+      setIsStartingCamera(true);
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+
+        // If camera was closed or restarted while awaiting permission, release this stale stream
         if (requestToken !== cameraStartTokenRef.current) {
           for (const track of stream.getTracks()) {
             track.stop();
           }
           return;
         }
-      }
 
-      streamRef.current = stream;
-      setIsStartingCamera(false);
-      setCameraActive(true);
-    } catch {
-      if (requestToken !== cameraStartTokenRef.current) return;
-      setCameraError(
-        'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונות מהמכשיר).'
-      );
-      stopCamera();
-    }
-  }, [stopCamera]);
+        const videoTrack = stream.getVideoTracks()[0];
+        const capabilities = videoTrack?.getCapabilities?.() as
+          | ExtendedTrackCapabilities
+          | undefined;
+        setTorchSupported(Boolean(capabilities?.torch));
+        setTorchEnabled(false);
+
+        if (
+          videoTrack &&
+          Array.isArray(capabilities?.focusMode) &&
+          capabilities.focusMode.includes('continuous')
+        ) {
+          try {
+            const focusConstraint: ExtendedConstraintSet = { focusMode: 'continuous' };
+            await videoTrack.applyConstraints({
+              advanced: [focusConstraint],
+            });
+          } catch {
+            // Best-effort: some devices advertise continuous focus but reject runtime applyConstraints
+          }
+
+          // Re-check stale token after async applyConstraints
+          if (requestToken !== cameraStartTokenRef.current) {
+            for (const track of stream.getTracks()) {
+              track.stop();
+            }
+            return;
+          }
+        }
+
+        streamRef.current = stream;
+        setIsStartingCamera(false);
+        setCameraActive(true);
+      } catch {
+        if (requestToken !== cameraStartTokenRef.current) return;
+        setCameraError(
+          'לא ניתן לפתוח את המצלמה (יש לאשר הרשאת מצלמה בחיבור HTTPS, או להשתמש בהעלאת תמונות מהמכשיר).'
+        );
+        stopCamera();
+      }
+    },
+    [stopCamera]
+  );
 
   const finishLiveBatchSession = useCallback(() => {
     stopCamera();
-    const pendingQueue = batchQueueRef.current;
     const stats = batchStatsRef.current;
-    if (pendingQueue.length > 0) {
-      setReviewingQueue(true);
-      window.scrollTo({ top: 0 });
-    } else if (
+    if (
       stats.autoSavedCount > 0 ||
       stats.resolvedExceptionsCount > 0 ||
-      stats.failedCount > 0
+      stats.skippedCount > 0
     ) {
       setBatchSummary({ ...stats });
       setBatchStats(createEmptyBatchStats());
@@ -539,7 +544,7 @@ export function ScannerView({
 
   // Attach active MediaStream reliably whenever the fullscreen <video> mounts
   useEffect(() => {
-    if (!cameraActive || scanResult || reviewingQueue) return;
+    if (!cameraActive || scanResult || liveBatchException || reviewingQueue) return;
     const video = videoRef.current;
     const stream = streamRef.current;
     if (!video || !stream) return;
@@ -550,11 +555,11 @@ export function ScannerView({
     video.play().catch(() => {
       // Autoplay fallback handled by playsInline + muted
     });
-  }, [cameraActive, scanResult, reviewingQueue]);
+  }, [cameraActive, scanResult, liveBatchException, reviewingQueue]);
 
   // Lock background page scroll and allow Escape key to close while fullscreen camera is open
   useEffect(() => {
-    if (!cameraActive || scanResult || reviewingQueue) return;
+    if (!cameraActive || scanResult || liveBatchException || reviewingQueue) return;
 
     const prevBodyOverflow = document.body.style.overflow;
     const prevHtmlOverflow = document.documentElement.style.overflow;
@@ -565,7 +570,8 @@ export function ScannerView({
       if (event.key === 'Escape' && !isProcessingRef.current) {
         if (
           scanModeRef.current === 'batch' &&
-          (batchQueueRef.current.length > 0 || batchStatsRef.current.autoSavedCount > 0)
+          (batchStatsRef.current.autoSavedCount > 0 ||
+            batchStatsRef.current.resolvedExceptionsCount > 0)
         ) {
           finishLiveBatchSession();
         } else {
@@ -580,11 +586,11 @@ export function ScannerView({
       document.documentElement.style.overflow = prevHtmlOverflow;
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [cameraActive, scanResult, reviewingQueue, stopCamera, finishLiveBatchSession]);
+  }, [cameraActive, scanResult, liveBatchException, reviewingQueue, stopCamera, finishLiveBatchSession]);
 
   // Keep fiducial overlay aligned pixel-for-pixel across mobile orientation & viewport resizes
   useEffect(() => {
-    if (!cameraActive || scanResult || reviewingQueue) return;
+    if (!cameraActive || scanResult || liveBatchException || reviewingQueue) return;
 
     const redrawOverlay = () => {
       const video = videoRef.current;
@@ -607,7 +613,7 @@ export function ScannerView({
       window.removeEventListener('resize', redrawOverlay);
       window.removeEventListener('orientationchange', redrawOverlay);
     };
-  }, [cameraActive, scanResult, reviewingQueue]);
+  }, [cameraActive, scanResult, liveBatchException, reviewingQueue]);
 
   const processSingleRgbaImage = useCallback(
     async (image: RawRgbaImage, source: CaptureSource) => {
@@ -666,6 +672,7 @@ export function ScannerView({
         const result = await gradeAnswerSheetImage(image);
         const nowMs = Date.now();
         const fingerprint = buildSheetFingerprint(result);
+        const isGenericSheet = !result.payload.s?.trim();
 
         // Safety-net same-sheet debounce after full decode
         if (
@@ -674,21 +681,22 @@ export function ScannerView({
             nowMs,
             lastCapture: lastBatchCaptureRef.current,
             sheetClearedSinceLastCapture: sheetClearedSinceLastCaptureRef.current,
+            isGenericSheet,
           })
         ) {
           setLiveDebounceHold(true);
           return;
         }
 
-        lastBatchCaptureRef.current = { fingerprint, timestampMs: nowMs };
+        lastBatchCaptureRef.current = { fingerprint, timestampMs: nowMs, isGenericSheet };
         sheetClearedSinceLastCaptureRef.current = false;
-        setLiveDebounceHold(true);
 
         const batchOutcome = await processScanForBatch(result, getGraderStore(), {
           sourceLabel: 'צילום במצלמה',
         });
 
         if (batchOutcome.outcome === 'auto_saved') {
+          setLiveDebounceHold(true);
           vibrateSafe(40);
           setBatchStats((prev) => ({
             ...prev,
@@ -702,34 +710,29 @@ export function ScannerView({
           onSessionUpdated?.(batchOutcome.sessionSignature);
           void refreshActiveSessionSummary(batchOutcome.sessionSignature);
         } else {
+          // Fix-as-you-go: pause live camera immediately and open ResultsView for this single sheet
           vibrateSafe([30, 40, 30]);
-          setBatchQueue((prev) => [...prev, batchOutcome.item]);
+          stopCamera();
           setBatchStats((prev) => ({
             ...prev,
             lastSessionSignature: prev.lastSessionSignature ?? batchOutcome.item.sessionSignature,
           }));
-          const labelName = batchOutcome.item.scan.payload.s?.trim() || 'דף ללא שם';
-          const firstReason = batchOutcome.item.reasonLabelsHe[0] ?? 'נדרשת בדיקה';
-          showLiveBatchToast({
-            kind: 'exception',
-            text: `נוסף לבדיקה: ${labelName} (${firstReason})`,
-          });
+          setLiveBatchException(batchOutcome.item);
+          window.scrollTo({ top: 0 });
         }
-      } catch (err: unknown) {
-        // In live batch mode, never interrupt the stack—route alignment/read failures to the exception queue
+      } catch {
+        // Alignment / read failure: show brief red feedback right on the live overlay and stay in camera
         vibrateSafe([30, 40, 30]);
-        const errItem = createBatchReadErrorItem(err, 'צילום במצלמה');
-        setBatchQueue((prev) => [...prev, errItem]);
         showLiveBatchToast({
-          kind: 'exception',
-          text: 'שגיאת קריאה — נוסף לתור החריגים',
+          kind: 'error',
+          text: 'הקריאה נכשלה — יישר וסרוק שוב',
         });
       } finally {
         setIsProcessing(false);
         isProcessingRef.current = false;
       }
     },
-    [onSessionUpdated, refreshActiveSessionSummary, showLiveBatchToast]
+    [onSessionUpdated, refreshActiveSessionSummary, showLiveBatchToast, stopCamera]
   );
 
   const handleCaptureLiveFrame = useCallback(async () => {
@@ -806,7 +809,9 @@ export function ScannerView({
 
   // Throttled ~3.5 FPS live fiducial + QR feedback loop while rear camera is active
   useEffect(() => {
-    if (!cameraActive || cvStatus !== 'ready' || scanResult || reviewingQueue) return;
+    if (!cameraActive || cvStatus !== 'ready' || scanResult || liveBatchException || reviewingQueue) {
+      return;
+    }
 
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -950,7 +955,14 @@ export function ScannerView({
       cancelled = true;
       if (timerId !== null) clearTimeout(timerId);
     };
-  }, [cameraActive, cvStatus, scanResult, reviewingQueue, handleCaptureLiveFrame]);
+  }, [
+    cameraActive,
+    cvStatus,
+    scanResult,
+    liveBatchException,
+    reviewingQueue,
+    handleCaptureLiveFrame,
+  ]);
 
   async function handleFilesSelected(event: React.ChangeEvent<HTMLInputElement>) {
     const fileList = event.target.files;
@@ -1065,6 +1077,55 @@ export function ScannerView({
     onSessionUpdated?.(sessionSignature);
     void refreshActiveSessionSummary(sessionSignature);
     onOpenClassResults?.(sessionSignature);
+  }
+
+  function handleLiveBatchExceptionSaved(sessionSignature: string, record: StoredScanRecord) {
+    // Free warpedImageData immediately and resume live batch camera for the next physical sheet
+    setLiveBatchException(null);
+    setScanError(null);
+    setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
+    setBatchStats((prev) => ({
+      ...prev,
+      resolvedExceptionsCount: prev.resolvedExceptionsCount + 1,
+      lastSessionSignature: sessionSignature,
+    }));
+    onSessionUpdated?.(sessionSignature);
+    void refreshActiveSessionSummary(sessionSignature);
+    void startCamera({ preserveLiveBatchStats: true });
+  }
+
+  function handleLiveBatchExceptionSavedAndViewResults(
+    sessionSignature: string,
+    record: StoredScanRecord
+  ) {
+    setLiveBatchException(null);
+    setScanError(null);
+    setBatchStats(createEmptyBatchStats());
+    setLastSavedNotice(`נשמר: ${record.studentName} (ציון ${record.scorePercent})`);
+    onSessionUpdated?.(sessionSignature);
+    void refreshActiveSessionSummary(sessionSignature);
+    onOpenClassResults?.(sessionSignature);
+  }
+
+  function handleLiveBatchExceptionSkipped() {
+    setLiveBatchException(null);
+    setScanError(null);
+    setBatchStats((prev) => ({
+      ...prev,
+      skippedCount: prev.skippedCount + 1,
+    }));
+    void startCamera({ preserveLiveBatchStats: true });
+  }
+
+  function handleFinishFromLiveBatchException() {
+    const finalStats: BatchSessionStats = {
+      ...batchStatsRef.current,
+      skippedCount: batchStatsRef.current.skippedCount + 1,
+    };
+    setLiveBatchException(null);
+    setScanError(null);
+    setBatchStats(createEmptyBatchStats());
+    setBatchSummary(finalStats);
   }
 
   function advanceQueue(
@@ -1297,7 +1358,64 @@ export function ScannerView({
     );
   }
 
-  // 2. Single Scan Results View
+  // 2. Live Batch Fix-As-You-Go Exception Review (pauses live camera for this single sheet, then returns straight to camera)
+  if (liveBatchException) {
+    const liveTotalSaved = batchStats.autoSavedCount + batchStats.resolvedExceptionsCount;
+    return (
+      <div className="space-y-4">
+        <div className="mx-auto max-w-6xl px-4 pt-5 sm:px-6 lg:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-3.5 shadow-2xs">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-lg bg-amber-500 px-2.5 py-0.5 text-xs font-extrabold text-white">
+                  חריג במצב אצווה — תיקון מיידי
+                </span>
+                {liveTotalSaved > 0 && (
+                  <span className="rounded-lg bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800">
+                    נשמרו בסבב: {liveTotalSaved}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {liveBatchException.reasonLabelsHe.map((label, idx) => (
+                  <span
+                    key={`${liveBatchException.id}-r-${idx}`}
+                    className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-xs font-bold text-amber-950"
+                  >
+                    {label}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleFinishFromLiveBatchException}
+              className="rounded-xl border border-amber-300 bg-white px-3.5 py-2 text-xs font-bold text-amber-950 transition hover:bg-amber-100"
+            >
+              סיים אצווה
+            </button>
+          </div>
+        </div>
+
+        <ResultsView
+          key={liveBatchException.id}
+          scan={liveBatchException.scan}
+          existingSessionScanCount={liveBatchException.existingSessionScanCount}
+          existingSessionAdjustments={liveBatchException.existingSessionAdjustments}
+          onSavedAndScanNext={handleLiveBatchExceptionSaved}
+          onSavedAndViewResults={
+            onOpenClassResults ? handleLiveBatchExceptionSavedAndViewResults : undefined
+          }
+          onDiscardAndScanAnother={handleLiveBatchExceptionSkipped}
+          saveNextLabel="שמור וסרוק הבא"
+          discardLabel="דלג והמשך לסרוק"
+        />
+      </div>
+    );
+  }
+
+  // 3. Single Scan Results View
   if (scanResult) {
     return (
       <ResultsView
@@ -1315,10 +1433,10 @@ export function ScannerView({
     );
   }
 
-  // 3. Fullscreen Live Camera Viewfinder (supports both Single and Batch Mode)
+  // 4. Fullscreen Live Camera Viewfinder (supports both Single and fix-as-you-go Batch Mode)
   if (cameraActive) {
-    const hasLiveBatchActivity =
-      scanMode === 'batch' && (batchStats.autoSavedCount > 0 || batchQueue.length > 0);
+    const liveTotalSaved = batchStats.autoSavedCount + batchStats.resolvedExceptionsCount;
+    const hasLiveBatchActivity = scanMode === 'batch' && liveTotalSaved > 0;
 
     return (
       <div
@@ -1367,7 +1485,7 @@ export function ScannerView({
           </div>
         )}
 
-        {/* Top Floating Bar: Close/Finish Batch, Live Status Pill, Live Counters */}
+        {/* Top Floating Bar: Close/Finish Batch, Live Status Pill, Live Counter */}
         <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/85 via-black/50 to-transparent pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-8 pl-[max(1rem,env(safe-area-inset-left))]">
           <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -1376,17 +1494,9 @@ export function ScannerView({
                   type="button"
                   onClick={finishLiveBatchSession}
                   disabled={isProcessing}
-                  className={`pointer-events-auto inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-extrabold shadow-sm backdrop-blur-sm transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm ${
-                    batchQueue.length > 0
-                      ? 'border-amber-300/70 bg-amber-500 text-slate-950 hover:bg-amber-400'
-                      : 'border-emerald-300/70 bg-emerald-600 text-white hover:bg-emerald-500'
-                  }`}
+                  className="pointer-events-auto inline-flex min-h-10 items-center gap-1.5 rounded-full border border-emerald-300/70 bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm backdrop-blur-sm transition hover:bg-emerald-500 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
                 >
-                  <span>
-                    {batchQueue.length > 0
-                      ? `סיום ובדיקת חריגים (${batchQueue.length})`
-                      : `סיום (${batchStats.autoSavedCount} נשמרו)`}
-                  </span>
+                  <span>סיום ({liveTotalSaved} נשמרו)</span>
                 </button>
               ) : (
                 <button
@@ -1403,23 +1513,13 @@ export function ScannerView({
 
             <div className="flex flex-wrap items-center justify-end gap-1.5">
               {scanMode === 'batch' ? (
-                <>
-                  <span
-                    aria-label={`נשמרו אוטומטית באצווה ${batchStats.autoSavedCount} דפים`}
-                    className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-emerald-400/45 bg-emerald-950/80 px-3 py-1 text-xs font-extrabold text-emerald-100 backdrop-blur-sm"
-                  >
-                    <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
-                    <span>נשמרו: {batchStats.autoSavedCount}</span>
-                  </span>
-                  {batchQueue.length > 0 && (
-                    <span
-                      aria-label={`חריגים לבדיקה: ${batchQueue.length}`}
-                      className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-amber-300/60 bg-amber-500/90 px-3 py-1 text-xs font-extrabold text-slate-950 backdrop-blur-sm"
-                    >
-                      <span>חריגים לבדיקה: {batchQueue.length}</span>
-                    </span>
-                  )}
-                </>
+                <span
+                  aria-label={`נשמרו בסבב ${liveTotalSaved} דפים`}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-emerald-400/45 bg-emerald-950/80 px-3 py-1 text-xs font-extrabold text-emerald-100 backdrop-blur-sm"
+                >
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                  <span>נשמרו: {liveTotalSaved}</span>
+                </span>
               ) : (
                 activeSessionSummary &&
                 activeSessionSummary.scanCount > 0 && (
@@ -1435,7 +1535,7 @@ export function ScannerView({
             </div>
           </div>
 
-          {/* Centered Live Status Pill + Transient Batch Auto-Save / Exception Toast */}
+          {/* Centered Live Status Pill + Transient Batch Auto-Save / Red Error Toast */}
           <div className="mx-auto mt-2.5 flex max-w-3xl flex-col items-center gap-2">
             <span
               role="status"
@@ -1448,15 +1548,15 @@ export function ScannerView({
 
             {liveBatchToast && (
               <div
-                role="status"
+                role={liveBatchToast.kind === 'error' ? 'alert' : 'status'}
                 aria-live="polite"
                 className={`rounded-full border px-4 py-1.5 text-xs font-extrabold shadow-lg backdrop-blur-sm ${
                   liveBatchToast.kind === 'saved'
                     ? 'border-emerald-300 bg-emerald-600/95 text-white'
-                    : 'border-amber-300 bg-amber-400/95 text-slate-950'
+                    : 'border-red-300 bg-red-600/95 text-white'
                 }`}
               >
-                {liveBatchToast.kind === 'saved' ? '✓ ' : '! '}
+                {liveBatchToast.kind === 'saved' ? '✓ ' : '✕ '}
                 {liveBatchToast.text}
               </div>
             )}
@@ -1834,7 +1934,7 @@ export function ScannerView({
           <p className="px-1 text-xs text-slate-600">
             {scanMode === 'single'
               ? 'כל דף נפתח מיד לצפייה, תיקון ושמירה לפני המעבר לדף הבא.'
-              : 'דפים תקינים נשמרים אוטומטית ברצף; רק חריגים (סימון כפול, טור לא ברור או כפילות) נאספים לבדיקה מרוכזת בסוף.'}
+              : 'דפים תקינים נשמרים אוטומטית ברצף; בחריג (סימון כפול, טור לא ברור או כפילות) הסריקה עוצרת לתיקון מיידי וחוזרת למצלמה.'}
           </p>
         </div>
 
@@ -1952,8 +2052,8 @@ export function ScannerView({
           <div className="mb-1.5 font-bold text-slate-800">טיפים לסריקה מדויקת:</div>
           <ul className="list-disc space-y-1 pr-4">
             <li>הנח את הדף על שולחן ישר כך שכל 4 הריבועים השחורים בפינות גלויים במלואם.</li>
-            <li>במצב אצווה, החלף דף לאחר שמופיעה הודעת &ldquo;נשמר&rdquo; — חריגים ימתינו לבדיקה מהירה בסוף.</li>
-            <li>ניתן גם לבחור מספר תמונות יחד מהגלריה להעלאת אצווה רציפה.</li>
+            <li>במצב אצווה במצלמה, החלף דף לאחר שמופיעה הודעת &ldquo;נשמר&rdquo; — חריגים נעצרים לתיקון מיידי.</li>
+            <li>בהעלאת מספר תמונות מהמכשיר, דפים תקינים נשמרים אוטומטית ורק חריגים ממתינים לבדיקה מרוכזת בסוף.</li>
           </ul>
         </div>
       </section>

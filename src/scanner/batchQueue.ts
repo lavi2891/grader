@@ -66,13 +66,17 @@ export interface BatchSessionStats {
 export interface SameSheetDebounceState {
   fingerprint: string;
   timestampMs: number;
+  /** True when the sheet is generic (no student name / unique ID in QR) — uses shorter cooldown */
+  isGenericSheet?: boolean;
 }
 
 export const SAME_SHEET_DEBOUNCE_DEFAULTS = {
-  /** Hard minimum cooldown before the exact same sheet fingerprint can re-trigger */
+  /** Hard minimum cooldown before the exact same named sheet fingerprint can re-trigger */
   cooldownMs: 2500,
-  /** Extended suppression while the exact same sheet has never left the viewfinder */
+  /** Extended suppression while the exact same named sheet has never left the viewfinder */
   stickyHoldMs: 6000,
+  /** Shorter cooldown for generic (unnamed) sheets so consecutive generic sheets aren't blocked */
+  genericCooldownMs: 1500,
 } as const;
 
 let nextQueueItemSeq = 1;
@@ -118,7 +122,9 @@ export function buildSheetFingerprint(
  * is still resting under the camera within the debounce window.
  *
  * - A different fingerprint (next student's sheet) ALWAYS captures immediately (returns `false`).
- * - The same fingerprint is suppressed for at least `cooldownMs` (default 2.5s), and up to
+ * - Generic sheets (no student name/unique ID in QR) use a shorter `genericCooldownMs` (~1.5s)
+ *   with no 6s sticky hold so consecutive copies of a generic sheet aren't blocked.
+ * - Named/unique sheets are suppressed for at least `cooldownMs` (default 2.5s), and up to
  *   `stickyHoldMs` (default 6s) while the sheet has not left the viewfinder (`sheetClearedSinceLastCapture === false`).
  */
 export function shouldSuppressSameSheet(params: {
@@ -126,22 +132,31 @@ export function shouldSuppressSameSheet(params: {
   nowMs: number;
   lastCapture: SameSheetDebounceState | null;
   sheetClearedSinceLastCapture: boolean;
+  isGenericSheet?: boolean;
   cooldownMs?: number;
   stickyHoldMs?: number;
+  genericCooldownMs?: number;
 }): boolean {
   const {
     fingerprint,
     nowMs,
     lastCapture,
     sheetClearedSinceLastCapture,
+    isGenericSheet,
     cooldownMs = SAME_SHEET_DEBOUNCE_DEFAULTS.cooldownMs,
     stickyHoldMs = SAME_SHEET_DEBOUNCE_DEFAULTS.stickyHoldMs,
+    genericCooldownMs = SAME_SHEET_DEBOUNCE_DEFAULTS.genericCooldownMs,
   } = params;
 
   if (!lastCapture || !fingerprint) return false;
   if (fingerprint !== lastCapture.fingerprint) return false;
 
   const elapsed = nowMs - lastCapture.timestampMs;
+  const generic = isGenericSheet ?? lastCapture.isGenericSheet ?? false;
+  if (generic) {
+    return elapsed < genericCooldownMs;
+  }
+
   if (elapsed < cooldownMs) return true;
   if (!sheetClearedSinceLastCapture && elapsed < stickyHoldMs) return true;
   return false;
