@@ -30,12 +30,14 @@ export interface QrPayload {
   k?: string;
   /** Multi-version answer keys (2..4 equal-length compact '0'-'3' strings, indexed 0..3 for א..ד) */
   ks?: string[];
-  /** Optional canonical http(s) URL to the quiz document (single-version) */
+  /** Legacy decoded canonical http(s) URL from older printed QR sheets (new QR codes never encode URLs) */
   u?: string;
-  /** Optional per-version canonical http(s) URLs (multi-version, indexed 0..ks.length-1; '' when omitted) */
+  /** Legacy decoded per-version canonical http(s) URLs from older printed QR sheets (new QR codes never encode URLs) */
   us?: string[];
   /** Optional pre-printed student name (Phase B named batch printing) */
   s?: string;
+  /** Optional compact student ID (ת.ז., ASCII digits only, preserving leading zeros) */
+  id?: string;
   /** Optional per-question point weights (length === questionCount, each > 0). Omitted for equal-weight quizzes. */
   w?: number[];
   /** Optional sorted, unique 0-based bonus question indices. Omitted when empty or equal-weight. */
@@ -71,11 +73,29 @@ export type SessionQuestionAdjustments = Partial<
   Record<OptionIndex, Record<number, QuestionAdjustment>>
 >;
 
+export interface RosterStudent {
+  name: string;
+  /** Optional student ID (ת.ז.), kept strictly as an ASCII digit string to preserve leading zeros */
+  studentId?: string;
+}
+
 export interface ClassRoster {
   id: string;
   name: string;
-  students: string[];
+  /** Structured student entries (legacy IndexedDB string[] entries are normalized transparently on read) */
+  students: RosterStudent[];
   createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * Local-only quiz document link metadata stored in IndexedDB keyed by quiz signature.
+ * Never encoded inside the QR code and never printed on the A4 sheet.
+ */
+export interface QuizLocalMetadata {
+  signature: string;
+  quizUrl?: string;
+  quizUrls?: string[];
   updatedAt: number;
 }
 
@@ -88,7 +108,7 @@ export interface QuizSession {
   answerKey: string;
   /** Multi-version answer keys (present only for 2..4 version sessions, indexed 0..3 for א..ד) */
   answerKeys?: string[];
-  /** Optional sanitized http(s) quiz document URL (single-version) */
+  /** Optional sanitized http(s) quiz document URL (single-version, local metadata or legacy QR) */
   quizUrl?: string;
   /** Optional per-version sanitized http(s) quiz document URLs (multi-version, '' when omitted) */
   quizUrls?: string[];
@@ -107,8 +127,10 @@ export interface StoredScanRecord {
   sessionSignature: string;
   /** Student display name (from QR `s`, manual entry, or default "תלמיד #N") */
   studentName: string;
-  /** Normalized name for duplicate detection within a session */
+  /** Normalized name for fallback duplicate detection when studentId is absent */
   normalizedStudentName: string;
+  /** Optional student ID (ת.ז., ASCII digits string preserving leading zeros) from QR `id` or manual edit */
+  studentId?: string;
   /** True when studentName originated from QR payload `s` */
   fromQrStudent: boolean;
   /** Version index 0..3 (א..ד) for multi-version quizzes; undefined for single-version quizzes */

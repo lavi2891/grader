@@ -1,6 +1,13 @@
-import { getVersionLabel } from '../shared/qrCodec';
+import { getVersionLabel, sanitizeQrStudentId } from '../shared/qrCodec';
 import { formatPoints, hasCustomScoringConfig } from '../shared/scoring';
-import { HEBREW_OPTIONS, type OptionIndex, type QuizSession, type StoredScanRecord } from '../shared/types';
+import {
+  HEBREW_OPTIONS,
+  type ClassRoster,
+  type OptionIndex,
+  type QuizSession,
+  type StoredScanRecord,
+} from '../shared/types';
+import { normalizeRosterStudents, normalizeStudentName } from '../storage/signature';
 
 export const UTF8_BOM = '\uFEFF';
 
@@ -73,8 +80,79 @@ function sanitizeTsvCell(raw: string | number): string {
 }
 
 /**
+ * Builds an unambiguous fallback lookup map (`normalizedName -> studentId`) from local rosters.
+ * If two roster entries share the same name with conflicting `studentId`s, that name is omitted
+ * so export never assigns the wrong student's ID.
+ */
+function buildUniqueRosterStudentIdMap(rosters?: readonly ClassRoster[]): Map<string, string> {
+  const candidatesByName = new Map<string, Set<string>>();
+  if (!rosters || rosters.length === 0) {
+    return new Map();
+  }
+
+  for (const roster of rosters) {
+    const students = normalizeRosterStudents(roster.students);
+    for (const student of students) {
+      const cleanId = sanitizeQrStudentId(student.studentId);
+      if (!cleanId) continue;
+      const normName = normalizeStudentName(student.name);
+      if (!normName) continue;
+      const set = candidatesByName.get(normName);
+      if (set) {
+        set.add(cleanId);
+      } else {
+        candidatesByName.set(normName, new Set([cleanId]));
+      }
+    }
+  }
+
+  const uniqueMap = new Map<string, string>();
+  for (const [normName, ids] of candidatesByName.entries()) {
+    if (ids.size === 1) {
+      uniqueMap.set(normName, [...ids][0]!);
+    }
+  }
+  return uniqueMap;
+}
+
+/**
+ * Builds a clean Mashov-ready UTF-8 with BOM CSV:
+ * - Minimal columns: `ת.ז.`, `שם תלמיד/ה`, `ציון`
+ * - Always sorted alphabetically by Hebrew student name (א–ת)
+ * - Preserves leading zeros on `ת.ז.` strictly as strings
+ * - Falls back to unique `studentName` lookup in local `ClassRoster`s when `record.studentId` is absent
+ */
+export function buildMashovCsv(
+  records: readonly StoredScanRecord[],
+  rosters?: readonly ClassRoster[]
+): string {
+  const rosterIdMap = buildUniqueRosterStudentIdMap(rosters);
+  const sorted = [...records].sort(
+    (a, b) =>
+      a.studentName.localeCompare(b.studentName, 'he', { numeric: true, sensitivity: 'base' }) ||
+      (a.studentId ?? '').localeCompare(b.studentId ?? '') ||
+      a.scannedAt - b.scannedAt
+  );
+
+  const header = ['ת.ז.', 'שם תלמיד/ה', 'ציון'];
+  const rows: string[] = [header.map(escapeCsvField).join(',')];
+
+  for (const rec of sorted) {
+    const resolvedId =
+      sanitizeQrStudentId(rec.studentId) ??
+      rosterIdMap.get(normalizeStudentName(rec.studentName)) ??
+      '';
+    const row: (string | number)[] = [resolvedId, rec.studentName, rec.scorePercent];
+    rows.push(row.map(escapeCsvField).join(','));
+  }
+
+  return UTF8_BOM + rows.join('\r\n') + '\r\n';
+}
+
+/**
  * Builds an Excel-ready CSV string with a leading UTF-8 BOM (`\uFEFF`) so Microsoft Excel
  * displays Hebrew student names and option letters cleanly without mojibake.
+ * - Includes "ת.ז." column ONLY when at least one record has a `studentId`.
  * - Includes "טור" column ONLY for multi-version sessions.
  * - Includes "נקודות" and "מקסימום בסיס" columns ONLY when custom weights or bonus are active.
  */
@@ -85,8 +163,10 @@ export function buildExcelCsv(
   const questionCount = session.answerKey.length;
   const multi = isMultiVersionSession(session);
   const withPoints = hasCustomPointsColumns(session);
+  const withStudentId = records.some((r) => Boolean(sanitizeQrStudentId(r.studentId)));
   const header = [
     'שם תלמיד/ה',
+    ...(withStudentId ? ['ת.ז.'] : []),
     ...(multi ? ['טור'] : []),
     'ציון',
     ...(withPoints ? ['נקודות', 'מקסימום בסיס'] : []),
@@ -101,6 +181,7 @@ export function buildExcelCsv(
   for (const rec of records) {
     const row: (string | number)[] = [
       rec.studentName,
+      ...(withStudentId ? [sanitizeQrStudentId(rec.studentId) ?? ''] : []),
       ...(multi ? [formatVersionCell(rec)] : []),
       rec.scorePercent,
       ...(withPoints
@@ -125,6 +206,7 @@ export function buildExcelCsv(
 /**
  * Builds a clean tab-separated (TSV) table for instant clipboard paste into
  * Microsoft Excel, Google Sheets, or Mashov.
+ * - Includes "ת.ז." column ONLY when at least one record has a `studentId`.
  * - Includes "טור" column ONLY for multi-version sessions.
  * - Includes "נקודות" and "מקסימום בסיס" columns ONLY when custom weights or bonus are active.
  */
@@ -135,8 +217,10 @@ export function buildClipboardTsv(
   const questionCount = session.answerKey.length;
   const multi = isMultiVersionSession(session);
   const withPoints = hasCustomPointsColumns(session);
+  const withStudentId = records.some((r) => Boolean(sanitizeQrStudentId(r.studentId)));
   const header = [
     'שם תלמיד/ה',
+    ...(withStudentId ? ['ת.ז.'] : []),
     ...(multi ? ['טור'] : []),
     'ציון',
     ...(withPoints ? ['נקודות', 'מקסימום בסיס'] : []),
@@ -150,6 +234,7 @@ export function buildClipboardTsv(
   for (const rec of records) {
     const row: (string | number)[] = [
       rec.studentName,
+      ...(withStudentId ? [sanitizeQrStudentId(rec.studentId) ?? ''] : []),
       ...(multi ? [formatVersionCell(rec)] : []),
       rec.scorePercent,
       ...(withPoints
@@ -170,22 +255,37 @@ export function buildClipboardTsv(
   return rows.join('\n');
 }
 
+function triggerCsvDownload(csv: string, fileName: string): void {
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export function downloadExcelCsv(
   session: Pick<QuizSession, 'title' | 'version'> & ExportSessionShape,
   records: readonly StoredScanRecord[]
 ): void {
   const csv = buildExcelCsv(session, records);
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
   const rawName = [session.title, session.version].filter(Boolean).join('_') || 'class-grades';
   const safeName = rawName.replace(/[^\u0590-\u05FFa-zA-Z0-9_-]+/g, '_');
-  a.href = url;
-  a.download = `${safeName}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  triggerCsvDownload(csv, `${safeName}.csv`);
+}
+
+export function downloadMashovCsv(
+  session: Pick<QuizSession, 'title' | 'version'>,
+  records: readonly StoredScanRecord[],
+  rosters?: readonly ClassRoster[]
+): void {
+  const csv = buildMashovCsv(records, rosters);
+  const rawName = [session.title, session.version].filter(Boolean).join('_') || 'class-grades';
+  const safeName = rawName.replace(/[^\u0590-\u05FFa-zA-Z0-9_-]+/g, '_');
+  triggerCsvDownload(csv, `${safeName}_mashov.csv`);
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {

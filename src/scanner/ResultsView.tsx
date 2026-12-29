@@ -12,6 +12,7 @@ import {
   getVersionLabel,
   isMultiVersionPayload,
   sanitizeExternalUrl,
+  sanitizeQrStudentId,
 } from '../shared/qrCodec';
 import {
   SHEET_LAYOUT,
@@ -26,6 +27,7 @@ import {
   HEBREW_OPTIONS,
   type OptionIndex,
   type QuestionResult,
+  type QuizLocalMetadata,
   type ScanResult,
   type SessionQuestionAdjustments,
   type StoredScanRecord,
@@ -200,6 +202,7 @@ export function ResultsView({
   const scoreSummaryRef = useRef<HTMLDivElement | null>(null);
 
   const [studentNameInput, setStudentNameInput] = useState(scan.payload.s ?? '');
+  const [localQuizMeta, setLocalQuizMeta] = useState<QuizLocalMetadata | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptState | null>(null);
@@ -216,6 +219,28 @@ export function ResultsView({
     setSaveError(null);
     setDuplicatePrompt(null);
   }, [scan]);
+
+  // Load local-only quiz document link metadata for this quiz signature (links are never encoded in QR)
+  useEffect(() => {
+    let cancelled = false;
+    const signature = computeQuizSignature(scan.payload);
+    getGraderStore()
+      .getQuizLocalMetadata(signature)
+      .then((meta) => {
+        if (!cancelled) {
+          setLocalQuizMeta(meta);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLocalQuizMeta(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [scan.payload]);
 
   // Show compact sticky top score bar once the main score badge scrolls out of view
   useEffect(() => {
@@ -275,9 +300,14 @@ export function ResultsView({
   );
 
   const safeQuizUrl = useMemo(() => {
-    const raw = getPayloadUrlForVersion(scan.payload, selectedVersionIndex);
+    const localRaw = isMultiVersion
+      ? selectedVersionIndex !== null
+        ? localQuizMeta?.quizUrls?.[selectedVersionIndex]?.trim()
+        : undefined
+      : localQuizMeta?.quizUrl?.trim();
+    const raw = localRaw || getPayloadUrlForVersion(scan.payload, selectedVersionIndex);
     return raw ? sanitizeExternalUrl(raw) : null;
-  }, [scan.payload, selectedVersionIndex]);
+  }, [isMultiVersion, localQuizMeta, scan.payload, selectedVersionIndex]);
 
   const flaggedQuestions = useMemo(
     () => graded.questions.filter((q) => q.needsReview),
@@ -310,6 +340,7 @@ export function ResultsView({
   const overrideCount = Object.keys(overrides).length;
   const defaultStudentName = `תלמיד #${existingSessionScanCount + 1}`;
   const hasQrStudentName = Boolean(scan.payload.s && scan.payload.s.trim().length > 0);
+  const qrStudentId = sanitizeQrStudentId(scan.payload.id);
   const activeVersionLabel =
     isMultiVersion && selectedVersionIndex !== null
       ? getVersionLabel(selectedVersionIndex)
@@ -353,6 +384,7 @@ export function ResultsView({
       const { session, record } = await getGraderStore().saveScan({
         payload: scan.payload,
         studentName: resolvedName,
+        studentId: qrStudentId,
         fromQrStudent: hasQrStudentName && resolvedName === scan.payload.s?.trim(),
         detectedVersionIndex:
           isMultiVersion && selectedVersionIndex !== null ? selectedVersionIndex : undefined,
@@ -394,7 +426,11 @@ export function ResultsView({
     const sessionSignature = computeQuizSignature(scan.payload);
 
     try {
-      const duplicates = await getGraderStore().findDuplicateScans(sessionSignature, resolvedName);
+      const duplicates = await getGraderStore().findDuplicateScans(
+        sessionSignature,
+        resolvedName,
+        qrStudentId
+      );
       if (duplicates.length > 0) {
         setDuplicatePrompt({
           existing: duplicates[0]!,
@@ -740,10 +776,20 @@ export function ResultsView({
             className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
           />
           {hasQrStudentName ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
-              <span>✓</span>
-              <span>זוהה אוטומטית מה-QR</span>
-            </span>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
+                <span>✓</span>
+                <span>זוהה אוטומטית מה-QR</span>
+              </span>
+              {qrStudentId && (
+                <span
+                  dir="ltr"
+                  className="inline-flex items-center rounded-full bg-slate-200 px-2.5 py-1 text-xs font-bold text-slate-800"
+                >
+                  ת.ז. {qrStudentId}
+                </span>
+              )}
+            </div>
           ) : (
             <span className="shrink-0 text-xs text-slate-500">
               ללא שם יישמר כ-<strong>{defaultStudentName}</strong>
@@ -763,8 +809,14 @@ export function ResultsView({
                 התלמיד כבר נסרק — להחליף את התוצאה או לשמור כרשומה נפרדת?
               </p>
               <p className="text-xs text-amber-900">
-                נמצאה תוצאה קודמת עבור <strong>{duplicatePrompt.resolvedName}</strong> (ציון קודם:{' '}
-                <strong>{duplicatePrompt.existing.scorePercent}</strong>
+                נמצאה תוצאה קודמת עבור <strong>{duplicatePrompt.resolvedName}</strong>
+                {duplicatePrompt.existing.studentId ? (
+                  <>
+                    {' '}
+                    (ת.ז. <span dir="ltr">{duplicatePrompt.existing.studentId}</span>)
+                  </>
+                ) : null}{' '}
+                (ציון קודם: <strong>{duplicatePrompt.existing.scorePercent}</strong>
                 {formatTimeHe(duplicatePrompt.existing.updatedAt)
                   ? ` • ${formatTimeHe(duplicatePrompt.existing.updatedAt)}`
                   : ''}

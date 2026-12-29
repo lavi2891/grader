@@ -101,7 +101,7 @@ describe('Smart Google URL compaction & expansion', () => {
 });
 
 describe('QR obfuscated payload codec', () => {
-  it('encrypts, obfuscates, randomizes IV, and round-trips Hebrew quiz metadata + Google Drive URL', async () => {
+  it('encrypts, obfuscates, randomizes IV, omits URLs from QR, and round-trips Hebrew quiz metadata', async () => {
     const driveUrl =
       'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view?usp=sharing';
     const input = {
@@ -121,19 +121,19 @@ describe('QR obfuscated payload codec', () => {
     // Obfuscated: does not contain plain title, answers, or URL
     expect(enc1.qrText).not.toContain(input.k);
     expect(enc1.qrText).not.toContain('drive.google.com');
-    expect(enc1.compactedUrl).toBe('gd:1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW');
 
     const decoded = await decodeQrPayload(enc1.qrText);
+    // Quiz URLs are strictly local app metadata and are never encoded into the QR
     expect(decoded).toEqual({
       t: input.t,
       v: input.v,
       k: input.k,
-      u: 'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view',
     });
+    expect('u' in decoded).toBe(false);
 
-    // Verify QR density stays compact (<= Version 9 at ECC M, >= 0.71 mm/module on 38mm box)
+    // Verify QR density stays compact (<= Version 8 at ECC M)
     const qr = QRCode.create(enc1.qrText, { errorCorrectionLevel: 'M' });
-    expect(qr.version).toBeLessThanOrEqual(9);
+    expect(qr.version).toBeLessThanOrEqual(8);
   });
 
   it('rejects foreign or tampered QR codes cleanly', async () => {
@@ -146,39 +146,62 @@ describe('QR obfuscated payload codec', () => {
     await expect(decodeQrPayload(tampered)).rejects.toThrow();
   });
 
-  it('round-trips optional Hebrew student name `s` while remaining backward compatible when omitted', async () => {
-    // Without `s` (Phase A sheet)
+  it('round-trips Hebrew student name `s` + compact `id` (preserving leading zeros) and remains backward compatible when omitted', async () => {
+    // Without `s` or `id` (Phase A sheet)
     const legacy = await encodeQrPayload({
       t: 'מבחן היסטוריה',
       v: 'טור א',
       k: '01230123',
       s: '   ',
+      id: '   ',
     });
     const decodedLegacy = await decodeQrPayload(legacy.qrText);
     expect(decodedLegacy.s).toBeUndefined();
+    expect(decodedLegacy.id).toBeUndefined();
     expect('s' in decodedLegacy).toBe(false);
+    expect('id' in decodedLegacy).toBe(false);
 
-    // With Hebrew student name + Drive URL + 30 questions
-    const named = await encodeQrPayload({
+    // Non-numeric studentId is ignored (strictly ASCII digits only)
+    const badId = await encodeQrPayload({
+      t: 'מבחן היסטוריה',
+      v: 'טור א',
+      k: '01230123',
+      s: 'נועה ישראלי',
+      id: 'abc-123',
+    });
+    const decodedBadId = await decodeQrPayload(badId.qrText);
+    expect(decodedBadId.s).toBe('נועה ישראלי');
+    expect(decodedBadId.id).toBeUndefined();
+
+    // With Hebrew student name + 9-digit Israeli ID with leading zero + 30 questions
+    const namedWithId = await encodeQrPayload({
       t: 'מבחן במתמטיקה — כיתה ח׳',
       v: 'טור א',
       k: '012301230123012301230123012301',
       u: 'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view?usp=sharing',
       s: '  נועה   ישראלי  ',
+      id: '034567891',
     });
 
-    expect(named.qrText.startsWith(QR_PREFIX)).toBe(true);
-    expect(named.qrText).not.toContain('נועה');
+    expect(namedWithId.qrText.startsWith(QR_PREFIX)).toBe(true);
+    expect(namedWithId.qrText).not.toContain('נועה');
+    expect(namedWithId.qrText).not.toContain('034567891');
 
-    const decodedNamed = await decodeQrPayload(named.qrText);
-    expect(decodedNamed.s).toBe('נועה ישראלי');
+    const decodedNamed = await decodeQrPayload(namedWithId.qrText);
+    expect(decodedNamed).toEqual({
+      t: 'מבחן במתמטיקה — כיתה ח׳',
+      v: 'טור א',
+      k: '012301230123012301230123012301',
+      s: 'נועה ישראלי',
+      id: '034567891',
+    });
 
-    // QR density should stay comfortably scannable (<= Version 10 at ECC M)
-    const qr = QRCode.create(named.qrText, { errorCorrectionLevel: 'M' });
-    expect(qr.version).toBeLessThanOrEqual(10);
+    // QR density stays very low (<= Version 9 at ECC M) because URLs are excluded
+    const qr = QRCode.create(namedWithId.qrText, { errorCorrectionLevel: 'M' });
+    expect(qr.version).toBeLessThanOrEqual(9);
   });
 
-  it('round-trips multi-version (2-4) ks + compacted us + student name inside GR1:', async () => {
+  it('round-trips multi-version (2-4) ks + studentName + studentId inside GR1: while omitting us from QR', async () => {
     const urlA =
       'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view?usp=sharing';
     const urlC =
@@ -195,49 +218,41 @@ describe('QR obfuscated payload codec', () => {
       ks,
       us: [urlA, '', urlC],
       s: 'נועה ישראלי',
+      id: '001234567',
     });
 
     expect(encoded.qrText.startsWith(QR_PREFIX)).toBe(true);
     expect(encoded.qrText).not.toContain(ks[0]!);
     expect(encoded.qrText).not.toContain('drive.google.com');
-    expect(encoded.compactedUrls).toEqual([
-      'gd:1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW',
-      '',
-      'gdoc:9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD',
-    ]);
+    expect(encoded.qrText).not.toContain('001234567');
 
     const decoded = await decodeQrPayload(encoded.qrText);
     expect(decoded).toEqual({
       t: 'מבחן רב-טורי במתמטיקה',
       ks,
-      us: [
-        'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view',
-        '',
-        'https://docs.google.com/document/d/9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD/edit',
-      ],
       s: 'נועה ישראלי',
+      id: '001234567',
     });
     expect('k' in decoded).toBe(false);
     expect('v' in decoded).toBe(false);
+    expect('us' in decoded).toBe(false);
 
-    // Helper functions
+    // Helper functions (including legacy payload URL resolution)
     expect(isMultiVersionPayload(decoded)).toBe(true);
     expect(getPayloadVersionCount(decoded)).toBe(3);
     expect(getPayloadQuestionCount(decoded)).toBe(20);
     expect(getPayloadKeyForVersion(decoded, 0)).toBe(ks[0]);
     expect(getPayloadKeyForVersion(decoded, 2)).toBe(ks[2]);
     expect(getPayloadKeyForVersion(decoded, 3)).toBeUndefined();
-    expect(getPayloadUrlForVersion(decoded, 0)).toBe(
-      'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view'
-    );
-    expect(getPayloadUrlForVersion(decoded, 1)).toBeUndefined();
-    expect(getPayloadUrlForVersion(decoded, 2)).toBe(
-      'https://docs.google.com/document/d/9Z8y7X6w5V4u3T2s1R0qPoNmLkJiHgFeD/edit'
-    );
+    expect(
+      getPayloadUrlForVersion({ ks, us: [urlA, '', urlC] }, 0)
+    ).toBe(urlA);
+    expect(getPayloadUrlForVersion({ ks, us: [urlA, '', urlC] }, 1)).toBeUndefined();
+    expect(getPayloadUrlForVersion({ ks, us: [urlA, '', urlC] }, 2)).toBe(urlC);
     expect(getVersionLabel(1)).toBe('טור ב');
     expect(getMultiVersionSummaryLabel(3)).toBe('טורים א–ג');
 
-    // 4-version x 30-question named sheet without URLs stays comfortably scannable (<= Version 10)
+    // 4-version x 30-question named sheet with studentId stays comfortably scannable (<= Version 10)
     const fourVersions = await encodeQrPayload({
       t: 'מבחן מסכם במדעים — כיתה ט׳',
       ks: [
@@ -247,12 +262,13 @@ describe('QR obfuscated payload codec', () => {
         '301230123012301230123012301230',
       ],
       s: 'נועה ישראלי',
+      id: '034567891',
     });
     const qr = QRCode.create(fourVersions.qrText, { errorCorrectionLevel: 'M' });
     expect(qr.version).toBeLessThanOrEqual(10);
   });
 
-  it('rejects invalid multi-version payloads (mismatched lengths, <2 or >4 versions, XSS URLs)', async () => {
+  it('rejects invalid multi-version payloads (mismatched lengths, <2 or >4 versions)', async () => {
     await expect(
       encodeQrPayload({ t: 'בוחן', ks: ['0123'] })
     ).rejects.toThrow();
@@ -264,10 +280,6 @@ describe('QR obfuscated payload codec', () => {
     await expect(
       encodeQrPayload({ t: 'בוחן', ks: ['0123', '012'] })
     ).rejects.toThrow(/אותו מספר שאלות/);
-
-    await expect(
-      encodeQrPayload({ t: 'בוחן', ks: ['0123', '1230'], us: ['javascript:alert(1)'] })
-    ).rejects.toThrow();
   });
 
   it('omits w and b completely for default equal-weight quizzes and round-trips custom weights & bonus', async () => {

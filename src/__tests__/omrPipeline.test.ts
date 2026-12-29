@@ -512,14 +512,12 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
 
       // 30-question answer key spanning both RTL columns
       const answerKey = '012301230123012301230123012301';
-      const driveUrl =
-        'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view?usp=sharing';
-
       const encoded = await encodeQrPayload({
         t: 'מבחן מסכם במתמטיקה',
         v: 'טור א',
         k: answerKey,
-        u: driveUrl,
+        s: 'נועה ישראלי',
+        id: '034567891',
       });
 
       const marks: BubbleMark[] = [];
@@ -579,7 +577,8 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
         t: 'מבחן מסכם במתמטיקה',
         v: 'טור א',
         k: answerKey,
-        u: 'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view',
+        s: 'נועה ישראלי',
+        id: '034567891',
       });
 
       expect(result.totalCount).toBe(30);

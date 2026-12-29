@@ -310,10 +310,12 @@ export interface EncodedQrResult {
 }
 
 export const MAX_STUDENT_NAME_LENGTH = 60;
+export const MAX_STUDENT_ID_LENGTH = 15;
 export const MIN_MULTI_VERSIONS = 2;
 export const MAX_MULTI_VERSIONS = 4;
 
 const COMPACT_KEY_REGEX = /^[0-3]{1,30}$/;
+const ASCII_DIGITS_ID_REGEX = new RegExp(`^\\d{1,${MAX_STUDENT_ID_LENGTH}}$`);
 
 export function isMultiVersionPayload(payload: Pick<QrPayload, 'ks'>): boolean {
   return Array.isArray(payload.ks) && payload.ks.length >= MIN_MULTI_VERSIONS;
@@ -374,6 +376,20 @@ export function sanitizeQrStudentName(raw: string | undefined): string | undefin
   return collapsed.slice(0, MAX_STUDENT_NAME_LENGTH);
 }
 
+/**
+ * Sanitizes a student ID (ת.ז.) to strictly ASCII digits while preserving leading zeros
+ * (e.g. "034567891" -> "034567891", "034-567-891" -> "034567891").
+ * Returns undefined for empty or non-numeric inputs.
+ */
+export function sanitizeQrStudentId(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().replace(/^'+/, '').replace(/[\s-]+/g, '');
+  if (!cleaned || !ASCII_DIGITS_ID_REGEX.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
 export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResult> {
   const title = payload.t.trim();
   if (!title) {
@@ -381,8 +397,6 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
   }
 
   let wireObj: QrPayload;
-  let compactedUrl: string | undefined;
-  let compactedUrls: string[] | undefined;
 
   if (Array.isArray(payload.ks) && payload.ks.length > 0) {
     if (payload.ks.length < MIN_MULTI_VERSIONS || payload.ks.length > MAX_MULTI_VERSIONS) {
@@ -406,23 +420,6 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
       t: title,
       ks: cleanedKeys,
     };
-
-    if (Array.isArray(payload.us) && payload.us.length > 0) {
-      if (payload.us.length > cleanedKeys.length) {
-        throw new Error('מספר הקישורים גדול ממספר הטורים במבחן.');
-      }
-      const compactedList = payload.us.map((rawUrl) => {
-        const trimmed = rawUrl.trim();
-        return trimmed.length > 0 ? compactQuizUrl(trimmed) : '';
-      });
-      while (compactedList.length > 0 && compactedList[compactedList.length - 1] === '') {
-        compactedList.pop();
-      }
-      if (compactedList.length > 0) {
-        wireObj.us = compactedList;
-        compactedUrls = compactedList;
-      }
-    }
   } else {
     const version = (payload.v ?? '').trim();
     const key = (payload.k ?? '').trim();
@@ -436,16 +433,16 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
       v: version,
       k: key,
     };
-
-    if (payload.u && payload.u.trim().length > 0) {
-      compactedUrl = compactQuizUrl(payload.u);
-      wireObj.u = compactedUrl;
-    }
   }
 
   const studentName = sanitizeQrStudentName(payload.s);
   if (studentName) {
     wireObj.s = studentName;
+  }
+
+  const studentId = sanitizeQrStudentId(payload.id);
+  if (studentId) {
+    wireObj.id = studentId;
   }
 
   const questionCount = getPayloadQuestionCount(wireObj);
@@ -492,8 +489,6 @@ export async function encodeQrPayload(payload: QrPayload): Promise<EncodedQrResu
     rawJsonBytes: jsonBytes.byteLength,
     wireBytes: wire.byteLength,
     wasCompressed: useCompressed,
-    compactedUrl,
-    compactedUrls,
   };
 }
 
@@ -628,6 +623,13 @@ export async function decodeQrPayload(qrText: string): Promise<QrPayload> {
     const studentName = sanitizeQrStudentName(obj.s);
     if (studentName) {
       result.s = studentName;
+    }
+  }
+
+  if (typeof obj.id === 'string') {
+    const studentId = sanitizeQrStudentId(obj.id);
+    if (studentId) {
+      result.id = studentId;
     }
   }
 

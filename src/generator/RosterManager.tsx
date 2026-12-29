@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ClassRoster } from '../shared/types';
+import type { ClassRoster, RosterStudent } from '../shared/types';
 import { getGraderStore } from '../storage/db';
-import { normalizeStudentName, parseStudentLines } from '../storage/signature';
+import {
+  formatStudentLines,
+  normalizeStudentName,
+  parseStudentLines,
+} from '../storage/signature';
 
 export interface RosterSelection {
-  students: string[];
+  students: RosterStudent[];
   /** Present only when a saved class roster is active (pre-printed on the "כיתה:" line) */
   savedClassName?: string;
 }
@@ -23,6 +27,10 @@ export function RosterManager({ onChange }: RosterManagerProps) {
   const [isSaving, setIsSaving] = useState(false);
 
   const parsed = useMemo(() => parseStudentLines(namesText), [namesText]);
+  const studentsWithIdCount = useMemo(
+    () => parsed.students.filter((s) => Boolean(s.studentId)).length,
+    [parsed.students]
+  );
 
   const selectedRoster = useMemo(
     () => rosters.find((r) => r.id === selectedRosterId) ?? null,
@@ -69,22 +77,22 @@ export function RosterManager({ onChange }: RosterManagerProps) {
     const found = rosters.find((r) => r.id === id);
     if (found) {
       setRosterName(found.name);
-      setNamesText(found.students.join('\n'));
+      setNamesText(formatStudentLines(found.students));
     }
   }
 
   function handleDeduplicate() {
     const seen = new Set<string>();
-    const unique: string[] = [];
+    const unique: RosterStudent[] = [];
     for (const s of parsed.students) {
-      const norm = normalizeStudentName(s);
-      if (!seen.has(norm)) {
-        seen.add(norm);
+      const key = `${normalizeStudentName(s.name)}|${s.studentId ?? ''}`;
+      if (!seen.has(key)) {
+        seen.add(key);
         unique.push(s);
       }
     }
-    setNamesText(unique.join('\n'));
-    setStatusMessage('הוסרו שמות כפולים מהרשימה.');
+    setNamesText(formatStudentLines(unique));
+    setStatusMessage('הוסרו שורות כפולות מהרשימה.');
   }
 
   async function handleSaveRoster() {
@@ -145,12 +153,19 @@ export function RosterManager({ onChange }: RosterManagerProps) {
         <div>
           <h3 className="text-sm font-bold text-slate-900">רשימת תלמידים להדפסה שמית</h3>
           <p className="text-xs text-slate-600">
-            הדבק שמות מאקסל או ממשו״ב (שם אחד בכל שורה) — כל תלמיד/ה יקבל דף A4 עם שמו בכותרת וב-QR.
+            הדבק מאקסל או ממשו״ב (שם בלבד, או שם + ת.ז. / ת.ז. + שם) — כל דף A4 מקבל שם ות.ז. מוצפנים ב-QR.
           </p>
         </div>
-        <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-bold text-blue-800">
-          {parsed.students.length} {parsed.students.length === 1 ? 'תלמיד/ה' : 'תלמידים'}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-bold text-blue-800">
+            {parsed.students.length} {parsed.students.length === 1 ? 'תלמיד/ה' : 'תלמידים'}
+          </span>
+          {studentsWithIdCount > 0 && (
+            <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-800">
+              {studentsWithIdCount} עם ת.ז.
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Saved Class Roster Selector */}
@@ -191,10 +206,10 @@ export function RosterManager({ onChange }: RosterManagerProps) {
         )}
       </div>
 
-      {/* Paste Student Names Textarea */}
+      {/* Paste Student Names (+ optional ת.ז.) Textarea */}
       <div>
         <label htmlFor="student-names-input" className="block text-xs font-semibold text-slate-700">
-          שמות התלמידים (שורה לכל תלמיד/ה)
+          שמות התלמידים ות.ז. אופציונלית (שורה לכל תלמיד/ה)
         </label>
         <textarea
           id="student-names-input"
@@ -204,16 +219,20 @@ export function RosterManager({ onChange }: RosterManagerProps) {
             setNamesText(e.target.value);
             setStatusMessage(null);
           }}
-          placeholder={'נועה ישראלי\nיוסי כהן\nדנה לוי'}
+          placeholder={'נועה ישראלי\t034567891\nיוסי כהן\t098765432\nדנה לוי'}
           className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm leading-relaxed text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
         />
       </div>
 
-      {/* Duplicate Warning */}
+      {/* Inline Warning for Same-Name Students Without Distinct studentIds */}
       {parsed.duplicateNames.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+        >
           <span>
-            שמות כפולים ברשימה: <strong>{parsed.duplicateNames.join(', ')}</strong>
+            שמות כפולים ללא ת.ז. שונה: <strong>{parsed.duplicateNames.join(', ')}</strong> — הוסף
+            ת.ז. כדי להבדיל ביניהם בסריקה ובייצוא.
           </span>
           <button
             type="button"
