@@ -672,7 +672,7 @@ export function ScannerView({
         const result = await gradeAnswerSheetImage(image);
         const nowMs = Date.now();
         const fingerprint = buildSheetFingerprint(result);
-        const isGenericSheet = !result.payload.s?.trim();
+        const isGenericSheet = !result.payload.s?.trim() && !result.payload.id?.trim();
 
         // Safety-net same-sheet debounce after full decode
         if (

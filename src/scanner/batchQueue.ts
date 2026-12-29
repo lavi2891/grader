@@ -1,5 +1,9 @@
 import { applyManualOverrides, regradeScanForVersion } from '../omr/pipeline';
-import { getVersionLabel, isMultiVersionPayload } from '../shared/qrCodec';
+import {
+  getVersionLabel,
+  isMultiVersionPayload,
+  sanitizeQrStudentId,
+} from '../shared/qrCodec';
 import type {
   OptionIndex,
   ScanResult,
@@ -101,7 +105,7 @@ export function createEmptyBatchStats(): BatchSessionStats {
 /**
  * Builds a deterministic fingerprint for same-sheet debouncing in live batch mode.
  * Prefers the exact raw `GR1:` QR string (unique per printed named sheet due to AES-GCM random IV),
- * falling back to quiz signature + student name + detected answers.
+ * falling back to quiz signature + student ID/name + detected answers.
  */
 export function buildSheetFingerprint(
   scan: Pick<ScanResult, 'rawQrText' | 'payload' | 'questions' | 'versionDetection'>
@@ -110,7 +114,11 @@ export function buildSheetFingerprint(
     return scan.rawQrText.trim();
   }
   const sig = computeQuizSignature(scan.payload);
+  const studentId = sanitizeQrStudentId(scan.payload.id);
   const studentNorm = normalizeStudentName(scan.payload.s ?? '');
+  if (studentId) {
+    return `${sig}|id:${studentId}|s:${studentNorm}`;
+  }
   if (studentNorm) {
     return `${sig}|s:${studentNorm}`;
   }
@@ -232,6 +240,7 @@ export async function processScanForBatch(
 
   const existingAdjustments = existingSession?.questionAdjustments;
   const studentName = scan.payload.s?.trim().replace(/\s+/g, ' ') ?? '';
+  const studentId = sanitizeQrStudentId(scan.payload.id);
   const multiVersion = isMultiVersionPayload(scan.payload);
   const detectedVersionIndex: OptionIndex | undefined =
     multiVersion &&
@@ -277,8 +286,8 @@ export async function processScanForBatch(
   if (blankCount > 0) {
     reasons.push('blank_questions');
   }
-  if (studentName) {
-    const duplicates = await store.findDuplicateScans(sessionSignature, studentName);
+  if (studentId || studentName) {
+    const duplicates = await store.findDuplicateScans(sessionSignature, studentName, studentId);
     if (duplicates.length > 0) {
       reasons.push('duplicate_student');
       duplicateExistingRecord = duplicates[0];
@@ -289,6 +298,7 @@ export async function processScanForBatch(
     const { session, record } = await store.saveScan({
       payload: scan.payload,
       studentName,
+      studentId,
       fromQrStudent: true,
       detectedVersionIndex,
       versionLabel:

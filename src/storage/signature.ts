@@ -1,4 +1,9 @@
-import { MAX_STUDENT_NAME_LENGTH, isMultiVersionPayload } from '../shared/qrCodec';
+import {
+  MAX_STUDENT_ID_LENGTH,
+  MAX_STUDENT_NAME_LENGTH,
+  isMultiVersionPayload,
+  sanitizeQrStudentId,
+} from '../shared/qrCodec';
 import {
   areAllWeightsOne,
   gradeAnswersWithRules,
@@ -11,6 +16,7 @@ import type {
   QrPayload,
   QuestionAdjustment,
   QuizSession,
+  RosterStudent,
 } from '../shared/types';
 
 function buildScoringSignatureSuffix(
@@ -89,43 +95,177 @@ export function normalizeStudentName(name: string): string {
   return name.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+function cleanStudentDisplayName(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').slice(0, MAX_STUDENT_NAME_LENGTH).trim();
+}
+
+function stripWrappingQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  return trimmed;
+}
+
+const ROSTER_ID_CELL_REGEX = new RegExp(`^\\d{5,${MAX_STUDENT_ID_LENGTH}}$`);
+
+function parseStudentIdCell(rawCell: string): string | undefined {
+  const unquoted = stripWrappingQuotes(rawCell);
+  const cleaned = unquoted.replace(/^'+/, '').replace(/[\s-]+/g, '');
+  if (!ROSTER_ID_CELL_REGEX.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+/**
+ * Normalizes a single roster student entry from either structured `{ name, studentId? }`
+ * or legacy `string` format stored in older IndexedDB rosters.
+ */
+export function normalizeRosterStudent(entry: unknown): RosterStudent | null {
+  if (typeof entry === 'string') {
+    const name = cleanStudentDisplayName(entry);
+    return name ? { name } : null;
+  }
+  if (typeof entry === 'object' && entry !== null) {
+    const obj = entry as { name?: unknown; studentId?: unknown };
+    if (typeof obj.name !== 'string') return null;
+    const name = cleanStudentDisplayName(obj.name);
+    if (!name) return null;
+    const studentId =
+      typeof obj.studentId === 'string' ? sanitizeQrStudentId(obj.studentId) : undefined;
+    return studentId ? { name, studentId } : { name };
+  }
+  return null;
+}
+
+/**
+ * Normalizes an array of structured or legacy `string[]` student entries into `RosterStudent[]`.
+ */
+export function normalizeRosterStudents(raw: unknown): RosterStudent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RosterStudent[] = [];
+  for (const item of raw) {
+    const normalized = normalizeRosterStudent(item);
+    if (normalized) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+/**
+ * Formats structured roster students back to newline-separated text (`name\tstudentId` when ID exists)
+ * so leading zeros are preserved and round-tripped cleanly through `parseStudentLines`.
+ */
+export function formatStudentLines(students: readonly RosterStudent[]): string {
+  return students
+    .map((student) => (student.studentId ? `${student.name}\t${student.studentId}` : student.name))
+    .join('\n');
+}
+
 export interface ParsedStudentLines {
-  students: string[];
+  students: RosterStudent[];
+  /**
+   * Display names shared by 2+ students that do NOT all have distinct `studentId`s
+   * (either missing ID on at least one student, or identical ID on both).
+   */
   duplicateNames: string[];
 }
 
 /**
- * Parses a newline-separated list of student names (e.g. pasted from Excel or Mashov).
- * - Trims whitespace and converts pasted tab separators into a single space.
- * - Ignores empty lines.
- * - Caps each student name to MAX_STUDENT_NAME_LENGTH so QR density stays compact.
- * - Reports any duplicate normalized names without silently dropping rows.
+ * Parses a newline-separated list of students pasted from Excel or Mashov:
+ * - Supports single-column names (`נועה ישראלי`) and multi-column pastes (`שם\tת.ז.`, `ת.ז.\tשם`,
+ *   `שם, ת.ז.`, `ת.ז., שם`, or `ת.ז.\tשם פרטי\tשם משפחה`).
+ * - Keeps `studentId` strictly as an ASCII digit string so leading zeros (e.g. `034567891`) are never stripped.
+ * - Ignores empty lines and caps student names to `MAX_STUDENT_NAME_LENGTH`.
+ * - Flags duplicate names ONLY when the same-named students lack distinct `studentId`s.
  */
 export function parseStudentLines(rawText: string): ParsedStudentLines {
   const lines = rawText.split(/\r?\n/);
-  const students: string[] = [];
-  const seen = new Set<string>();
-  const duplicateSet = new Set<string>();
-  const duplicateNames: string[] = [];
+  const students: RosterStudent[] = [];
 
   for (const line of lines) {
-    const cleaned = line
-      .replace(/\t+/g, ' ')
-      .trim()
-      .replace(/\s+/g, ' ')
-      .slice(0, MAX_STUDENT_NAME_LENGTH)
-      .trim();
-    if (!cleaned) continue;
+    const trimmedLine = line.trim();
+    if (!trimmedLine) continue;
 
-    students.push(cleaned);
-    const norm = normalizeStudentName(cleaned);
-    if (seen.has(norm)) {
-      if (!duplicateSet.has(norm)) {
-        duplicateSet.add(norm);
-        duplicateNames.push(cleaned);
+    let name = '';
+    let studentId: string | undefined;
+
+    if (trimmedLine.includes('\t')) {
+      const cells = trimmedLine
+        .split('\t')
+        .map(stripWrappingQuotes)
+        .filter((cell) => cell.length > 0);
+      if (cells.length >= 2) {
+        const idIdx = cells.findIndex((cell) => parseStudentIdCell(cell) !== undefined);
+        if (idIdx >= 0) {
+          const parsedId = parseStudentIdCell(cells[idIdx]!)!;
+          const nameParts = cells.filter((_, idx) => idx !== idIdx);
+          const candidateName = cleanStudentDisplayName(nameParts.join(' '));
+          if (candidateName) {
+            name = candidateName;
+            studentId = parsedId;
+          } else {
+            name = cleanStudentDisplayName(cells.join(' '));
+          }
+        } else {
+          name = cleanStudentDisplayName(cells.join(' '));
+        }
+      } else {
+        name = cleanStudentDisplayName(cells[0] ?? '');
+      }
+    } else if (trimmedLine.includes(',')) {
+      const cells = trimmedLine
+        .split(',')
+        .map(stripWrappingQuotes)
+        .filter((cell) => cell.length > 0);
+      if (cells.length >= 2) {
+        const idIdx = cells.findIndex((cell) => parseStudentIdCell(cell) !== undefined);
+        if (idIdx >= 0) {
+          const parsedId = parseStudentIdCell(cells[idIdx]!)!;
+          const nameParts = cells.filter((_, idx) => idx !== idIdx);
+          const candidateName = cleanStudentDisplayName(nameParts.join(' '));
+          if (candidateName) {
+            name = candidateName;
+            studentId = parsedId;
+          } else {
+            name = cleanStudentDisplayName(trimmedLine);
+          }
+        } else {
+          // Preserve comma when no ID column is present (e.g. "ישראלי, נועה")
+          name = cleanStudentDisplayName(trimmedLine);
+        }
+      } else {
+        name = cleanStudentDisplayName(trimmedLine);
       }
     } else {
-      seen.add(norm);
+      name = cleanStudentDisplayName(stripWrappingQuotes(trimmedLine));
+    }
+
+    if (!name) continue;
+    students.push(studentId ? { name, studentId } : { name });
+  }
+
+  // Group by normalized name to flag only same-name collisions lacking distinct studentIds
+  const groups = new Map<string, RosterStudent[]>();
+  for (const student of students) {
+    const norm = normalizeStudentName(student.name);
+    const group = groups.get(norm);
+    if (group) {
+      group.push(student);
+    } else {
+      groups.set(norm, [student]);
+    }
+  }
+
+  const duplicateNames: string[] = [];
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const allHaveId = group.every((s) => Boolean(s.studentId));
+    const uniqueIds = new Set(group.map((s) => s.studentId).filter(Boolean));
+    if (!allHaveId || uniqueIds.size < group.length) {
+      duplicateNames.push(group[0]!.name);
     }
   }
 

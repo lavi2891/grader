@@ -268,6 +268,57 @@ describe('Batch scanning classification & exceptions routing', () => {
     expect(saved[0]!.scorePercent).toBe(100);
   });
 
+  it('auto-saves two same-name students with distinct studentIds cleanly and flags duplicate only when studentId matches', async () => {
+    const store = createMemoryStore();
+    const studentA = makeSyntheticScan({
+      payload: { t: 'מבחן אנגלית', k: '0123', s: 'נועה ישראלי', id: '034567891' },
+      rawQrText: 'GR1:NOA_ID_1',
+      answers: [0, 1, 2, 3],
+    });
+    const studentB = makeSyntheticScan({
+      payload: { t: 'מבחן אנגלית', k: '0123', s: 'נועה ישראלי', id: '009876543' },
+      rawQrText: 'GR1:NOA_ID_2',
+      answers: [0, 1, 2, 0],
+    });
+
+    const outcomeA = await processScanForBatch(studentA, store);
+    expect(outcomeA.outcome).toBe('auto_saved');
+    if (outcomeA.outcome !== 'auto_saved') return;
+    expect(outcomeA.record.studentId).toBe('034567891');
+
+    // Second student with identical name but distinct studentId auto-saves without duplicate alert
+    const outcomeB = await processScanForBatch(studentB, store, {
+      expectedSessionSignature: outcomeA.sessionSignature,
+    });
+    expect(outcomeB.outcome).toBe('auto_saved');
+    if (outcomeB.outcome !== 'auto_saved') return;
+    expect(outcomeB.record.studentId).toBe('009876543');
+
+    const saved = await store.listScansForSession(outcomeA.sessionSignature);
+    expect(saved).toHaveLength(2);
+    expect(saved.map((r) => r.studentId)).toEqual(['034567891', '009876543']);
+
+    // Re-scanning studentA (same studentId) DOES route to duplicate_student and references studentA
+    const rescanA = makeSyntheticScan({
+      payload: { t: 'מבחן אנגלית', k: '0123', s: 'נועה ישראלי', id: '034567891' },
+      rawQrText: 'GR1:NOA_ID_1_RESCAN',
+      answers: [0, 0, 0, 0],
+    });
+    const outcomeRescan = await processScanForBatch(rescanA, store, {
+      expectedSessionSignature: outcomeA.sessionSignature,
+    });
+    expect(outcomeRescan.outcome).toBe('exception');
+    if (outcomeRescan.outcome !== 'exception') return;
+    expect(outcomeRescan.item.reasons).toEqual(['duplicate_student']);
+    expect(outcomeRescan.item.duplicateExistingRecord?.id).toBe(outcomeA.record.id);
+    expect(outcomeRescan.item.duplicateExistingRecord?.studentId).toBe('034567891');
+
+    // Fallback fingerprints without rawQrText distinguish same-name students by studentId
+    const fpA = buildSheetFingerprint({ ...studentA, rawQrText: undefined });
+    const fpB = buildSheetFingerprint({ ...studentB, rawQrText: undefined });
+    expect(fpA).not.toBe(fpB);
+  });
+
   it('routes sheets with any blank active question to manual review without auto-saving', async () => {
     const store = createMemoryStore();
     const scan = makeSyntheticScan({

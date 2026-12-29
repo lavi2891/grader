@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { optionIndexToHebrew } from '../shared/answerKey';
 import {
+  MAX_STUDENT_ID_LENGTH,
   MAX_STUDENT_NAME_LENGTH,
   getVersionLabel,
   sanitizeExternalUrl,
@@ -33,7 +34,12 @@ import {
   sortScanRecords,
   type GradesSortMode,
 } from './analytics';
-import { buildClipboardTsv, copyTextToClipboard, downloadExcelCsv } from './exportGrades';
+import {
+  buildClipboardTsv,
+  copyTextToClipboard,
+  downloadExcelCsv,
+  downloadMashovCsv,
+} from './exportGrades';
 
 export interface ClassResultsViewProps {
   selectedSessionSignature: string | null;
@@ -88,6 +94,7 @@ export function ClassResultsView({
   // Inline row editor state
   const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
   const [editStudentName, setEditStudentName] = useState('');
+  const [editStudentId, setEditStudentId] = useState('');
   const [editAnswers, setEditAnswers] = useState<(OptionIndex | null)[]>([]);
   const [editVersionIndex, setEditVersionIndex] = useState<OptionIndex | undefined>(undefined);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
@@ -405,6 +412,7 @@ export function ClassResultsView({
   function startEditingRow(rec: StoredScanRecord) {
     setEditingRecordId(rec.id);
     setEditStudentName(rec.studentName);
+    setEditStudentId(rec.studentId ?? '');
     setEditAnswers([...rec.answers]);
     setEditVersionIndex(rec.detectedVersionIndex);
   }
@@ -412,6 +420,7 @@ export function ClassResultsView({
   function cancelEditingRow() {
     setEditingRecordId(null);
     setEditStudentName('');
+    setEditStudentId('');
     setEditAnswers([]);
     setEditVersionIndex(undefined);
   }
@@ -423,6 +432,7 @@ export function ClassResultsView({
     try {
       await getGraderStore().updateScanRecord(editingRecordId, {
         studentName: editStudentName,
+        studentId: editStudentId,
         answers: editAnswers,
         detectedVersionIndex: isMultiVersion ? editVersionIndex : undefined,
       });
@@ -468,6 +478,17 @@ export function ClassResultsView({
   function handleDownloadCsv() {
     if (!activeSession || sortedRecords.length === 0) return;
     downloadExcelCsv(activeSession, sortedRecords);
+  }
+
+  async function handleDownloadMashovCsv() {
+    if (!activeSession || records.length === 0) return;
+    let rosters = [] as Awaited<ReturnType<ReturnType<typeof getGraderStore>['listRosters']>>;
+    try {
+      rosters = await getGraderStore().listRosters();
+    } catch {
+      // Non-fatal; export proceeds using studentId values already on scan records
+    }
+    downloadMashovCsv(activeSession, records, rosters);
   }
 
   async function handleCopyTable() {
@@ -573,6 +594,15 @@ export function ClassResultsView({
 
         {/* Action Toolbar */}
         <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-4">
+          <button
+            type="button"
+            disabled={records.length === 0}
+            onClick={() => void handleDownloadMashovCsv()}
+            className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+          >
+            ייצוא למשו״ב
+          </button>
+
           <button
             type="button"
             disabled={sortedRecords.length === 0}
@@ -1295,6 +1325,15 @@ export function ClassResultsView({
                         <td className="px-3 py-3 font-bold text-slate-900">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span>{rec.studentName}</span>
+                            {rec.studentId && (
+                              <span
+                                dir="ltr"
+                                title="ת.ז."
+                                className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600"
+                              >
+                                {rec.studentId}
+                              </span>
+                            )}
                             {rec.fromQrStudent && (
                               <span
                                 title="שם זוהה אוטומטית מה-QR"
@@ -1362,7 +1401,7 @@ export function ClassResultsView({
                         </td>
                       </tr>
 
-                      {/* Inline Row Editor for Student Name, Version & Per-Question Answers */}
+                      {/* Inline Row Editor for Student Name, ID, Version & Per-Question Answers */}
                       {isEditing && (
                         <tr className="bg-blue-50/40">
                           <td colSpan={totalTableCols} className="p-4">
@@ -1380,7 +1419,24 @@ export function ClassResultsView({
                                   value={editStudentName}
                                   maxLength={MAX_STUDENT_NAME_LENGTH}
                                   onChange={(e) => setEditStudentName(e.target.value)}
-                                  className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                                  className="min-w-[180px] flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                                />
+                                <label
+                                  htmlFor={`edit-id-${rec.id}`}
+                                  className="text-xs font-bold text-slate-700"
+                                >
+                                  ת.ז.:
+                                </label>
+                                <input
+                                  id={`edit-id-${rec.id}`}
+                                  type="text"
+                                  dir="ltr"
+                                  inputMode="numeric"
+                                  value={editStudentId}
+                                  maxLength={MAX_STUDENT_ID_LENGTH}
+                                  placeholder="034567891"
+                                  onChange={(e) => setEditStudentId(e.target.value)}
+                                  className="w-36 rounded-xl border border-slate-300 px-3 py-1.5 text-left text-sm font-semibold text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
                                 />
                                 {isMultiVersion && (
                                   <div className="flex items-center gap-1.5">

@@ -6,8 +6,14 @@ import {
   computeMultiVersionItemAnalysis,
   sortScanRecords,
 } from '../results/analytics';
-import { UTF8_BOM, buildClipboardTsv, buildExcelCsv, escapeCsvField } from '../results/exportGrades';
-import type { OptionIndex, StoredScanRecord } from '../shared/types';
+import {
+  UTF8_BOM,
+  buildClipboardTsv,
+  buildExcelCsv,
+  buildMashovCsv,
+  escapeCsvField,
+} from '../results/exportGrades';
+import type { ClassRoster, OptionIndex, StoredScanRecord } from '../shared/types';
 
 function makeRecord(
   id: string,
@@ -16,7 +22,7 @@ function makeRecord(
   scorePercent: number,
   correctCount: number,
   scannedAt: number,
-  extra?: Partial<Pick<StoredScanRecord, 'detectedVersionIndex' | 'versionLabel'>>
+  extra?: Partial<Pick<StoredScanRecord, 'detectedVersionIndex' | 'versionLabel' | 'studentId'>>
 ): StoredScanRecord {
   return {
     id,
@@ -144,7 +150,7 @@ describe('Class analytics (KPIs, item/distractor breakdown, sorting)', () => {
   });
 });
 
-describe('Excel UTF-8 BOM CSV & TSV clipboard export', () => {
+describe('Excel UTF-8 BOM CSV, Mashov CSV preset, & TSV clipboard export', () => {
   it('prepends UTF-8 BOM, maps Hebrew answers, quotes commas, and neutralizes formula injection', () => {
     const records = [
       makeRecord('1', 'ישראלי, נועה', [0, 1, null, 3], 75, 3, Date.UTC(2026, 4, 1, 9, 30)),
@@ -259,5 +265,56 @@ describe('Excel UTF-8 BOM CSV & TSV clipboard export', () => {
       'שם תלמיד/ה\tציון\tנקודות\tמקסימום בסיס\tתשובות נכונות\tסה״כ שאלות\tש1\tש2\tש3'
     );
     expect(tsvLines[1]).toBe('נועה ישראלי\t110\t110\t100\t3\t3\tא\tב\tג');
+  });
+
+  it('builds a Mashov UTF-8 BOM CSV sorted alphabetically with leading-zero ת.ז. and safe roster fallback', () => {
+    const records = [
+      // Scanned with studentId directly in QR (leading zero)
+      makeRecord('1', 'נועה ישראלי', [0, 1], 95, 2, 1000, { studentId: '034567891' }),
+      // Older sheet without studentId -> resolved uniquely from local ClassRoster
+      makeRecord('2', 'אבי כהן', [0, 1], 88, 2, 2000),
+      // Older sheet without studentId, but TWO students share "דנה לוי" in roster -> stays blank (no misattribution)
+      makeRecord('3', 'דנה לוי', [0, 0], 70, 1, 3000),
+      // Unknown student not in any roster -> stays blank
+      makeRecord('4', 'גיל שרון', [0, 1], 100, 2, 4000),
+      // Second "נועה ישראלי" with distinct QR studentId (double leading zero)
+      makeRecord('5', 'נועה ישראלי', [0, 0], 60, 1, 5000, { studentId: '001234567' }),
+    ];
+
+    const rosters: ClassRoster[] = [
+      {
+        id: 'r-1',
+        name: 'ח׳2',
+        students: [
+          { name: 'אבי כהן', studentId: '012345678' },
+          { name: 'דנה לוי', studentId: '099999991' },
+          { name: 'דנה לוי', studentId: '099999992' },
+        ],
+        createdAt: 100,
+        updatedAt: 200,
+      },
+    ];
+
+    const csv = buildMashovCsv(records, rosters);
+    expect(csv.startsWith(UTF8_BOM)).toBe(true);
+    expect(csv.endsWith('\r\n')).toBe(true);
+
+    const lines = csv.slice(1).trim().split('\r\n');
+    expect(lines).toEqual([
+      'ת.ז.,שם תלמיד/ה,ציון',
+      '012345678,אבי כהן,88',
+      ',גיל שרון,100',
+      ',דנה לוי,70',
+      '001234567,נועה ישראלי,60',
+      '034567891,נועה ישראלי,95',
+    ]);
+
+    // Full Excel CSV also includes ת.ז. column when any record has studentId, preserving leading zeros
+    const excelLines = buildExcelCsv({ answerKey: '01' }, [records[0]!])
+      .slice(1)
+      .trim()
+      .split('\r\n');
+    expect(excelLines[0]).toBe('שם תלמיד/ה,ת.ז.,ציון,תשובות נכונות,סה״כ שאלות,זמן סריקה,ש1,ש2');
+    expect(excelLines[1]).toContain('נועה ישראלי,034567891,95,2,2,');
   });
 });

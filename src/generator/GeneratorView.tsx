@@ -27,6 +27,8 @@ import {
 } from '../shared/scoring';
 import { SHEET_LAYOUT } from '../shared/sheetLayout';
 import { HEBREW_OPTIONS, type OptionIndex } from '../shared/types';
+import { getGraderStore } from '../storage/db';
+import { computeQuizSignature } from '../storage/signature';
 import { PrintableSheet } from './PrintableSheet';
 import { buildQrSvgData, type QrSvgData } from './qrSvg';
 import { RosterManager, type RosterSelection } from './RosterManager';
@@ -37,9 +39,8 @@ type VersionCount = 1 | 2 | 3 | 4;
 interface NamedBatchSheet {
   key: string;
   studentName: string;
+  studentId?: string;
   qrText: string;
-  compactedUrl?: string;
-  compactedUrls?: string[];
 }
 
 interface PendingFocusTarget {
@@ -366,7 +367,63 @@ export function GeneratorView() {
       : undefined;
   }, [customScoringEnabled, customScoringStats.bonusIndices]);
 
-  // Encode single-sheet QR (instant, only when all answers are complete & valid)
+  // Persist optional quiz document link(s) strictly as local app metadata (never encoded in QR or printed)
+  const persistLocalQuizLinks = useCallback(() => {
+    if (!isFormValid || !activeCompactKeys) return;
+    const hasAnyUrl = activeTrimmedUrls.some(Boolean);
+    if (!hasAnyUrl) return;
+
+    const expectedLen = activeCompactKeys[0]!.length;
+    const weightsForSig =
+      qrCustomWeights && qrCustomWeights.length === expectedLen ? qrCustomWeights : undefined;
+    const bonusForSig =
+      qrCustomBonus && qrCustomBonus.every((idx) => idx < expectedLen) ? qrCustomBonus : undefined;
+
+    const signature = computeQuizSignature(
+      isMultiVersion
+        ? {
+            t: title.trim(),
+            ks: activeCompactKeys,
+            w: weightsForSig,
+            b: bonusForSig,
+          }
+        : {
+            t: title.trim(),
+            v: '',
+            k: activeCompactKeys[0]!,
+            w: weightsForSig,
+            b: bonusForSig,
+          }
+    );
+
+    void getGraderStore()
+      .saveQuizLocalMetadata(
+        isMultiVersion
+          ? { signature, quizUrls: activeTrimmedUrls }
+          : { signature, quizUrl: activeTrimmedUrls[0] || undefined }
+      )
+      .catch(() => {
+        // Non-fatal; printing still succeeds offline
+      });
+  }, [
+    isFormValid,
+    activeCompactKeys,
+    activeTrimmedUrls,
+    isMultiVersion,
+    title,
+    qrCustomWeights,
+    qrCustomBonus,
+  ]);
+
+  useEffect(() => {
+    if (!isFormValid || !activeCompactKeys || !activeTrimmedUrls.some(Boolean)) return;
+    const timer = setTimeout(() => {
+      persistLocalQuizLinks();
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [isFormValid, activeCompactKeys, activeTrimmedUrls, persistLocalQuizLinks]);
+
+  // Encode single-sheet QR (instant, only when all answers are complete & valid — never encodes URLs)
   useEffect(() => {
     if (printMode !== 'single') return;
     let cancelled = false;
@@ -389,7 +446,6 @@ export function GeneratorView() {
       ? {
           t: title.trim(),
           ks: activeCompactKeys,
-          us: activeTrimmedUrls.some(Boolean) ? activeTrimmedUrls : undefined,
           w: weightsForQr,
           b: bonusForQr,
         }
@@ -397,7 +453,6 @@ export function GeneratorView() {
           t: title.trim(),
           v: '',
           k: activeCompactKeys[0]!,
-          u: activeTrimmedUrls[0] || undefined,
           w: weightsForQr,
           b: bonusForQr,
         };
@@ -424,13 +479,12 @@ export function GeneratorView() {
     isFormValid,
     isMultiVersion,
     activeCompactKeys,
-    activeTrimmedUrls,
     title,
     qrCustomWeights,
     qrCustomBonus,
   ]);
 
-  // Encode per-student QR codes in named batch mode (lightly debounced for smooth typing)
+  // Encode per-student QR codes in named batch mode (includes studentName + optional compact studentId; never encodes URLs)
   useEffect(() => {
     if (printMode !== 'named_class') return;
     let cancelled = false;
@@ -445,7 +499,6 @@ export function GeneratorView() {
     setIsEncodingBatch(true);
     const timer = setTimeout(() => {
       const trimmedTitle = title.trim();
-      const hasAnyMultiUrl = activeTrimmedUrls.some(Boolean);
       const expectedLen = activeCompactKeys[0]!.length;
       const weightsForQr =
         qrCustomWeights && qrCustomWeights.length === expectedLen ? qrCustomWeights : undefined;
@@ -455,14 +508,14 @@ export function GeneratorView() {
           : undefined;
 
       Promise.all(
-        rosterSelection.students.map(async (studentName, idx): Promise<NamedBatchSheet> => {
+        rosterSelection.students.map(async (student, idx): Promise<NamedBatchSheet> => {
           const encoded = await encodeQrPayload(
             isMultiVersion
               ? {
                   t: trimmedTitle,
                   ks: activeCompactKeys,
-                  us: hasAnyMultiUrl ? activeTrimmedUrls : undefined,
-                  s: studentName,
+                  s: student.name,
+                  id: student.studentId,
                   w: weightsForQr,
                   b: bonusForQr,
                 }
@@ -470,18 +523,17 @@ export function GeneratorView() {
                   t: trimmedTitle,
                   v: '',
                   k: activeCompactKeys[0]!,
-                  u: activeTrimmedUrls[0] || undefined,
-                  s: studentName,
+                  s: student.name,
+                  id: student.studentId,
                   w: weightsForQr,
                   b: bonusForQr,
                 }
           );
           return {
-            key: `${idx}-${studentName}`,
-            studentName,
+            key: `${idx}-${student.name}-${student.studentId ?? ''}`,
+            studentName: student.name,
+            studentId: student.studentId,
             qrText: encoded.qrText,
-            compactedUrl: encoded.compactedUrl,
-            compactedUrls: encoded.compactedUrls,
           };
         })
       )
@@ -510,7 +562,6 @@ export function GeneratorView() {
     isFormValid,
     isMultiVersion,
     activeCompactKeys,
-    activeTrimmedUrls,
     title,
     rosterSelection.students,
     qrCustomWeights,
@@ -546,10 +597,12 @@ export function GeneratorView() {
 
   const activePreviewSheet =
     printMode === 'named_class' ? (batchSheets[previewStudentIndex] ?? null) : null;
-  const activePreviewStudentName =
+  const activePreviewStudent =
     printMode === 'named_class'
-      ? (rosterSelection.students[previewStudentIndex] ?? '')
-      : undefined;
+      ? (rosterSelection.students[previewStudentIndex] ?? null)
+      : null;
+  const activePreviewStudentName = activePreviewStudent?.name;
+  const activePreviewStudentId = activePreviewStudent?.studentId;
 
   const canPrint =
     printMode === 'single'
@@ -772,12 +825,14 @@ export function GeneratorView() {
   function handlePrint() {
     if (!validateMissingAnswersBeforeAction()) return;
     if (!canPrint) return;
+    persistLocalQuizLinks();
     window.print();
   }
 
   function handleDownloadSvg() {
     if (!validateMissingAnswersBeforeAction()) return;
     if (!canPrint) return;
+    persistLocalQuizLinks();
     const svgEl = document.getElementById('printable-sheet-svg');
     if (!svgEl) return;
     const serializer = new XMLSerializer();
@@ -799,17 +854,6 @@ export function GeneratorView() {
   }
 
   const currentUrlValue = versionUrls[effectiveTab]!;
-  const currentCompactedUrl = isMultiVersion
-    ? printMode === 'single'
-      ? encodedQr?.compactedUrls?.[effectiveTab]
-      : batchSheets[0]?.compactedUrls?.[effectiveTab]
-    : printMode === 'single'
-      ? encodedQr?.compactedUrl
-      : batchSheets[0]?.compactedUrl;
-  const isUrlCompacted =
-    Boolean(currentCompactedUrl) &&
-    currentCompactedUrl !== currentUrlValue.trim() &&
-    /^(gd|gdf|gdoc|gslides|gsheets):/.test(currentCompactedUrl!);
 
   const activeMissingAlertHe =
     showMissingAlert && activeMissingQuestions.length > 0
@@ -1222,13 +1266,9 @@ export function GeneratorView() {
               />
               {activeUrlError ? (
                 <p className="mt-1 text-xs font-medium text-red-600">{activeUrlError}</p>
-              ) : isUrlCompacted ? (
-                <p className="mt-1 text-xs font-medium text-emerald-700">
-                  קישור Google כווץ אוטומטית ({currentCompactedUrl?.split(':')[0]}:) לשמירה על קוד QR נוח לסריקה.
-                </p>
               ) : (
                 <p className="mt-1 text-xs text-slate-500">
-                  קישור ל-Google Drive, Docs, Slides או PDF — יופיע ככפתור פתיחה במסך התוצאות לאחר הסריקה.
+                  נשמר מקומית במכשיר בלבד (לא מקודד ב-QR ולא מודפס על הדף) — יופיע ככפתור פתיחה במסך התוצאות.
                 </p>
               )}
             </div>
@@ -1555,7 +1595,7 @@ export function GeneratorView() {
                 </div>
                 {qrMetrics.version > 10 && (
                   <p className="mt-1 font-medium">
-                    הקישור, מספר הטורים או שם התלמיד מעלים את צפיפות ה-QR. מומלץ לקצר או להשמיט קישורים כדי לשפר את קלות הסריקה בטלפון.
+                    מספר הטורים, הניקוד המותאם או אורך השמות מעלים את צפיפות ה-QR. מומלץ לקצר כותרת ארוכה כדי לשפר את קלות הסריקה בטלפון.
                   </p>
                 )}
               </div>
@@ -1602,13 +1642,21 @@ export function GeneratorView() {
             {/* Student preview pager in named class mode */}
             {printMode === 'named_class' && rosterSelection.students.length > 0 && (
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs">
-                <div className="flex items-center gap-2 font-bold text-blue-950">
+                <div className="flex flex-wrap items-center gap-2 font-bold text-blue-950">
                   <span>
                     דף {previewStudentIndex + 1} מתוך {rosterSelection.students.length}:
                   </span>
                   <span className="rounded-md bg-white px-2 py-0.5 text-blue-800 shadow-2xs">
                     {activePreviewStudentName}
                   </span>
+                  {activePreviewStudentId && (
+                    <span
+                      dir="ltr"
+                      className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800"
+                    >
+                      ת.ז. {activePreviewStudentId}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button

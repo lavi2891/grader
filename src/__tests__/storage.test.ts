@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { createMemoryStore } from '../storage/db';
+import { createMemoryStore, normalizeStoredRoster } from '../storage/db';
 import {
   computeQuizSignature,
+  formatStudentLines,
   normalizeStudentName,
   parseStudentLines,
   recomputeScanGrading,
@@ -19,7 +20,7 @@ describe('Storage signature & roster line helpers', () => {
     expect(sigA).not.toBe(sigDifferentKey);
   });
 
-  it('parses pasted Excel/Mashov student lines, collapses tabs, skips blank lines, and flags duplicates', () => {
+  it('parses single-column names, collapses first/last tab columns, skips blank lines, and flags duplicate names without IDs', () => {
     const raw = `
       נועה\tישראלי
       
@@ -28,9 +29,50 @@ describe('Storage signature & roster line helpers', () => {
       נועה ישראלי
     `;
     const parsed = parseStudentLines(raw);
-    expect(parsed.students).toEqual(['נועה ישראלי', 'יוסי כהן', 'דנה לוי', 'נועה ישראלי']);
+    expect(parsed.students).toEqual([
+      { name: 'נועה ישראלי' },
+      { name: 'יוסי כהן' },
+      { name: 'דנה לוי' },
+      { name: 'נועה ישראלי' },
+    ]);
     expect(parsed.duplicateNames).toEqual(['נועה ישראלי']);
     expect(normalizeStudentName('  נועה   ישראלי ')).toBe('נועה ישראלי');
+  });
+
+  it('parses two-column Mashov/Excel pastes in both orders (tab & comma), preserves leading zeros, and distinguishes same-name students with distinct IDs', () => {
+    const raw = `
+      נועה ישראלי\t034567891
+      009876543\tנועה ישראלי
+      יוסי כהן, 012345678
+      000123456, דנה לוי
+      055512345\tאיתי\tמזרחי
+      "'044400011"\t"תמר בר"
+    `;
+    const parsed = parseStudentLines(raw);
+    expect(parsed.students).toEqual([
+      { name: 'נועה ישראלי', studentId: '034567891' },
+      { name: 'נועה ישראלי', studentId: '009876543' },
+      { name: 'יוסי כהן', studentId: '012345678' },
+      { name: 'דנה לוי', studentId: '000123456' },
+      { name: 'איתי מזרחי', studentId: '055512345' },
+      { name: 'תמר בר', studentId: '044400011' },
+    ]);
+    // Both "נועה ישראלי" entries have distinct studentIds -> NOT flagged as ambiguous duplicates
+    expect(parsed.duplicateNames).toEqual([]);
+
+    // Round-trip through formatStudentLines preserves leading zeros and names
+    const formatted = formatStudentLines(parsed.students);
+    expect(parseStudentLines(formatted)).toEqual(parsed);
+  });
+
+  it('flags duplicate names when any same-named student is missing a studentId or shares the same studentId', () => {
+    // One with ID, one without ID -> ambiguous
+    const mixed = parseStudentLines('נועה ישראלי\t034567891\nנועה ישראלי');
+    expect(mixed.duplicateNames).toEqual(['נועה ישראלי']);
+
+    // Same name + identical studentId -> duplicate
+    const sameId = parseStudentLines('נועה ישראלי\t034567891\nנועה ישראלי\t034567891');
+    expect(sameId.duplicateNames).toEqual(['נועה ישראלי']);
   });
 
   it('recomputes scan grading accurately after manual edits', () => {
@@ -43,28 +85,145 @@ describe('Storage signature & roster line helpers', () => {
 });
 
 describe('GraderStore (rosters, sessions, scans, duplicate guard)', () => {
-  it('supports class roster CRUD', async () => {
+  it('supports structured class roster CRUD and remains 100% backward compatible with legacy string[] rosters', async () => {
     const store = createMemoryStore();
+    // Legacy string[] input accepted and upgraded cleanly to RosterStudent[]
     const created = await store.saveRoster({
       name: 'ח׳2 — מתמטיקה',
       students: ['נועה ישראלי', 'יוסי כהן', 'דנה לוי'],
     });
     expect(created.id).toBeTruthy();
+    expect(created.students).toEqual([
+      { name: 'נועה ישראלי' },
+      { name: 'יוסי כהן' },
+      { name: 'דנה לוי' },
+    ]);
 
+    // Legacy IndexedDB raw record with string[] normalizes transparently
+    const legacyNormalized = normalizeStoredRoster({
+      id: 'legacy-1',
+      name: 'ט׳1',
+      students: ['  נועה   ישראלי ', 'יוסי כהן'],
+      createdAt: 1000,
+      updatedAt: 2000,
+    });
+    expect(legacyNormalized.students).toEqual([
+      { name: 'נועה ישראלי' },
+      { name: 'יוסי כהן' },
+    ]);
+
+    // Structured RosterStudent[] with leading-zero studentId persists cleanly
     const updated = await store.saveRoster({
       id: created.id,
       name: 'ח׳2 — מתמטיקה מואץ',
-      students: ['נועה ישראלי', 'יוסי כהן'],
+      students: [
+        { name: 'נועה ישראלי', studentId: '034567891' },
+        { name: 'נועה ישראלי', studentId: '009876543' },
+      ],
     });
     expect(updated.id).toBe(created.id);
-    expect(updated.students).toHaveLength(2);
+    expect(updated.students).toEqual([
+      { name: 'נועה ישראלי', studentId: '034567891' },
+      { name: 'נועה ישראלי', studentId: '009876543' },
+    ]);
 
     const list = await store.listRosters();
     expect(list).toHaveLength(1);
     expect(list[0]?.name).toBe('ח׳2 — מתמטיקה מואץ');
+    expect(list[0]?.students[0]?.studentId).toBe('034567891');
 
     await store.deleteRoster(created.id);
     expect(await store.listRosters()).toHaveLength(0);
+  });
+
+  it('keys duplicate-scan detection by studentId when present and falls back to studentName when absent', async () => {
+    const store = createMemoryStore();
+    const basePayload = { t: 'מבחן באזרחות', v: 'טור א', k: '0123' };
+
+    const firstNoa = await store.saveScan({
+      payload: { ...basePayload, s: 'נועה ישראלי', id: '034567891' },
+      studentName: 'נועה ישראלי',
+      studentId: '034567891',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(firstNoa.record.studentId).toBe('034567891');
+
+    const sig = firstNoa.session.signature;
+
+    // Different student with the EXACT same name and a different studentId -> NOT a duplicate
+    expect(await store.findDuplicateScans(sig, 'נועה ישראלי', '009876543')).toEqual([]);
+
+    // Same studentId -> duplicate match even if display name spacing differs
+    const matchById = await store.findDuplicateScans(sig, 'נועה  ישראלי', '034567891');
+    expect(matchById).toHaveLength(1);
+    expect(matchById[0]?.id).toBe(firstNoa.record.id);
+
+    // Save the second same-name student cleanly
+    const secondNoa = await store.saveScan({
+      payload: { ...basePayload, s: 'נועה ישראלי', id: '009876543' },
+      studentName: 'נועה ישראלי',
+      studentId: '009876543',
+      fromQrStudent: true,
+      answers: [0, 1, 0, 0],
+      statuses: ['correct', 'correct', 'wrong', 'wrong'],
+      correctCount: 2,
+      totalCount: 4,
+      scorePercent: 50,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(secondNoa.record.studentId).toBe('009876543');
+
+    // Without studentId -> falls back to normalized studentName matching
+    const fallbackMatches = await store.findDuplicateScans(sig, 'נועה ישראלי');
+    expect(fallbackMatches).toHaveLength(2);
+
+    // Updating studentId on a stored scan record preserves leading zeros
+    const patched = await store.updateScanRecord(secondNoa.record.id, {
+      studentId: '000012345',
+    });
+    expect(patched.studentId).toBe('000012345');
+  });
+
+  it('stores optional quiz document links strictly as local metadata and hydrates QuizSession on scan', async () => {
+    const store = createMemoryStore();
+    const payload = { t: 'מבחן בתנ״ך', v: '', k: '0123', s: 'דנה לוי', id: '012345678' };
+    const sig = computeQuizSignature(payload);
+
+    await store.saveQuizLocalMetadata({
+      signature: sig,
+      quizUrl: 'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view',
+    });
+
+    const meta = await store.getQuizLocalMetadata(sig);
+    expect(meta?.quizUrl).toBe(
+      'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view'
+    );
+
+    const saved = await store.saveScan({
+      payload,
+      studentName: 'דנה לוי',
+      studentId: '012345678',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    expect(saved.session.quizUrl).toBe(
+      'https://drive.google.com/file/d/1A2b3C4d5E6f7G8h9I0jKlMnOpQrStUvW/view'
+    );
   });
 
   it('groups scans by quiz signature, detects duplicates, supports replace vs separate, and cascades delete', async () => {
