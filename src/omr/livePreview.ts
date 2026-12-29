@@ -2,10 +2,47 @@ import jsQR from 'jsqr';
 import { QR_PREFIX } from '../shared/qrCodec';
 import { SHEET_LAYOUT } from '../shared/sheetLayout';
 import type { Point2D, Rect2D } from '../shared/types';
-import { detectFiducialsInImage, type FiducialQuad } from './fiducials';
+import {
+  FIDUCIAL_QUALITY_THRESHOLDS,
+  FIDUCIAL_SEARCH_LOOSE_BOUNDS,
+  detectFiducialsInImage,
+  measureFiducialQuadMetrics,
+  type FiducialQuad,
+} from './fiducials';
 import type { OpenCv, RawRgbaImage } from './opencvLoader';
 
-export type LiveDetectionState = 'searching' | 'fiducials_only' | 'ready';
+export type LiveDetectionState =
+  | 'searching'
+  | 'quality_warning'
+  | 'fiducials_only'
+  | 'ready';
+
+export type LiveQualityIssue = 'too_far' | 'too_skewed' | 'blurry';
+
+export const LIVE_QUALITY_THRESHOLDS = {
+  /** Minimum enclosed fiducial-quad area as a fraction of the camera frame (~25%) */
+  minCoverage: FIDUCIAL_QUALITY_THRESHOLDS.minCoverage,
+  /** Maximum opposite-edge trapezoid skew ratio (~1.32x — allows slight tilt to avoid shadows) */
+  maxSkewRatio: FIDUCIAL_QUALITY_THRESHOLDS.maxSkewRatio,
+  /**
+   * Minimum lighting-normalized 3x3 Laplacian variance on the warped 240x240 QR patch.
+   * Sharp printed sheets typically score ~2,000..10,000+, while out-of-focus/motion-blurred
+   * frames drop below ~500.
+   */
+  minSharpnessVariance: 550,
+} as const;
+
+export const LIVE_QUALITY_NUDGES_HE: Record<LiveQualityIssue, string> = {
+  too_far: 'קרב את המצלמה',
+  too_skewed: 'יישר מעל הדף',
+  blurry: 'המתן לפוקוס',
+};
+
+export interface LiveProbeMetrics {
+  coverage: number;
+  maxSkewRatio: number;
+  sharpnessVariance: number | null;
+}
 
 export interface LiveProbeResult {
   state: LiveDetectionState;
@@ -13,6 +50,12 @@ export interface LiveProbeResult {
   fiducialsNorm: FiducialQuad | null;
   /** True when a valid GR1: QR code was detected inside the sheet's QR region */
   qrValid: boolean;
+  /** Active capture-quality gate blocking auto-capture, if any */
+  qualityIssue: LiveQualityIssue | null;
+  /** Short Hebrew framing/focus nudge displayed on the live overlay */
+  nudgeHe: string | null;
+  /** Diagnostic quality metrics when 4 fiducials are detected */
+  metrics: LiveProbeMetrics | null;
 }
 
 const LIVE_QR_PATCH_PX = 240;
@@ -30,13 +73,71 @@ function projectPoint(h: Float64Array, u: number, v: number): Point2D {
 }
 
 /**
- * Checks whether a small warped RGBA patch contains a QR code starting with "GR1:".
- * Tries raw jsQR first, then fast Otsu binarization. Strictly frees all cv.Mat instances.
+ * Computes a lighting-normalized 3x3 discrete Laplacian variance on a grayscale patch
+ * (`[0, 1, 0; 1, -4, 1; 0, 1, 0]`) in pure JS with zero extra WASM allocations.
+ * Normalizing by local 85th-percentile paper luminance keeps sharp sheets under heavy
+ * shadows on the same scale as bright daylight.
  */
-function checkQrPatchForGr1(cv: OpenCv, patchRgba: Uint8ClampedArray, size: number): boolean {
-  const direct = jsQR(patchRgba, size, size, { inversionAttempts: 'dontInvert' });
-  if (direct?.data?.startsWith(QR_PREFIX)) return true;
+export function computeNormalizedLaplacianVariance(
+  grayData: Uint8Array,
+  width: number,
+  height: number
+): number {
+  if (width < 3 || height < 3) return 0;
 
+  // Estimate local paper white using 85th percentile on a strided subsample
+  const lumSamples: number[] = [];
+  for (let y = 2; y < height - 2; y += 4) {
+    const rowOff = y * width;
+    for (let x = 2; x < width - 2; x += 4) {
+      lumSamples.push(grayData[rowOff + x]!);
+    }
+  }
+  let paperLum = 240;
+  if (lumSamples.length > 0) {
+    lumSamples.sort((a, b) => a - b);
+    paperLum = lumSamples[Math.floor(lumSamples.length * 0.85)]!;
+  }
+  const lumScale = 240 / Math.max(paperLum, 60);
+
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * width;
+    const prevOff = rowOff - width;
+    const nextOff = rowOff + width;
+    for (let x = 1; x < width - 1; x++) {
+      const center = grayData[rowOff + x]!;
+      const lap =
+        grayData[prevOff + x]! +
+        grayData[nextOff + x]! +
+        grayData[rowOff + x - 1]! +
+        grayData[rowOff + x + 1]! -
+        4 * center;
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+
+  if (count === 0) return 0;
+  const mean = sum / count;
+  const rawVariance = Math.max(0, sumSq / count - mean * mean);
+  return rawVariance * lumScale * lumScale;
+}
+
+/**
+ * Analyzes a small warped RGBA QR patch for both lighting-normalized Laplacian sharpness
+ * and a valid `GR1:` QR code (direct jsQR first, then fast Otsu binarization).
+ * Strictly frees all cv.Mat instances in try/finally.
+ */
+function analyzeQrPatch(
+  cv: OpenCv,
+  patchRgba: Uint8ClampedArray,
+  size: number
+): { qrValid: boolean; sharpnessVariance: number } {
   const src = new cv.Mat(size, size, cv.CV_8UC4);
   const gray = new cv.Mat();
   const otsu = new cv.Mat();
@@ -45,12 +146,22 @@ function checkQrPatchForGr1(cv: OpenCv, patchRgba: Uint8ClampedArray, size: numb
   try {
     src.data.set(patchRgba);
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    const sharpnessVariance = computeNormalizedLaplacianVariance(gray.data, size, size);
+
+    const direct = jsQR(patchRgba, size, size, { inversionAttempts: 'dontInvert' });
+    if (direct?.data?.startsWith(QR_PREFIX)) {
+      return { qrValid: true, sharpnessVariance };
+    }
+
     cv.threshold(gray, otsu, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
     cv.cvtColor(otsu, otsuRgba, cv.COLOR_GRAY2RGBA);
     const bin = jsQR(new Uint8ClampedArray(otsuRgba.data), size, size, {
       inversionAttempts: 'dontInvert',
     });
-    return Boolean(bin?.data?.startsWith(QR_PREFIX));
+    return {
+      qrValid: Boolean(bin?.data?.startsWith(QR_PREFIX)),
+      sharpnessVariance,
+    };
   } finally {
     src.delete();
     gray.delete();
@@ -62,13 +173,13 @@ function checkQrPatchForGr1(cv: OpenCv, patchRgba: Uint8ClampedArray, size: numb
 /**
  * Computes a fast homography from canonical [0..1] fiducial frame to `fiducials`
  * and directly warps ONLY the 240x240 QR ROI (checking 0° and 180° orientations)
- * without warping the full A4 sheet.
+ * to measure sharpness and verify a `GR1:` QR code without warping the full A4 sheet.
  */
-function probeQrInsideFiducials(
+function probeQrAndSharpnessInsideFiducials(
   cv: OpenCv,
   qrSourceImage: RawRgbaImage,
   fiducialsInSource: FiducialQuad
-): boolean {
+): { qrValid: boolean; sharpnessVariance: number } {
   const srcMat = new cv.Mat(qrSourceImage.height, qrSourceImage.width, cv.CV_8UC4);
   const unitPts = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, 1, 0, 0, 1, 1, 1]);
   const quadPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
@@ -113,6 +224,8 @@ function probeQrInsideFiducials(
       },
     ];
 
+    let maxSharpness = 0;
+
     for (const { rect, flip180 } of candidateRects) {
       const pTL = projectPoint(hData, rect.x, rect.y);
       const pTR = projectPoint(hData, rect.x + rect.w, rect.y);
@@ -141,8 +254,16 @@ function probeQrInsideFiducials(
           cv.BORDER_CONSTANT,
           new cv.Scalar(255, 255, 255, 255)
         );
-        if (checkQrPatchForGr1(cv, new Uint8ClampedArray(patchMat.data), LIVE_QR_PATCH_PX)) {
-          return true;
+        const analysis = analyzeQrPatch(
+          cv,
+          new Uint8ClampedArray(patchMat.data),
+          LIVE_QR_PATCH_PX
+        );
+        if (analysis.sharpnessVariance > maxSharpness) {
+          maxSharpness = analysis.sharpnessVariance;
+        }
+        if (analysis.qrValid) {
+          return { qrValid: true, sharpnessVariance: analysis.sharpnessVariance };
         }
       } finally {
         qrSrcPts.delete();
@@ -151,7 +272,7 @@ function probeQrInsideFiducials(
       }
     }
 
-    return false;
+    return { qrValid: false, sharpnessVariance: maxSharpness };
   } finally {
     srcMat.delete();
     unitPts.delete();
@@ -163,21 +284,31 @@ function probeQrInsideFiducials(
 
 /**
  * Lightweight live viewfinder probe (~25-45 ms on a 640px frame):
- * 1. Detects the 4 corner fiducials on `previewFrame` (~640px).
- * 2. If found, optionally uses a higher-res QR source image (or `previewFrame` directly)
- *    to warp ONLY the 240x240 QR ROI and verify a `GR1:` QR code is readable.
+ * 1. Detects the 4 corner fiducials on `previewFrame` (~640px) with loose tracking bounds
+ *    so distant/tilted sheets still produce actionable Hebrew nudges.
+ * 2. Enforces capture-quality gates before allowing auto-capture:
+ *    - Sheet coverage >= 25% of frame ("קרב את המצלמה")
+ *    - Trapezoid skew ratio <= 1.32x ("יישר מעל הדף")
+ *    - Normalized Laplacian sharpness >= minSharpnessVariance ("המתן לפוקוס")
+ * 3. Warps ONLY the 240x240 QR ROI on `qrFrame` (or `previewFrame`) to verify `GR1:`.
  */
 export function probeLiveCameraFrame(
   cv: OpenCv,
   previewFrame: RawRgbaImage,
   qrFrame?: RawRgbaImage | (() => RawRgbaImage)
 ): LiveProbeResult {
-  const fiducialsPx = detectFiducialsInImage(cv, previewFrame, 640);
+  const fiducialsPx = detectFiducialsInImage(cv, previewFrame, {
+    maxWorkDimension: 640,
+    ...FIDUCIAL_SEARCH_LOOSE_BOUNDS,
+  });
   if (!fiducialsPx) {
     return {
       state: 'searching',
       fiducialsNorm: null,
       qrValid: false,
+      qualityIssue: null,
+      nudgeHe: null,
+      metrics: null,
     };
   }
 
@@ -187,6 +318,44 @@ export function probeLiveCameraFrame(
     bl: { x: fiducialsPx.bl.x / previewFrame.width, y: fiducialsPx.bl.y / previewFrame.height },
     br: { x: fiducialsPx.br.x / previewFrame.width, y: fiducialsPx.br.y / previewFrame.height },
   };
+
+  const quadMetrics = measureFiducialQuadMetrics(
+    fiducialsPx,
+    previewFrame.width,
+    previewFrame.height
+  );
+
+  // Gate 1: Sheet too far from camera (< 25% frame coverage)
+  if (quadMetrics.coverage < LIVE_QUALITY_THRESHOLDS.minCoverage) {
+    return {
+      state: 'quality_warning',
+      fiducialsNorm,
+      qrValid: false,
+      qualityIssue: 'too_far',
+      nudgeHe: LIVE_QUALITY_NUDGES_HE.too_far,
+      metrics: {
+        coverage: quadMetrics.coverage,
+        maxSkewRatio: quadMetrics.maxSkewRatio,
+        sharpnessVariance: null,
+      },
+    };
+  }
+
+  // Gate 2: Excessive perspective tilt (> 1.32x opposite-edge trapezoid skew)
+  if (quadMetrics.maxSkewRatio > LIVE_QUALITY_THRESHOLDS.maxSkewRatio) {
+    return {
+      state: 'quality_warning',
+      fiducialsNorm,
+      qrValid: false,
+      qualityIssue: 'too_skewed',
+      nudgeHe: LIVE_QUALITY_NUDGES_HE.too_skewed,
+      metrics: {
+        coverage: quadMetrics.coverage,
+        maxSkewRatio: quadMetrics.maxSkewRatio,
+        sharpnessVariance: null,
+      },
+    };
+  }
 
   const resolvedQrSource = typeof qrFrame === 'function' ? qrFrame() : qrFrame;
   const qrSource = resolvedQrSource ?? previewFrame;
@@ -200,12 +369,37 @@ export function probeLiveCameraFrame(
           br: { x: fiducialsNorm.br.x * qrSource.width, y: fiducialsNorm.br.y * qrSource.height },
         };
 
-  const qrValid = probeQrInsideFiducials(cv, qrSource, fiducialsInQrSource);
+  const { qrValid, sharpnessVariance } = probeQrAndSharpnessInsideFiducials(
+    cv,
+    qrSource,
+    fiducialsInQrSource
+  );
+
+  const metrics: LiveProbeMetrics = {
+    coverage: quadMetrics.coverage,
+    maxSkewRatio: quadMetrics.maxSkewRatio,
+    sharpnessVariance,
+  };
+
+  // Gate 3: Out-of-focus / blurry frame
+  if (sharpnessVariance < LIVE_QUALITY_THRESHOLDS.minSharpnessVariance) {
+    return {
+      state: 'quality_warning',
+      fiducialsNorm,
+      qrValid,
+      qualityIssue: 'blurry',
+      nudgeHe: LIVE_QUALITY_NUDGES_HE.blurry,
+      metrics,
+    };
+  }
 
   return {
     state: qrValid ? 'ready' : 'fiducials_only',
     fiducialsNorm,
     qrValid,
+    qualityIssue: null,
+    nudgeHe: null,
+    metrics,
   };
 }
 

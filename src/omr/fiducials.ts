@@ -26,6 +26,55 @@ interface FiducialCandidate {
   score: number;
 }
 
+/**
+ * Stricter framing thresholds enforced by live viewfinder auto-capture (`livePreview.ts`).
+ * Allows slight tilt (~1.32x) so teachers can angle the phone away from overhead shadows.
+ */
+export const FIDUCIAL_QUALITY_THRESHOLDS = {
+  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~25%) */
+  minCoverage: 0.25,
+  /** Maximum ratio between opposite quad sides (top/bottom or left/right) */
+  maxSkewRatio: 1.32,
+} as const;
+
+/**
+ * More permissive thresholds used by `detectFiducialsAndWarp` (manual shutter, native camera,
+ * gallery uploads, and batch scans), relying on post-warp `verifyPostWarpAlignment` to reject
+ * genuinely curled, folded, or misaligned sheets.
+ */
+export const FULL_CAPTURE_FIDUCIAL_THRESHOLDS = {
+  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~15%) */
+  minCoverage: 0.15,
+  /** Maximum ratio between opposite quad sides (top/bottom or left/right) */
+  maxSkewRatio: 1.5,
+} as const;
+
+/**
+ * Looser candidate search bounds used so live viewfinder and warp diagnostics can still
+ * locate a distant or tilted sheet and display a targeted Hebrew nudge instead of "not found".
+ */
+export const FIDUCIAL_SEARCH_LOOSE_BOUNDS = {
+  minCoverage: 0.08,
+  maxSkewRatio: 1.8,
+} as const;
+
+export interface FiducialQuadMetrics {
+  /** Enclosed fiducial-quad area divided by frame area (0..1) */
+  coverage: number;
+  /** max(top, bottom) / min(top, bottom) */
+  horizontalSkewRatio: number;
+  /** max(left, right) / min(left, right) */
+  verticalSkewRatio: number;
+  /** Worst-case opposite-side trapezoid skew ratio */
+  maxSkewRatio: number;
+}
+
+export interface FiducialSearchOptions {
+  maxWorkDimension?: number;
+  minCoverage?: number;
+  maxSkewRatio?: number;
+}
+
 const MAX_WORK_DIMENSION = 1600;
 
 function dist(a: Point2D, b: Point2D): number {
@@ -46,6 +95,34 @@ function quadArea(tl: Point2D, tr: Point2D, br: Point2D, bl: Point2D): number {
         (bl.x * tl.y - bl.y * tl.x)
     ) / 2
   );
+}
+
+/**
+ * Computes frame coverage and opposite-edge trapezoid skew ratios for a detected fiducial quad.
+ */
+export function measureFiducialQuadMetrics(
+  quad: FiducialQuad,
+  frameWidth: number,
+  frameHeight: number
+): FiducialQuadMetrics {
+  const topLen = dist(quad.tl, quad.tr);
+  const botLen = dist(quad.bl, quad.br);
+  const leftLen = dist(quad.tl, quad.bl);
+  const rightLen = dist(quad.tr, quad.br);
+
+  const horizontalSkewRatio =
+    Math.max(topLen, botLen) / Math.max(1e-6, Math.min(topLen, botLen));
+  const verticalSkewRatio =
+    Math.max(leftLen, rightLen) / Math.max(1e-6, Math.min(leftLen, rightLen));
+  const enclosedArea = quadArea(quad.tl, quad.tr, quad.br, quad.bl);
+  const frameArea = Math.max(1, frameWidth * frameHeight);
+
+  return {
+    coverage: enclosedArea / frameArea,
+    horizontalSkewRatio,
+    verticalSkewRatio,
+    maxSkewRatio: Math.max(horizontalSkewRatio, verticalSkewRatio),
+  };
 }
 
 /**
@@ -203,7 +280,8 @@ function orderQuadPortrait(pts: [FiducialCandidate, FiducialCandidate, FiducialC
 function selectBestFiducialQuad(
   candidates: FiducialCandidate[],
   workW: number,
-  workH: number
+  workH: number,
+  constraints: { minCoverage: number; maxSkewRatio: number } = FULL_CAPTURE_FIDUCIAL_THRESHOLDS
 ): FiducialQuad | null {
   if (candidates.length < 4) return null;
 
@@ -247,7 +325,7 @@ function selectBestFiducialQuad(
           const areas = tuple.map((c) => c.area);
           const minA = Math.min(...areas);
           const maxA = Math.max(...areas);
-          if (maxA / minA > 3.2) continue;
+          if (maxA / minA > 4.5) continue;
 
           const quad = orderQuadPortrait(tuple);
           if (!quad) continue;
@@ -261,15 +339,19 @@ function selectBestFiducialQuad(
           const avgH = (leftLen + rightLen) / 2;
           if (avgW < minSide || avgH < minSide) continue;
 
-          // Reject wildly degenerate trapezoids
-          if (Math.max(topLen, botLen) / Math.min(topLen, botLen) > 1.8) continue;
-          if (Math.max(leftLen, rightLen) / Math.min(leftLen, rightLen) > 1.8) continue;
+          // Reject tilted/degenerate trapezoids exceeding maxSkewRatio
+          if (Math.max(topLen, botLen) / Math.min(topLen, botLen) > constraints.maxSkewRatio) {
+            continue;
+          }
+          if (Math.max(leftLen, rightLen) / Math.min(leftLen, rightLen) > constraints.maxSkewRatio) {
+            continue;
+          }
 
           const ratio = avgW / avgH;
           if (ratio < 0.38 || ratio > 1.05) continue;
 
           const enclosedArea = quadArea(quad.tl, quad.tr, quad.br, quad.bl);
-          if (enclosedArea < workArea * 0.08) continue;
+          if (enclosedArea < workArea * constraints.minCoverage) continue;
 
           // Fiducial physical area ratio check: on A4, each 10x10 mm square is 100 / (178*265) ≈ 0.00212 of frame area
           const avgFidArea = (areas[0]! + areas[1]! + areas[2]! + areas[3]!) / 4;
@@ -304,8 +386,21 @@ function selectBestFiducialQuad(
 export function detectFiducialsInImage(
   cv: OpenCv,
   input: RawRgbaImage,
-  maxWorkDimension = MAX_WORK_DIMENSION
+  optionsOrMaxDim: number | FiducialSearchOptions = MAX_WORK_DIMENSION
 ): FiducialQuad | null {
+  const maxWorkDimension =
+    typeof optionsOrMaxDim === 'number'
+      ? optionsOrMaxDim
+      : (optionsOrMaxDim.maxWorkDimension ?? MAX_WORK_DIMENSION);
+  const minCoverage =
+    typeof optionsOrMaxDim === 'number'
+      ? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage
+      : (optionsOrMaxDim.minCoverage ?? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage);
+  const maxSkewRatio =
+    typeof optionsOrMaxDim === 'number'
+      ? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      : (optionsOrMaxDim.maxSkewRatio ?? FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio);
+
   const srcRgba = new cv.Mat(input.height, input.width, cv.CV_8UC4);
   const srcGray = new cv.Mat();
   const workGray = new cv.Mat();
@@ -331,9 +426,10 @@ export function detectFiducialsInImage(
       srcGray.copyTo(workGray);
     }
 
-    cv.GaussianBlur(workGray, blurred, new cv.Size(5, 5), 0);
-
     const minDim = Math.min(workW, workH);
+    const blurK = minDim <= 640 ? 3 : 5;
+    cv.GaussianBlur(workGray, blurred, new cv.Size(blurK, blurK), 0);
+
     const rawBlock = Math.max(15, Math.min(61, Math.round(minDim / 28)));
     const blockSize = rawBlock % 2 === 0 ? rawBlock + 1 : rawBlock;
 
@@ -351,7 +447,7 @@ export function detectFiducialsInImage(
     cv.findContours(closed, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
 
     const workArea = workW * workH;
-    const minArea = workArea * 0.00018;
+    const minArea = Math.max(20, workArea * 0.00012);
     const maxArea = workArea * 0.035;
     const workGrayBytes = workGray.data;
 
@@ -378,7 +474,7 @@ export function detectFiducialsInImage(
         if (rw <= 0 || rh <= 0) continue;
 
         const aspect = Math.min(rw, rh) / Math.max(rw, rh);
-        if (aspect < 0.62) continue;
+        if (aspect < 0.5) continue;
 
         const rectangularity = area / (rw * rh);
         if (rectangularity < 0.75) continue;
@@ -413,7 +509,10 @@ export function detectFiducialsInImage(
     }
 
     const deduped = deduplicateCandidates(rawCandidates);
-    const workQuad = selectBestFiducialQuad(deduped, workW, workH);
+    const workQuad = selectBestFiducialQuad(deduped, workW, workH, {
+      minCoverage,
+      maxSkewRatio,
+    });
     if (!workQuad) return null;
 
     const invScale = 1 / scale;
@@ -442,10 +541,25 @@ export function detectFiducialsInImage(
  * All OpenCV cv.Mat / cv.MatVector instances are strictly freed inside try/finally blocks.
  */
 export function detectFiducialsAndWarp(cv: OpenCv, input: RawRgbaImage): WarpResult {
-  const fiducials = detectFiducialsInImage(cv, input, MAX_WORK_DIMENSION);
+  const fiducials = detectFiducialsInImage(cv, input, {
+    maxWorkDimension: MAX_WORK_DIMENSION,
+    ...FIDUCIAL_SEARCH_LOOSE_BOUNDS,
+  });
   if (!fiducials) {
     throw new Error(
       'לא זוהו 4 ריבועי הפינה השחורים — יש לצלם את כל דף התשובות בתאורה אחידה כך שכל 4 הפינות גלויות.'
+    );
+  }
+
+  const metrics = measureFiducialQuadMetrics(fiducials, input.width, input.height);
+  if (metrics.coverage < FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage) {
+    throw new Error(
+      'הדף רחוק מדי — יש לקרב את המצלמה כך שהטופס ימלא חלק גדול יותר מהמסך ולצלם שוב.'
+    );
+  }
+  if (metrics.maxSkewRatio > FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio) {
+    throw new Error(
+      'זווית הצילום חדה מדי — יש ליישר את המצלמה מעל הדף ולצלם שוב.'
     );
   }
 

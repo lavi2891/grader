@@ -1,7 +1,24 @@
 import QRCode from 'qrcode';
 import { describe, expect, it } from 'vitest';
-import { OMR_THRESHOLDS, classifyQuestion, classifyVersionRow } from '../omr/bubbleReader';
-import { areFiducialsStable, probeLiveCameraFrame } from '../omr/livePreview';
+import {
+  ALIGNMENT_SANITY_THRESHOLDS,
+  OMR_THRESHOLDS,
+  classifyQuestion,
+  classifyVersionRow,
+  verifyPostWarpAlignment,
+} from '../omr/bubbleReader';
+import {
+  FIDUCIAL_QUALITY_THRESHOLDS,
+  FULL_CAPTURE_FIDUCIAL_THRESHOLDS,
+  detectFiducialsAndWarp,
+} from '../omr/fiducials';
+import {
+  LIVE_QUALITY_NUDGES_HE,
+  LIVE_QUALITY_THRESHOLDS,
+  areFiducialsStable,
+  computeNormalizedLaplacianVariance,
+  probeLiveCameraFrame,
+} from '../omr/livePreview';
 import { loadOpenCv, type OpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import {
   applyManualOverrides,
@@ -182,6 +199,14 @@ function renderSyntheticPhoto(
   options: {
     rotate180?: boolean;
     addPerspectiveSkew?: boolean;
+    /** Optional explicit destination corners [tlX, tlY, trX, trY, blX, blY, brX, brY] in 1520x2040 camera frame */
+    customDstCorners?: [number, number, number, number, number, number, number, number];
+    /** Optional Gaussian blur kernel size (odd >= 3) applied to the camera photo to simulate out-of-focus blur */
+    blurKernelSize?: number;
+    /** Optional mm shift applied only to printed bubbles & marks to simulate curled/misregistered sheets */
+    bubbleGridShiftMm?: { dx: number; dy: number };
+    /** Darken the expected pure-white margin strips to simulate a folded/occluded sheet */
+    darkenMargins?: boolean;
     addShadowGradient?: boolean;
     /** Optional heavy shadow band cast across a vertical slice of the A4 sheet (in page mm) */
     pageShadowBand?: {
@@ -203,6 +228,63 @@ function renderSyntheticPhoto(
 
   // Off-white paper background
   drawFilledRect(pageRgba, pageW, pageH, 0, 0, pageW - 1, pageH - 1, 248, 248, 246);
+
+  // Optional dark bands over expected white margins (simulating folded/occluded borders)
+  if (options.darkenMargins) {
+    const tl = SHEET_LAYOUT.fiducialCentersPageMm.tl;
+    const frameW = SHEET_LAYOUT.frameMm.w;
+    const frameH = SHEET_LAYOUT.frameMm.h;
+    // Top & bottom margins
+    drawFilledRect(
+      pageRgba,
+      pageW,
+      pageH,
+      (tl.x + 22) * pxPerMm,
+      (tl.y + 1) * pxPerMm,
+      (tl.x + frameW - 22) * pxPerMm,
+      (tl.y + 9) * pxPerMm,
+      40,
+      40,
+      40
+    );
+    drawFilledRect(
+      pageRgba,
+      pageW,
+      pageH,
+      (tl.x + 22) * pxPerMm,
+      (tl.y + 249) * pxPerMm,
+      (tl.x + frameW - 22) * pxPerMm,
+      (tl.y + frameH - 5) * pxPerMm,
+      40,
+      40,
+      40
+    );
+    // Left & right margins
+    drawFilledRect(
+      pageRgba,
+      pageW,
+      pageH,
+      (tl.x + 5.5) * pxPerMm,
+      (tl.y + 70) * pxPerMm,
+      (tl.x + 11.5) * pxPerMm,
+      (tl.y + 250) * pxPerMm,
+      40,
+      40,
+      40
+    );
+    drawFilledRect(
+      pageRgba,
+      pageW,
+      pageH,
+      (tl.x + 166.5) * pxPerMm,
+      (tl.y + 70) * pxPerMm,
+      (tl.x + 172.5) * pxPerMm,
+      (tl.y + 250) * pxPerMm,
+      40,
+      40,
+      40
+    );
+  }
 
   // 4 solid black corner fiducials
   const fids = SHEET_LAYOUT.fiducialRectsPageMm;
@@ -241,6 +323,8 @@ function renderSyntheticPhoto(
   // Empty #888888 bubble rings with pure white interiors
   const bubbleR = SHEET_LAYOUT.bubbleRadiusMm * pxPerMm;
   const strokePx = Math.max(1.5, SHEET_LAYOUT.bubbleStrokeMm * pxPerMm);
+  const shiftX = options.bubbleGridShiftMm?.dx ?? 0;
+  const shiftY = options.bubbleGridShiftMm?.dy ?? 0;
 
   // Multi-version selection row bubbles (when versionCount > 1)
   if (options.versionCount && options.versionCount > 1) {
@@ -280,20 +364,32 @@ function renderSyntheticPhoto(
   for (let q = 0; q < questionCount; q++) {
     for (const o of [0, 1, 2, 3] as OptionIndex[]) {
       const pt = getBubblePageMm(q, o);
-      drawCircle(pageRgba, pageW, pageH, pt.x * pxPerMm, pt.y * pxPerMm, bubbleR, strokePx, 255, 136);
+      drawCircle(
+        pageRgba,
+        pageW,
+        pageH,
+        (pt.x + shiftX) * pxPerMm,
+        (pt.y + shiftY) * pxPerMm,
+        bubbleR,
+        strokePx,
+        255,
+        136
+      );
     }
   }
 
   // Student pen/pencil marks
   for (const mark of marks) {
     const pt = getBubblePageMm(mark.questionIndex, mark.optionIndex);
+    const mx = (pt.x + shiftX) * pxPerMm;
+    const my = (pt.y + shiftY) * pxPerMm;
     if (mark.style === 'zigzag') {
       drawPencilZigzag(
         pageRgba,
         pageW,
         pageH,
-        pt.x * pxPerMm,
-        pt.y * pxPerMm,
+        mx,
+        my,
         bubbleR,
         mark.radiusRatio,
         mark.intensity
@@ -303,8 +399,8 @@ function renderSyntheticPhoto(
         pageRgba,
         pageW,
         pageH,
-        pt.x * pxPerMm,
-        pt.y * pxPerMm,
+        mx,
+        my,
         bubbleR * mark.radiusRatio,
         0,
         mark.intensity,
@@ -341,6 +437,7 @@ function renderSyntheticPhoto(
   const camH = 2040;
   const srcMat = new cv.Mat(pageH, pageW, cv.CV_8UC4);
   const dstMat = new cv.Mat(camH, camW, cv.CV_8UC4);
+  const blurredMat = new cv.Mat();
   let srcPts: InstanceType<OpenCv['Mat']> | null = null;
   let dstPts: InstanceType<OpenCv['Mat']> | null = null;
   let H: InstanceType<OpenCv['Mat']> | null = null;
@@ -354,9 +451,11 @@ function renderSyntheticPhoto(
       : [0, 0, pageW, 0, 0, pageH, pageW, pageH];
 
     // Destination corners inside camera frame (skewed trapezoid simulating handheld photo)
-    const dCorners = options.addPerspectiveSkew
-      ? [160, 135, 1345, 95, 95, 1890, 1425, 1935]
-      : [130, 129, 1390, 129, 130, 1911, 1390, 1911];
+    const dCorners =
+      options.customDstCorners ??
+      (options.addPerspectiveSkew
+        ? [160, 135, 1345, 95, 95, 1890, 1425, 1935]
+        : [130, 129, 1390, 129, 130, 1911, 1390, 1911]);
 
     srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, sCorners);
     dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, dCorners);
@@ -372,7 +471,14 @@ function renderSyntheticPhoto(
       new cv.Scalar(115, 102, 90, 255) // Dark wooden desk backdrop
     );
 
-    const out = new Uint8ClampedArray(dstMat.data);
+    let out: Uint8ClampedArray;
+    if (options.blurKernelSize && options.blurKernelSize >= 3) {
+      const k = options.blurKernelSize % 2 === 0 ? options.blurKernelSize + 1 : options.blurKernelSize;
+      cv.GaussianBlur(dstMat, blurredMat, new cv.Size(k, k), 0);
+      out = new Uint8ClampedArray(blurredMat.data);
+    } else {
+      out = new Uint8ClampedArray(dstMat.data);
+    }
 
     // Apply realistic diagonal shadow gradient across the entire photo
     if (options.addShadowGradient) {
@@ -391,6 +497,7 @@ function renderSyntheticPhoto(
   } finally {
     srcMat.delete();
     dstMat.delete();
+    blurredMat.delete();
     srcPts?.delete();
     dstPts?.delete();
     H?.delete();
@@ -1016,6 +1123,290 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
 
       expect(result.flaggedCount).toBe(0);
       expect(result.correctCount).toBe(6);
+    },
+    30_000
+  );
+
+  it(
+    'enforces live auto-capture gates (<25% coverage, >1.32x skew, blur) with Hebrew nudges while keeping full/file capture permissive (0.15 / 1.5x)',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const answerKey = '0123012301';
+      const encoded = await encodeQrPayload({
+        t: 'בוחן איכות צילום',
+        k: answerKey,
+      });
+      const marks: BubbleMark[] = Array.from({ length: 10 }, (_, q) => ({
+        questionIndex: q,
+        optionIndex: Number(answerKey[q]) as OptionIndex,
+        intensity: 30,
+        radiusRatio: 0.78,
+      }));
+
+      // 1a. Moderately distant (~19% coverage: <25% live gate, >=15% full-capture gate)
+      //     -> blocks live auto-capture with "קרב את המצלמה", but manual/file capture succeeds!
+      const mediumDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [390, 497, 1130, 497, 390, 1543, 1130, 1543],
+      });
+      const mediumDistantProbe = probeLiveCameraFrame(
+        cv,
+        mediumDistantPhoto,
+        () => mediumDistantPhoto
+      );
+      expect(mediumDistantProbe.state).toBe('quality_warning');
+      expect(mediumDistantProbe.qualityIssue).toBe('too_far');
+      expect(mediumDistantProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_far);
+      expect(mediumDistantProbe.fiducialsNorm).not.toBeNull();
+      expect(mediumDistantProbe.metrics!.coverage).toBeLessThan(
+        LIVE_QUALITY_THRESHOLDS.minCoverage
+      );
+      expect(mediumDistantProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage
+      );
+      const mediumDistantResult = await gradeAnswerSheetImage(mediumDistantPhoto);
+      expect(mediumDistantResult.correctCount).toBe(10);
+      expect(mediumDistantResult.scorePercent).toBe(100);
+
+      // 1b. Very distant (~11% coverage: <15% full-capture gate) -> rejected on full capture too
+      const veryDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [475, 617, 1045, 617, 475, 1423, 1045, 1423],
+      });
+      await expect(gradeAnswerSheetImage(veryDistantPhoto)).rejects.toThrow(/הדף רחוק מדי/);
+
+      // 2a. Slight shadow-avoidance tilt (~1.27x skew <= 1.32x live gate) -> allowed for live auto-capture
+      const shadowTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [295, 140, 1225, 140, 150, 1900, 1370, 1900],
+      });
+      const shadowTiltProbe = probeLiveCameraFrame(cv, shadowTiltPhoto, () => shadowTiltPhoto);
+      expect(shadowTiltProbe.state).toBe('ready');
+      expect(shadowTiltProbe.qualityIssue).toBeNull();
+      expect(shadowTiltProbe.nudgeHe).toBeNull();
+      expect(shadowTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(1.2);
+      expect(shadowTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
+        LIVE_QUALITY_THRESHOLDS.maxSkewRatio
+      );
+
+      // 2b. Moderate tilt (~1.42x skew: >1.32x live gate, <=1.5x full-capture gate)
+      //     -> blocks live auto-capture with "יישר מעל הדף", but manual/file capture succeeds!
+      const moderateTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [340, 140, 1180, 140, 140, 1900, 1380, 1900],
+      });
+      const moderateTiltProbe = probeLiveCameraFrame(
+        cv,
+        moderateTiltPhoto,
+        () => moderateTiltPhoto
+      );
+      expect(moderateTiltProbe.state).toBe('quality_warning');
+      expect(moderateTiltProbe.qualityIssue).toBe('too_skewed');
+      expect(moderateTiltProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_skewed);
+      expect(moderateTiltProbe.fiducialsNorm).not.toBeNull();
+      expect(moderateTiltProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+        FIDUCIAL_QUALITY_THRESHOLDS.minCoverage
+      );
+      expect(moderateTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(
+        LIVE_QUALITY_THRESHOLDS.maxSkewRatio
+      );
+      expect(moderateTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
+        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      );
+      const moderateTiltResult = await gradeAnswerSheetImage(moderateTiltPhoto);
+      expect(moderateTiltResult.correctCount).toBe(10);
+      expect(moderateTiltResult.scorePercent).toBe(100);
+
+      // 2c. Extreme tilt (~1.54x skew: >1.5x full-capture gate) -> rejected on both live & full capture
+      const extremeTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [365, 140, 1155, 140, 130, 1900, 1390, 1900],
+      });
+      const extremeTiltProbe = probeLiveCameraFrame(cv, extremeTiltPhoto, () => extremeTiltPhoto);
+      expect(extremeTiltProbe.state).toBe('quality_warning');
+      expect(extremeTiltProbe.qualityIssue).toBe('too_skewed');
+      expect(extremeTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(
+        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      );
+      await expect(gradeAnswerSheetImage(extremeTiltPhoto)).rejects.toThrow(/זווית הצילום/);
+
+      // 3. Out-of-focus / blurry frame -> quality_warning ('blurry' / "המתן לפוקוס")
+      const blurryPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        addPerspectiveSkew: true,
+        blurKernelSize: 21,
+      });
+      const blurryProbe = probeLiveCameraFrame(cv, blurryPhoto, () => blurryPhoto);
+      expect(blurryProbe.state).toBe('quality_warning');
+      expect(blurryProbe.qualityIssue).toBe('blurry');
+      expect(blurryProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.blurry);
+      expect(blurryProbe.fiducialsNorm).not.toBeNull();
+      expect(blurryProbe.metrics?.sharpnessVariance).not.toBeNull();
+      expect(blurryProbe.metrics!.sharpnessVariance!).toBeLessThan(
+        LIVE_QUALITY_THRESHOLDS.minSharpnessVariance
+      );
+
+      // 4. Clean well-framed sheet (with normal handheld tilt ~1.12x + shadow gradient) -> ready without false warnings
+      const sharpPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+      });
+      const sharpProbe = probeLiveCameraFrame(cv, sharpPhoto, () => sharpPhoto);
+      expect(sharpProbe.state).toBe('ready');
+      expect(sharpProbe.qualityIssue).toBeNull();
+      expect(sharpProbe.nudgeHe).toBeNull();
+      expect(sharpProbe.qrValid).toBe(true);
+      expect(sharpProbe.metrics?.coverage).toBeGreaterThanOrEqual(
+        LIVE_QUALITY_THRESHOLDS.minCoverage
+      );
+      expect(sharpProbe.metrics?.maxSkewRatio).toBeLessThanOrEqual(
+        LIVE_QUALITY_THRESHOLDS.maxSkewRatio
+      );
+      expect(sharpProbe.metrics!.sharpnessVariance!).toBeGreaterThanOrEqual(
+        LIVE_QUALITY_THRESHOLDS.minSharpnessVariance
+      );
+
+      // Direct sanity check on lighting-normalized Laplacian variance helper
+      const flatGray = new Uint8Array(64 * 64).fill(200);
+      expect(computeNormalizedLaplacianVariance(flatGray, 64, 64)).toBe(0);
+    },
+    30_000
+  );
+
+  it(
+    'rejects post-warp misaligned/shifted bubble grids and occluded margins while passing clean & heavily filled sheets',
+    async () => {
+      const { cv } = await loadOpenCv();
+      const answerKey = '01230123012301230123'; // 20 questions across both columns
+      const encoded = await encodeQrPayload({
+        t: 'בוחן בדיקת יישור',
+        k: answerKey,
+      });
+
+      const marks: BubbleMark[] = Array.from({ length: 20 }, (_, q) => ({
+        questionIndex: q,
+        optionIndex: Number(answerKey[q]) as OptionIndex,
+        intensity: 30,
+        radiusRatio: 0.78,
+      }));
+
+      // 1. Shifted bubble grid (+5 mm horizontal drift simulating curled/bent page or bad corner)
+      const shiftedPhoto = renderSyntheticPhoto(cv, encoded.qrText, 20, marks, {
+        bubbleGridShiftMm: { dx: 5.0, dy: 0 },
+      });
+      await expect(gradeAnswerSheetImage(shiftedPhoto)).rejects.toThrow(/אי-התאמה ביישור הדף/);
+
+      // Directly verify alignment diagnostics report rings_misaligned
+      const warpedShifted = detectFiducialsAndWarp(cv, shiftedPhoto);
+      const shiftSrc = new cv.Mat(warpedShifted.height, warpedShifted.width, cv.CV_8UC4);
+      const shiftGray = new cv.Mat();
+      try {
+        shiftSrc.data.set(warpedShifted.warpedRgba);
+        cv.cvtColor(shiftSrc, shiftGray, cv.COLOR_RGBA2GRAY);
+        const sanity = verifyPostWarpAlignment(
+          shiftGray.data,
+          warpedShifted.width,
+          warpedShifted.height,
+          20
+        );
+        expect(sanity.ok).toBe(false);
+        expect(sanity.reason).toBe('rings_misaligned');
+        expect(sanity.ringMatchRatio).toBeLessThan(
+          ALIGNMENT_SANITY_THRESHOLDS.minMatchedBubbleRatio
+        );
+      } finally {
+        shiftSrc.delete();
+        shiftGray.delete();
+      }
+
+      // 2. Occluded / dark margins (simulating folded sheet or dark border encroachment)
+      const darkMarginsPhoto = renderSyntheticPhoto(cv, encoded.qrText, 20, marks, {
+        darkenMargins: true,
+      });
+      await expect(gradeAnswerSheetImage(darkMarginsPhoto)).rejects.toThrow(/אי-התאמה ביישור הדף/);
+
+      const warpedDark = detectFiducialsAndWarp(cv, darkMarginsPhoto);
+      const darkSrc = new cv.Mat(warpedDark.height, warpedDark.width, cv.CV_8UC4);
+      const darkGray = new cv.Mat();
+      try {
+        darkSrc.data.set(warpedDark.warpedRgba);
+        cv.cvtColor(darkSrc, darkGray, cv.COLOR_RGBA2GRAY);
+        const sanity = verifyPostWarpAlignment(
+          darkGray.data,
+          warpedDark.width,
+          warpedDark.height,
+          20
+        );
+        expect(sanity.ok).toBe(false);
+        expect(sanity.reason).toBe('margins_invalid');
+        expect(sanity.validMarginStrips).toBeLessThan(
+          ALIGNMENT_SANITY_THRESHOLDS.minValidMarginStrips
+        );
+      } finally {
+        darkSrc.delete();
+        darkGray.delete();
+      }
+
+      // 3. Clean skewed & shadowed 20-question sheet passes alignment sanity and grades 100%
+      const cleanPhoto = renderSyntheticPhoto(cv, encoded.qrText, 20, marks, {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+      });
+      const cleanResult = await gradeAnswerSheetImage(cleanPhoto);
+      expect(cleanResult.correctCount).toBe(20);
+      expect(cleanResult.scorePercent).toBe(100);
+      expect(cleanResult.flaggedCount).toBe(0);
+
+      const warpedClean = detectFiducialsAndWarp(cv, cleanPhoto);
+      const cleanSrc = new cv.Mat(warpedClean.height, warpedClean.width, cv.CV_8UC4);
+      const cleanGray = new cv.Mat();
+      try {
+        cleanSrc.data.set(warpedClean.warpedRgba);
+        cv.cvtColor(cleanSrc, cleanGray, cv.COLOR_RGBA2GRAY);
+        const sanity = verifyPostWarpAlignment(
+          cleanGray.data,
+          warpedClean.width,
+          warpedClean.height,
+          20
+        );
+        expect(sanity.ok).toBe(true);
+        expect(sanity.ringMatchRatio).toBeGreaterThanOrEqual(0.9);
+        expect(sanity.validMarginStrips).toBe(4);
+      } finally {
+        cleanSrc.delete();
+        cleanGray.delete();
+      }
+
+      // 4. Heavily solid-black filled bubbles (all 4 bubbles darkened on every row) still pass
+      //    because ring contrast compares against the outer white-paper annulus, not the bubble interior
+      const heavilyFilledMarks: BubbleMark[] = [];
+      for (let q = 0; q < 20; q++) {
+        for (const o of [0, 1, 2, 3] as OptionIndex[]) {
+          heavilyFilledMarks.push({
+            questionIndex: q,
+            optionIndex: o,
+            intensity: 10,
+            radiusRatio: 0.92,
+          });
+        }
+      }
+      const heavyPhoto = renderSyntheticPhoto(cv, encoded.qrText, 20, heavilyFilledMarks, {
+        addPerspectiveSkew: true,
+        addShadowGradient: true,
+      });
+      const warpedHeavy = detectFiducialsAndWarp(cv, heavyPhoto);
+      const heavySrc = new cv.Mat(warpedHeavy.height, warpedHeavy.width, cv.CV_8UC4);
+      const heavyGray = new cv.Mat();
+      try {
+        heavySrc.data.set(warpedHeavy.warpedRgba);
+        cv.cvtColor(heavySrc, heavyGray, cv.COLOR_RGBA2GRAY);
+        const sanity = verifyPostWarpAlignment(
+          heavyGray.data,
+          warpedHeavy.width,
+          warpedHeavy.height,
+          20
+        );
+        expect(sanity.ok).toBe(true);
+        expect(sanity.ringMatchRatio).toBe(1);
+        expect(sanity.validMarginStrips).toBe(4);
+      } finally {
+        heavySrc.delete();
+        heavyGray.delete();
+      }
     },
     30_000
   );
