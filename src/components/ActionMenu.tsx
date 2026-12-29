@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 export interface ActionMenuItem {
   id: string;
@@ -24,8 +25,8 @@ const VIEWPORT_MARGIN = 10;
 
 /**
  * Accessible RTL-friendly vertical 3-dot (`⋮`) overflow menu.
- * Uses fixed viewport-aware positioning so dropdowns inside scrollable tables
- * or overflow-hidden cards are never clipped.
+ * Renders via portal with fixed viewport-clamped positioning so dropdowns inside
+ * scrollable tables or overflow-hidden cards are never clipped and never expand page width past 100vw.
  */
 export function ActionMenu({
   ariaLabel,
@@ -34,7 +35,9 @@ export function ActionMenu({
   size = 'md',
 }: ActionMenuProps) {
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  const [coords, setCoords] = useState<{ top: number; left: number; maxWidth: number } | null>(
+    null
+  );
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -47,25 +50,35 @@ export function ActionMenu({
       const btn = buttonRef.current;
       if (!btn) return;
       const rect = btn.getBoundingClientRect();
-      const menuHeight = menuRef.current?.offsetHeight ?? visibleItems.length * 40 + 16;
-      const menuWidth = Math.max(menuRef.current?.offsetWidth ?? MENU_MIN_WIDTH, MENU_MIN_WIDTH);
+      const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const maxWidth = Math.max(160, viewportWidth - VIEWPORT_MARGIN * 2);
 
-      const spaceBelow = window.innerHeight - rect.bottom;
+      const measuredHeight = menuRef.current?.offsetHeight ?? visibleItems.length * 40 + 16;
+      const menuHeight = Math.min(measuredHeight, viewportHeight - VIEWPORT_MARGIN * 2);
+      const rawWidth = menuRef.current?.offsetWidth ?? MENU_MIN_WIDTH;
+      const menuWidth = Math.min(Math.max(rawWidth, Math.min(MENU_MIN_WIDTH, maxWidth)), maxWidth);
+
+      const spaceBelow = viewportHeight - rect.bottom;
       const openUpward = spaceBelow < menuHeight + VIEWPORT_MARGIN && rect.top > spaceBelow;
-      const top = openUpward
-        ? Math.max(VIEWPORT_MARGIN, rect.top - menuHeight - 6)
-        : Math.min(window.innerHeight - menuHeight - VIEWPORT_MARGIN, rect.bottom + 6);
+      let top = openUpward
+        ? rect.top - menuHeight - 6
+        : rect.bottom + 6;
+      top = Math.max(
+        VIEWPORT_MARGIN,
+        Math.min(top, Math.max(VIEWPORT_MARGIN, viewportHeight - menuHeight - VIEWPORT_MARGIN))
+      );
 
-      // In RTL, the trigger is typically on the left edge; align menu's left edge with button's left edge, clamped inside viewport
+      // In RTL, the trigger is typically on the left edge; align menu's left edge with button's left edge,
+      // then strictly clamp within [VIEWPORT_MARGIN, viewportWidth - menuWidth - VIEWPORT_MARGIN].
       let left = rect.left;
-      if (left + menuWidth > window.innerWidth - VIEWPORT_MARGIN) {
-        left = Math.max(VIEWPORT_MARGIN, rect.right - menuWidth);
+      if (left + menuWidth > viewportWidth - VIEWPORT_MARGIN) {
+        left = rect.right - menuWidth;
       }
-      if (left < VIEWPORT_MARGIN) {
-        left = VIEWPORT_MARGIN;
-      }
+      const maxLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - menuWidth - VIEWPORT_MARGIN);
+      left = Math.max(VIEWPORT_MARGIN, Math.min(left, maxLeft));
 
-      setCoords({ top, left });
+      setCoords({ top, left, maxWidth });
     };
 
     updatePosition();
@@ -112,8 +125,82 @@ export function ActionMenu({
 
   const sizeCls = size === 'sm' ? 'h-8 w-8 text-base' : 'h-9 w-9 text-lg';
 
+  const menuNode = open ? (
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={ariaLabel}
+      style={
+        coords
+          ? {
+              top: `${coords.top}px`,
+              left: `${coords.left}px`,
+              minWidth: `${Math.min(MENU_MIN_WIDTH, coords.maxWidth)}px`,
+              maxWidth: `${coords.maxWidth}px`,
+            }
+          : {
+              visibility: 'hidden',
+              top: 0,
+              left: 0,
+              maxWidth: `calc(100vw - ${VIEWPORT_MARGIN * 2}px)`,
+            }
+      }
+      className="no-print fixed z-50 max-h-[calc(100dvh-20px)] overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 text-right shadow-lg ring-1 ring-black/5"
+    >
+      {visibleItems.map((item) => {
+        const rowCls = `flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-right text-xs font-semibold transition ${
+          item.disabled
+            ? 'cursor-not-allowed text-slate-400'
+            : item.danger
+              ? 'text-red-700 hover:bg-red-50'
+              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+        }`;
+
+        return (
+          <div key={item.id}>
+            {item.dividerBefore && <div className="my-1 border-t border-slate-100" role="separator" />}
+            {item.href ? (
+              <a
+                role="menuitem"
+                href={item.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setOpen(false)}
+                className={rowCls}
+              >
+                <span className="min-w-0 break-words">{item.label}</span>
+                <span aria-hidden="true" className="shrink-0 text-slate-400">
+                  ↗
+                </span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={item.disabled}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpen(false);
+                  item.onSelect?.();
+                }}
+                className={rowCls}
+              >
+                <span className="min-w-0 break-words">{item.label}</span>
+                {item.badge && (
+                  <span className="shrink-0 rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
-    <div className="inline-flex">
+    <div className="inline-flex shrink-0">
       <button
         ref={buttonRef}
         type="button"
@@ -134,69 +221,7 @@ export function ActionMenu({
         </span>
       </button>
 
-      {open && (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={ariaLabel}
-          style={
-            coords
-              ? { top: `${coords.top}px`, left: `${coords.left}px`, minWidth: `${MENU_MIN_WIDTH}px` }
-              : { visibility: 'hidden', top: 0, left: 0, minWidth: `${MENU_MIN_WIDTH}px` }
-          }
-          className="fixed z-50 rounded-xl border border-slate-200 bg-white p-1.5 text-right shadow-lg ring-1 ring-black/5"
-        >
-          {visibleItems.map((item) => {
-            const rowCls = `flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-right text-xs font-semibold transition ${
-              item.disabled
-                ? 'cursor-not-allowed text-slate-400'
-                : item.danger
-                  ? 'text-red-700 hover:bg-red-50'
-                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-            }`;
-
-            return (
-              <div key={item.id}>
-                {item.dividerBefore && <div className="my-1 border-t border-slate-100" role="separator" />}
-                {item.href ? (
-                  <a
-                    role="menuitem"
-                    href={item.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setOpen(false)}
-                    className={rowCls}
-                  >
-                    <span>{item.label}</span>
-                    <span aria-hidden="true" className="text-slate-400">
-                      ↗
-                    </span>
-                  </a>
-                ) : (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={item.disabled}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setOpen(false);
-                      item.onSelect?.();
-                    }}
-                    className={rowCls}
-                  >
-                    <span>{item.label}</span>
-                    {item.badge && (
-                      <span className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                        {item.badge}
-                      </span>
-                    )}
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      {menuNode && (typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode)}
     </div>
   );
 }

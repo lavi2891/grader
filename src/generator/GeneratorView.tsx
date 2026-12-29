@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { ActionMenu, type ActionMenuItem } from '../components/ActionMenu';
 import {
   answersToCompactKey,
   createEmptyAnswerDraft,
@@ -31,7 +33,6 @@ import { getGraderStore } from '../storage/db';
 import { computeQuizSignature } from '../storage/signature';
 import { PrintableSheet } from './PrintableSheet';
 import { buildQrSvgData, type QrSvgData } from './qrSvg';
-import { RosterManager, type RosterSelection } from './RosterManager';
 
 export interface GeneratorViewProps {
   /** Optional class ID preselected when navigating from the Classes tab */
@@ -42,7 +43,6 @@ export interface GeneratorViewProps {
   dataVersion?: number;
 }
 
-type PrintMode = 'single' | 'named_class';
 type VersionCount = 1 | 2 | 3 | 4;
 
 interface NamedBatchSheet {
@@ -60,13 +60,7 @@ interface PendingFocusTarget {
 
 const DEFAULT_QUESTION_COUNT = 10;
 const OPTION_INDICES: readonly OptionIndex[] = [0, 1, 2, 3];
-
-const VERSION_COUNT_OPTIONS: readonly { count: VersionCount; label: string }[] = [
-  { count: 1, label: 'טור אחד' },
-  { count: 2, label: '2 טורים (א–ב)' },
-  { count: 3, label: '3 טורים (א–ג)' },
-  { count: 4, label: '4 טורים (א–ד)' },
-];
+const VERSION_COUNTS: readonly VersionCount[] = [1, 2, 3, 4];
 
 const SAMPLE_20_KEY =
   '1א, 2ב, 3ג, 4ד, 5א, 6ג, 7ב, 8ד, 9א, 10ב, 11ג, 12ד, 13ב, 14א, 15ג, 16ד, 17א, 18ב, 19ג, 20ד';
@@ -86,18 +80,19 @@ export function GeneratorView({
   onGoToClasses,
   dataVersion = 0,
 }: GeneratorViewProps = {}) {
-  const [printMode, setPrintMode] = useState<PrintMode>(
-    initialClassId ? 'named_class' : 'single'
-  );
   const [title, setTitle] = useState('');
   const [titleTouched, setTitleTouched] = useState(false);
   const [versionCount, setVersionCount] = useState<VersionCount>(1);
   const [activeVersionTab, setActiveVersionTab] = useState<OptionIndex>(0);
 
-  // Saved classes for optional class-to-quiz linking in single-sheet mode
+  // Saved classes for slim inline print-target selector (empty string = single blank sheet)
   const [savedClasses, setSavedClasses] = useState<ClassRoster[]>([]);
-  const [singleModeClassId, setSingleModeClassId] = useState<string>('');
-  const [preselectedRosterId, setPreselectedRosterId] = useState<string | null>(initialClassId);
+  const [selectedClassId, setSelectedClassId] = useState<string>(initialClassId ?? '');
+
+  // Secondary tools accessed via the ⋮ menu
+  const [urlModalOpen, setUrlModalOpen] = useState(false);
+  const [quickPasteOpen, setQuickPasteOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
 
   // 4-slot per-version answer drafts initialized unselected (null) — NEVER auto-filled with 'א'
   const [versionAnswers, setVersionAnswers] = useState<
@@ -129,7 +124,7 @@ export function GeneratorView({
   const [pendingFocusTarget, setPendingFocusTarget] = useState<PendingFocusTarget | null>(null);
   const [questionCountDraft, setQuestionCountDraft] = useState(String(DEFAULT_QUESTION_COUNT));
 
-  // Optional custom point weights & bonus questions (OFF by default — progressive disclosure)
+  // Optional custom point weights & bonus questions (OFF by default)
   const [customScoringEnabled, setCustomScoringEnabled] = useState(false);
   const [questionWeights, setQuestionWeights] = useState<number[]>(() =>
     Array.from({ length: DEFAULT_QUESTION_COUNT }, () =>
@@ -157,12 +152,11 @@ export function GeneratorView({
   const [qrError, setQrError] = useState<string | null>(null);
 
   // Named class batch state
-  const [rosterSelection, setRosterSelection] = useState<RosterSelection>({ students: [] });
   const [batchSheets, setBatchSheets] = useState<NamedBatchSheet[]>([]);
   const [isEncodingBatch, setIsEncodingBatch] = useState(false);
   const [previewStudentIndex, setPreviewStudentIndex] = useState(0);
 
-  // Load saved classes for single-mode optional linking
+  // Load saved classes
   useEffect(() => {
     let cancelled = false;
     getGraderStore()
@@ -170,7 +164,7 @@ export function GeneratorView({
       .then((list) => {
         if (!cancelled) {
           setSavedClasses(list);
-          setSingleModeClassId((prev) => (prev && list.some((r) => r.id === prev) ? prev : ''));
+          setSelectedClassId((prev) => (prev && list.some((r) => r.id === prev) ? prev : ''));
         }
       })
       .catch(() => {
@@ -184,22 +178,35 @@ export function GeneratorView({
   // Honor class preselection when navigating from the Classes tab
   useEffect(() => {
     if (!initialClassId) return;
-    setPreselectedRosterId(initialClassId);
-    setPrintMode('named_class');
+    setSelectedClassId(initialClassId);
     onClearInitialClass?.();
   }, [initialClassId, onClearInitialClass]);
+
+  // Close URL modal on Escape
+  useEffect(() => {
+    if (!urlModalOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setUrlModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [urlModalOpen]);
+
+  const selectedRoster = useMemo(
+    () => savedClasses.find((cls) => cls.id === selectedClassId) ?? null,
+    [savedClasses, selectedClassId]
+  );
+
+  const printMode: 'single' | 'named_class' = selectedRoster ? 'named_class' : 'single';
+  const activeStudents = useMemo(() => selectedRoster?.students ?? [], [selectedRoster]);
+  const activeLinkedClassId = selectedRoster?.id;
 
   const isMultiVersion = versionCount > 1;
   const effectiveTab: OptionIndex = isMultiVersion
     ? (Math.min(activeVersionTab, versionCount - 1) as OptionIndex)
     : 0;
-
-  const activeLinkedClassId =
-    printMode === 'named_class' ? rosterSelection.rosterId : singleModeClassId || undefined;
-
-  const handleRosterChange = useCallback((selection: RosterSelection) => {
-    setRosterSelection(selection);
-  }, []);
 
   const activeVersionDrafts = useMemo(
     () => versionAnswers.slice(0, versionCount),
@@ -236,7 +243,6 @@ export function GeneratorView({
     [versionUrls, versionCount]
   );
 
-  const activeUrlError = activeUrlErrors[effectiveTab] ?? null;
   const hasAnyUrlError = activeUrlErrors.some(Boolean);
 
   // Validate that all active versions have the exact same question count
@@ -272,7 +278,7 @@ export function GeneratorView({
       if (!isValid) {
         hasInvalidWeight = true;
       }
-      const w = isValid ? roundPoints(parsed) : questionWeights[i] ?? 1;
+      const w = isValid ? roundPoints(parsed) : (questionWeights[i] ?? 1);
       normalizedWeights.push(w);
       if (bonusFlags[i]) {
         bonusMax += w;
@@ -319,6 +325,8 @@ export function GeneratorView({
     () => versionUrls.slice(0, versionCount).map((u) => u.trim()),
     [versionUrls, versionCount]
   );
+
+  const hasAnyQuizUrl = activeTrimmedUrls.some(Boolean);
 
   // Keep numeric count input and custom scoring arrays synced with activeAnswers.length
   useEffect(() => {
@@ -368,12 +376,12 @@ export function GeneratorView({
 
   // Keep previewStudentIndex in bounds whenever student list shrinks
   useEffect(() => {
-    if (rosterSelection.students.length === 0) {
+    if (activeStudents.length === 0) {
       setPreviewStudentIndex(0);
-    } else if (previewStudentIndex >= rosterSelection.students.length) {
-      setPreviewStudentIndex(rosterSelection.students.length - 1);
+    } else if (previewStudentIndex >= activeStudents.length) {
+      setPreviewStudentIndex(activeStudents.length - 1);
     }
-  }, [rosterSelection.students.length, previewStudentIndex]);
+  }, [activeStudents.length, previewStudentIndex]);
 
   function handleVersionCountChange(nextCount: VersionCount) {
     if (nextCount > versionCount) {
@@ -552,7 +560,7 @@ export function GeneratorView({
     if (printMode !== 'named_class') return;
     let cancelled = false;
 
-    if (!isFormValid || !activeCompactKeys || rosterSelection.students.length === 0) {
+    if (!isFormValid || !activeCompactKeys || activeStudents.length === 0) {
       setBatchSheets([]);
       setIsEncodingBatch(false);
       setQrError(null);
@@ -571,7 +579,7 @@ export function GeneratorView({
           : undefined;
 
       Promise.all(
-        rosterSelection.students.map(async (student, idx): Promise<NamedBatchSheet> => {
+        activeStudents.map(async (student, idx): Promise<NamedBatchSheet> => {
           const encoded = await encodeQrPayload(
             isMultiVersion
               ? {
@@ -626,7 +634,7 @@ export function GeneratorView({
     isMultiVersion,
     activeCompactKeys,
     title,
-    rosterSelection.students,
+    activeStudents,
     qrCustomWeights,
     qrCustomBonus,
   ]);
@@ -661,9 +669,7 @@ export function GeneratorView({
   const activePreviewSheet =
     printMode === 'named_class' ? (batchSheets[previewStudentIndex] ?? null) : null;
   const activePreviewStudent =
-    printMode === 'named_class'
-      ? (rosterSelection.students[previewStudentIndex] ?? null)
-      : null;
+    printMode === 'named_class' ? (activeStudents[previewStudentIndex] ?? null) : null;
   const activePreviewStudentName = activePreviewStudent?.name;
   const activePreviewStudentId = activePreviewStudent?.studentId;
 
@@ -671,16 +677,16 @@ export function GeneratorView({
     printMode === 'single'
       ? isFormValid && Boolean(encodedQr)
       : isFormValid &&
-        rosterSelection.students.length > 0 &&
+        activeStudents.length > 0 &&
         !isEncodingBatch &&
-        batchSheets.length === rosterSelection.students.length;
+        batchSheets.length === activeStudents.length;
 
   // Keep Print clickable when missing title or answers are the blocker so clicking alerts + scrolls to the missing field
   const canClickPrintOrValidate =
     canPrint ||
     ((hasAnyMissingAnswers || !isTitleValid) &&
       !isEncodingBatch &&
-      (printMode === 'single' || rosterSelection.students.length > 0));
+      (printMode === 'single' || activeStudents.length > 0));
 
   function updateVersionUrl(tabIdx: OptionIndex, value: string) {
     setVersionUrls((prev) => {
@@ -923,8 +929,6 @@ export function GeneratorView({
     URL.revokeObjectURL(url);
   }
 
-  const currentUrlValue = versionUrls[effectiveTab]!;
-
   const activeMissingAlertHe =
     showMissingAlert && activeMissingQuestions.length > 0
       ? formatMissingQuestionsAlertHe(
@@ -964,7 +968,12 @@ export function GeneratorView({
       return next;
     });
     const parsed = Number(raw);
-    if (raw.trim().length > 0 && Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_QUESTION_WEIGHT) {
+    if (
+      raw.trim().length > 0 &&
+      Number.isFinite(parsed) &&
+      parsed > 0 &&
+      parsed <= MAX_QUESTION_WEIGHT
+    ) {
       const rounded = roundPoints(parsed);
       setQuestionWeights((prev) => {
         const next = [...prev];
@@ -977,7 +986,12 @@ export function GeneratorView({
   function handleWeightBlur(qIdx: number) {
     const raw = weightDrafts[qIdx] ?? '';
     const parsed = Number(raw);
-    if (raw.trim().length > 0 && Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_QUESTION_WEIGHT) {
+    if (
+      raw.trim().length > 0 &&
+      Number.isFinite(parsed) &&
+      parsed > 0 &&
+      parsed <= MAX_QUESTION_WEIGHT
+    ) {
       const rounded = roundPoints(parsed);
       setQuestionWeights((prev) => {
         const next = [...prev];
@@ -1043,7 +1057,11 @@ export function GeneratorView({
         data-question-number={qNumber}
         data-missing={isMissing ? 'true' : 'false'}
         className={`flex items-center justify-between rounded-lg border py-1.5 transition ${
-          customScoringEnabled ? 'flex-wrap gap-1.5 px-2' : compact ? 'gap-1 px-2 xl:gap-1.5 xl:px-2.5' : 'gap-2 px-2.5'
+          customScoringEnabled
+            ? 'flex-wrap gap-1.5 px-2'
+            : compact
+              ? 'gap-1 px-2 xl:gap-1.5 xl:px-2.5'
+              : 'gap-2 px-2.5'
         } ${
           isMissing
             ? showMissingAlert
@@ -1142,153 +1160,298 @@ export function GeneratorView({
     );
   }
 
+  // Secondary options consolidated into the Row 1 ⋮ overflow menu
+  const generatorMenuItems: ActionMenuItem[] = [
+    {
+      id: 'quiz-url',
+      label: 'קישור למסמך הבוחן',
+      badge: hasAnyUrlError ? '!' : hasAnyQuizUrl ? '✓' : undefined,
+      onSelect: () => setUrlModalOpen(true),
+    },
+    {
+      id: 'quick-paste',
+      label: quickPasteOpen ? 'הסתר הדבקה מהירה' : 'הדבקת מפתח טקסטואלי',
+      onSelect: () => setQuickPasteOpen((prev) => !prev),
+    },
+    {
+      id: 'custom-scoring',
+      label: customScoringEnabled ? 'כבה ניקוד מותאם / בונוס' : 'ניקוד מותאם / בונוס',
+      badge: customScoringEnabled ? 'פעיל' : undefined,
+      onSelect: () => handleToggleCustomScoring(!customScoringEnabled),
+    },
+    {
+      id: 'sample-20',
+      label: 'טען דוגמה (20 שאלות)',
+      dividerBefore: true,
+      onSelect: () => handleLoadSample(SAMPLE_20_KEY),
+    },
+    {
+      id: 'sample-30',
+      label: 'טען דוגמה (30 שאלות)',
+      onSelect: () => handleLoadSample(SAMPLE_30_KEY),
+    },
+    {
+      id: 'download-svg',
+      label: printMode === 'named_class' ? 'ייצוא SVG וקטורי (דף נוכחי)' : 'ייצוא SVG וקטורי',
+      disabled: !canClickPrintOrValidate,
+      dividerBefore: true,
+      onSelect: handleDownloadSvg,
+    },
+    {
+      id: 'diagnostics',
+      label: diagnosticsOpen ? 'הסתר מידע טכני (QR)' : 'מידע טכני (צפיפות QR)',
+      onSelect: () => setDiagnosticsOpen((prev) => !prev),
+    },
+    ...(onGoToClasses
+      ? [
+          {
+            id: 'manage-classes',
+            label: 'ניהול כיתות',
+            dividerBefore: true,
+            onSelect: onGoToClasses,
+          } satisfies ActionMenuItem,
+        ]
+      : []),
+  ];
+
+  const urlModalNode = urlModalOpen ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="quiz-url-modal-title"
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      onClick={() => setUrlModalOpen(false)}
+    >
+      <div
+        className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:p-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <h3 id="quiz-url-modal-title" className="text-base font-extrabold text-slate-900">
+            קישור למסמך הבוחן
+          </h3>
+          <button
+            type="button"
+            onClick={() => setUrlModalOpen(false)}
+            aria-label="סגור"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          {Array.from({ length: versionCount }, (_, i) => {
+            const tabIdx = i as OptionIndex;
+            const err = activeUrlErrors[tabIdx];
+            return (
+              <div key={tabIdx}>
+                {isMultiVersion && (
+                  <label
+                    htmlFor={`quiz-url-${tabIdx}`}
+                    className="mb-1 block text-xs font-bold text-slate-700"
+                  >
+                    {getVersionLabel(tabIdx)}
+                  </label>
+                )}
+                <input
+                  id={`quiz-url-${tabIdx}`}
+                  type="url"
+                  dir="ltr"
+                  aria-label={
+                    isMultiVersion
+                      ? `קישור למסמך ${getVersionLabel(tabIdx)}`
+                      : 'קישור למסמך הבוחן'
+                  }
+                  value={versionUrls[tabIdx]}
+                  onChange={(e) => updateVersionUrl(tabIdx, e.target.value)}
+                  placeholder="https://drive.google.com/file/d/.../view"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-left text-sm text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                />
+                {err && <p className="mt-1 text-xs font-medium text-red-600">{err}</p>}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-1">
+          {hasAnyQuizUrl ? (
+            <button
+              type="button"
+              onClick={() => setVersionUrls(['', '', '', ''])}
+              className="rounded-xl px-3 py-2 text-xs font-bold text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            >
+              נקה קישורים
+            </button>
+          ) : (
+            <span />
+          )}
+          <button
+            type="button"
+            onClick={() => setUrlModalOpen(false)}
+            className="rounded-xl bg-blue-700 px-5 py-2 text-xs font-extrabold text-white shadow-2xs transition hover:bg-blue-800"
+          >
+            אישור
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <>
-      <div className="no-print mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-          {/* Teacher Configuration Form (Right column in RTL) */}
-          <section className="space-y-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 lg:col-span-5">
+      <div className="no-print mx-auto w-full max-w-7xl min-w-0 overflow-x-hidden px-4 py-4 sm:px-6 sm:py-6 lg:px-8">
+        <div className="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start lg:gap-8">
+          {/* Minimalist Teacher Configuration Card (Right column in RTL) */}
+          <section className="min-w-0 space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5 lg:col-span-5">
+            {/* Row 1: Clean Quiz Title Input + ⋮ Overflow Menu */}
             <div>
-              <h2 className="text-lg font-bold text-slate-900">בניית מחוון ודף תשובות (A4)</h2>
-              <p className="mt-1 text-sm text-slate-500">
-                מפתח התשובות מוצפן בתוך הקוד שעל הדף — ללא צורך בשרת או בהרשמה.
-              </p>
+              <div className="flex min-w-0 items-center gap-2">
+                <input
+                  ref={titleInputRef}
+                  id="quiz-title"
+                  type="text"
+                  aria-label="שם הבוחן"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  onBlur={() => setTitleTouched(true)}
+                  placeholder="שם הבוחן..."
+                  maxLength={80}
+                  className={`min-w-0 flex-1 rounded-xl border bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-900 shadow-2xs transition focus:ring-2 focus:outline-none ${
+                    !isTitleValid && titleTouched
+                      ? 'border-red-400 focus:border-red-500 focus:ring-red-500/20'
+                      : 'border-slate-300 focus:border-blue-600 focus:ring-blue-600/20'
+                  }`}
+                />
+                <ActionMenu ariaLabel="אפשרויות נוספות למחוון" items={generatorMenuItems} />
+              </div>
+              {!isTitleValid && titleTouched && (
+                <p className="mt-1 text-xs font-medium text-red-600">יש להזין שם לבוחן.</p>
+              )}
             </div>
 
-            {/* Mode Toggle: Single Sheet vs Named Class Printing */}
-            <div
-              role="radiogroup"
-              aria-label="מצב הדפסה"
-              className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1"
-            >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={printMode === 'single'}
-                onClick={() => setPrintMode('single')}
-                className={`rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
-                  printMode === 'single'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                דף בודד (כללי)
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={printMode === 'named_class'}
-                onClick={() => setPrintMode('named_class')}
-                className={`rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
-                  printMode === 'named_class'
-                    ? 'bg-white text-blue-800 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                הדפסה שמית לכיתה
-              </button>
-            </div>
-
-            {/* Named Class Quick Selector (shown in named batch mode) */}
-            {printMode === 'named_class' && (
-              <RosterManager
-                onChange={handleRosterChange}
-                initialRosterId={preselectedRosterId}
-                onManageClasses={onGoToClasses}
-                dataVersion={dataVersion}
-              />
-            )}
-
-            {/* Optional Class Archive link selector in Single Sheet mode (only when saved classes exist) */}
-            {printMode === 'single' && savedClasses.length > 0 && (
-              <div>
-                <label
-                  htmlFor="single-mode-class-select"
-                  className="block text-sm font-semibold text-slate-800"
+            {/* Row 2: Compact Control Row — Version Segmented Buttons + Question Count Stepper */}
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-slate-600">טורים:</span>
+                <div
+                  role="radiogroup"
+                  aria-label="מספר טורים במבחן"
+                  className="inline-flex rounded-xl bg-slate-100 p-0.5"
                 >
-                  שיוך לכיתה <span className="font-normal text-slate-400">(אופציונלי)</span>
+                  {VERSION_COUNTS.map((count) => (
+                    <button
+                      key={count}
+                      type="button"
+                      role="radio"
+                      aria-checked={versionCount === count}
+                      onClick={() => handleVersionCountChange(count)}
+                      className={`h-7 min-w-[26px] rounded-lg px-2 text-xs font-bold transition ${
+                        versionCount === count
+                          ? 'bg-white text-blue-800 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {count}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-slate-600">שאלות:</span>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleQuestionCountChange(activeAnswers.length - 1)}
+                    disabled={activeAnswers.length <= 1}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                    title="הסר שאלה אחרונה"
+                    aria-label="הסר שאלה אחרונה"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={SHEET_LAYOUT.maxQuestions}
+                    aria-label="מספר שאלות"
+                    value={questionCountDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setQuestionCountDraft(raw);
+                      const parsedNum = Number.parseInt(raw, 10);
+                      if (
+                        Number.isFinite(parsedNum) &&
+                        parsedNum >= 1 &&
+                        parsedNum <= SHEET_LAYOUT.maxQuestions
+                      ) {
+                        handleQuestionCountChange(parsedNum);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsedNum = Number.parseInt(questionCountDraft, 10);
+                      if (Number.isFinite(parsedNum)) {
+                        const clamped = Math.max(
+                          1,
+                          Math.min(SHEET_LAYOUT.maxQuestions, parsedNum)
+                        );
+                        handleQuestionCountChange(clamped);
+                        setQuestionCountDraft(String(clamped));
+                      } else {
+                        setQuestionCountDraft(String(activeAnswers.length));
+                      }
+                    }}
+                    className="h-7 w-10 rounded-lg border border-slate-300 bg-white text-center text-xs font-bold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleQuestionCountChange(activeAnswers.length + 1)}
+                    disabled={activeAnswers.length >= SHEET_LAYOUT.maxQuestions}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                    title="הוסף שאלה"
+                    aria-label="הוסף שאלה"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Slim Inline Class Selector (shown ONLY when at least one class exists) */}
+            {savedClasses.length > 0 && (
+              <div className="flex min-w-0 items-center gap-2">
+                <label
+                  htmlFor="print-target-select"
+                  className="shrink-0 text-xs font-semibold text-slate-600"
+                >
+                  הדפסה:
                 </label>
                 <select
-                  id="single-mode-class-select"
-                  value={singleModeClassId}
-                  onChange={(e) => setSingleModeClassId(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                  id="print-target-select"
+                  value={selectedClassId}
+                  onChange={(e) => setSelectedClassId(e.target.value)}
+                  className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none sm:text-sm"
                 >
-                  <option value="">ללא שיוך לכיתה</option>
+                  <option value="">דף בודד</option>
                   {savedClasses.map((cls) => (
                     <option key={cls.id} value={cls.id}>
                       {cls.name}
-                      {cls.schoolYear ? ` (${cls.schoolYear})` : ''}
+                      {cls.schoolYear ? ` (${cls.schoolYear})` : ''} — {cls.students.length} תלמידים
                     </option>
                   ))}
                 </select>
               </div>
             )}
 
-            {/* Quiz Title */}
-            <div>
-              <label htmlFor="quiz-title" className="block text-sm font-semibold text-slate-800">
-                שם המבחן <span className="text-red-500">*</span>
-              </label>
-              <input
-                ref={titleInputRef}
-                id="quiz-title"
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                onBlur={() => setTitleTouched(true)}
-                placeholder="לדוגמה: מבחן במתמטיקה — פרק 3"
-                maxLength={80}
-                className={`mt-1.5 w-full rounded-xl border bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition focus:ring-2 focus:outline-none ${
-                  !isTitleValid && titleTouched
-                    ? 'border-red-400 focus:border-red-500 focus:ring-red-500/20'
-                    : 'border-slate-300 focus:border-blue-600 focus:ring-blue-600/20'
-                }`}
-              />
-              {!isTitleValid && titleTouched && (
-                <p className="mt-1 text-xs font-medium text-red-600">יש להזין שם למבחן.</p>
-              )}
-            </div>
-
-            {/* Number of Versions (1 = classic single-version, 2..4 = universal multi-version sheet) */}
-            <div>
-              <span className="block text-sm font-semibold text-slate-800">מספר טורים במבחן</span>
-              <div
-                role="radiogroup"
-                aria-label="מספר טורים במבחן"
-                className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 sm:grid-cols-4"
-              >
-                {VERSION_COUNT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.count}
-                    type="button"
-                    role="radio"
-                    aria-checked={versionCount === opt.count}
-                    onClick={() => handleVersionCountChange(opt.count)}
-                    className={`rounded-lg px-2 py-1.5 text-xs font-bold transition ${
-                      versionCount === opt.count
-                        ? 'bg-white text-blue-800 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              {isMultiVersion && (
-                <p className="mt-1.5 text-xs text-blue-800">
-                  דף אוניברסלי אחד לכל הכיתה: כל {versionCount} מפתחות התשובות מוצפנים ב-QR, והתלמיד/ה מסמן/ת את הטור שקיבל/ה בראש הדף.
-                </p>
-              )}
-            </div>
-
             {/* Multi-version tab bar (only for 2–4 version quizzes) */}
             {isMultiVersion && (
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <div
                   role="tablist"
                   aria-label="בחירת טור לעריכה"
-                  className="flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1.5"
+                  className="flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1"
                 >
                   {Array.from({ length: versionCount }, (_, i) => {
                     const idx = i as OptionIndex;
@@ -1306,9 +1469,9 @@ export function GeneratorView({
                         role="tab"
                         aria-selected={isSelected}
                         onClick={() => setActiveVersionTab(idx)}
-                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-extrabold transition ${
+                        className={`flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-extrabold transition ${
                           isSelected
-                            ? 'bg-blue-700 text-white shadow-xs'
+                            ? 'bg-blue-700 text-white shadow-2xs'
                             : 'bg-white text-slate-700 hover:bg-slate-100'
                         }`}
                       >
@@ -1349,327 +1512,195 @@ export function GeneratorView({
                 </div>
 
                 {versionLengthMismatchHe && (
-                  <p className="rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                  <p className="rounded-lg bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700">
                     {versionLengthMismatchHe}
                   </p>
                 )}
               </div>
             )}
 
-            {/* Optional Quiz Document URL (per active version when multi-version) */}
-            <div>
-              <label htmlFor="quiz-url" className="block text-sm font-semibold text-slate-800">
-                {isMultiVersion
-                  ? `קישור למסמך ${getVersionLabel(effectiveTab)}`
-                  : 'קישור למסמך המבחן'}{' '}
-                <span className="font-normal text-slate-400">(אופציונלי)</span>
-              </label>
-              <input
-                id="quiz-url"
-                type="url"
-                dir="ltr"
-                value={currentUrlValue}
-                onChange={(e) => updateVersionUrl(effectiveTab, e.target.value)}
-                placeholder="https://drive.google.com/file/d/.../view"
-                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-left text-sm text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
-              />
-              {activeUrlError ? (
-                <p className="mt-1 text-xs font-medium text-red-600">{activeUrlError}</p>
-              ) : (
-                <p className="mt-1 text-xs text-slate-500">
-                  נשמר מקומית במכשיר בלבד (לא מקודד ב-QR ולא מודפס על הדף) — יופיע ככפתור פתיחה במסך התוצאות.
-                </p>
-              )}
-            </div>
+            {/* Quick-paste textarea (toggled on demand from ⋮ menu) */}
+            {(quickPasteOpen || Boolean(activeSyntaxError)) && (
+              <div className="space-y-1.5">
+                <textarea
+                  id="answer-key"
+                  rows={2}
+                  aria-label="הדבקה מהירה של מפתח תשובות"
+                  value={versionKeyInputs[effectiveTab]}
+                  onPaste={() => {
+                    pasteFlagRef.current = true;
+                  }}
+                  onChange={(e) => handleKeyTextChange(effectiveTab, e.target.value)}
+                  placeholder="1א, 2ב, 3ג, 4ד..."
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm leading-relaxed text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                />
+                {activeSyntaxError && (
+                  <p
+                    role="alert"
+                    className="rounded-lg bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700"
+                  >
+                    {activeSyntaxError}
+                  </p>
+                )}
+              </div>
+            )}
 
-            {/* Answer Key Input (for active version) */}
-            <div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="answer-key" className="block text-sm font-semibold text-slate-800">
-                  {isMultiVersion
-                    ? `מפתח תשובות — ${getVersionLabel(effectiveTab)}`
-                    : 'מפתח תשובות'}{' '}
-                  <span className="text-red-500">*</span>
-                  <span className="mr-2 inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700">
-                    <span dir="ltr">
-                      {activeAnswers.length} / {SHEET_LAYOUT.maxQuestions}
-                    </span>
-                    <span>שאלות</span>
-                  </span>
-                </label>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {isMultiVersion && effectiveTab > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleCopyFromVersionA}
-                      className="rounded-lg bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
-                    >
-                      העתק מטור א
-                    </button>
-                  )}
-                  {activeAnsweredCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleClearActiveAnswers}
-                      className="rounded-lg bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900"
-                    >
-                      נקה
-                    </button>
-                  )}
+            {/* Custom scoring summary strip (only when enabled from ⋮ menu) */}
+            {customScoringEnabled && (
+              <div className="space-y-1.5 rounded-xl border border-indigo-200/80 bg-indigo-50/50 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 font-bold text-indigo-950">
+                    <span>בסיס: {formatPoints(customScoringStats.baseMaxPoints)} נק׳</span>
+                    {customScoringStats.bonusMaxPoints > 0 && (
+                      <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[11px] text-indigo-800">
+                        + {formatPoints(customScoringStats.bonusMaxPoints)} בונוס
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
-                    onClick={() => handleLoadSample(SAMPLE_20_KEY)}
-                    className="rounded-lg bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200"
+                    onClick={handleResetEqualWeights}
+                    className="rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100/70"
                   >
-                    דוגמה (20)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleLoadSample(SAMPLE_30_KEY)}
-                    className="rounded-lg bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200"
-                  >
-                    דוגמה (30)
+                    איפוס שווה
                   </button>
                 </div>
+
+                {customScoringStats.allBonus && (
+                  <p role="alert" className="text-[11px] font-semibold text-red-700">
+                    יש להשאיר לפחות שאלת בסיס אחת.
+                  </p>
+                )}
+                {customScoringStats.hasInvalidWeight && (
+                  <p role="alert" className="text-[11px] font-semibold text-red-700">
+                    יש להזין ניקוד חיובי (עד {MAX_QUESTION_WEIGHT}) לכל שאלה.
+                  </p>
+                )}
               </div>
+            )}
 
-              <textarea
-                id="answer-key"
-                rows={2}
-                value={versionKeyInputs[effectiveTab]}
-                onPaste={() => {
-                  pasteFlagRef.current = true;
-                }}
-                onChange={(e) => handleKeyTextChange(effectiveTab, e.target.value)}
-                placeholder="הדבקה מהירה (לדוגמה: 1א, 2ב, 3ג, 4ד) או סימון ישיר בטבלה למטה"
-                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 shadow-xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
-              />
-
-              {activeSyntaxError && (
-                <p
-                  role="alert"
-                  className="mt-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
-                >
-                  {activeSyntaxError}
-                </p>
-              )}
-
-              {/* Quick-edit vertical answer key grid (always visible, defaults unselected) */}
-              <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
-                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-700">
-                    {isMultiVersion
-                      ? `עריכה מהירה — ${getVersionLabel(effectiveTab)}`
-                      : 'עריכה מהירה לפי שאלה'}
+            {/* Answer Key Grid — Immediately Above the Fold */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 sm:p-3">
+              {/* Slim progress bar & quick row actions */}
+              <div className="mb-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                  <span
+                    className={`font-semibold ${
+                      activeMissingQuestions.length === 0
+                        ? 'text-emerald-700'
+                        : showMissingAlert
+                          ? 'text-amber-900'
+                          : 'text-slate-600'
+                    }`}
+                  >
+                    {activeAnsweredCount}/{activeAnswers.length}
+                    {activeMissingQuestions.length === 0 ? ' ✓' : ''}
                   </span>
                   <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => handleQuestionCountChange(activeAnswers.length - 1)}
-                      disabled={activeAnswers.length <= 1}
-                      className="h-7 w-7 rounded-md border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                      title="הסר שאלה אחרונה"
-                      aria-label="הסר שאלה אחרונה"
-                    >
-                      −
-                    </button>
-                    <input
-                      type="number"
-                      inputMode="numeric"
-                      min={1}
-                      max={SHEET_LAYOUT.maxQuestions}
-                      aria-label="מספר שאלות"
-                      value={questionCountDraft}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setQuestionCountDraft(raw);
-                        const parsedNum = Number.parseInt(raw, 10);
-                        if (
-                          Number.isFinite(parsedNum) &&
-                          parsedNum >= 1 &&
-                          parsedNum <= SHEET_LAYOUT.maxQuestions
-                        ) {
-                          handleQuestionCountChange(parsedNum);
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsedNum = Number.parseInt(questionCountDraft, 10);
-                        if (Number.isFinite(parsedNum)) {
-                          const clamped = Math.max(
-                            1,
-                            Math.min(SHEET_LAYOUT.maxQuestions, parsedNum)
-                          );
-                          handleQuestionCountChange(clamped);
-                          setQuestionCountDraft(String(clamped));
-                        } else {
-                          setQuestionCountDraft(String(activeAnswers.length));
-                        }
-                      }}
-                      className="h-7 w-12 rounded-md border border-slate-300 bg-white text-center text-xs font-bold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleQuestionCountChange(activeAnswers.length + 1)}
-                      disabled={activeAnswers.length >= SHEET_LAYOUT.maxQuestions}
-                      className="h-7 w-7 rounded-md border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                      title="הוסף שאלה"
-                      aria-label="הוסף שאלה"
-                    >
-                      +
-                    </button>
+                    {isMultiVersion && effectiveTab > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleCopyFromVersionA}
+                        className="rounded-md bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
+                      >
+                        העתק מטור א
+                      </button>
+                    )}
+                    {activeAnsweredCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleClearActiveAnswers}
+                        className="rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 hover:text-slate-900"
+                      >
+                        נקה
+                      </button>
+                    )}
                   </div>
                 </div>
-
-                {/* Progressive disclosure: Optional custom point weights & bonus questions (OFF by default) */}
-                <div className="mb-2.5 space-y-2">
-                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs">
-                    <span className="font-semibold text-slate-700">ניקוד מותאם / שאלת בונוס</span>
-                    <input
-                      type="checkbox"
-                      checked={customScoringEnabled}
-                      onChange={(e) => handleToggleCustomScoring(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                    />
-                  </label>
-
-                  {customScoringEnabled && (
-                    <div className="space-y-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/50 px-2.5 py-2 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 font-bold text-indigo-950">
-                          <span>סה״כ בסיס: {formatPoints(customScoringStats.baseMaxPoints)} נק׳</span>
-                          {customScoringStats.bonusMaxPoints > 0 && (
-                            <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[11px] text-indigo-800">
-                              + {formatPoints(customScoringStats.bonusMaxPoints)} בונוס
-                              {customScoringStats.baseMaxPoints > 0
-                                ? ` (עד ${Math.round(
-                                    ((customScoringStats.baseMaxPoints +
-                                      customScoringStats.bonusMaxPoints) /
-                                      customScoringStats.baseMaxPoints) *
-                                      100
-                                  )}%)`
-                                : ''}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleResetEqualWeights}
-                          className="rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100/70"
-                        >
-                          איפוס שווה
-                        </button>
-                      </div>
-
-                      {customScoringStats.allBonus && (
-                        <p role="alert" className="text-[11px] font-semibold text-red-700">
-                          יש להשאיר לפחות שאלת בסיס אחת (שאינה בונוס).
-                        </p>
-                      )}
-                      {customScoringStats.hasInvalidWeight && (
-                        <p role="alert" className="text-[11px] font-semibold text-red-700">
-                          יש להזין ניקוד חיובי (עד {MAX_QUESTION_WEIGHT}) לכל שאלה.
-                        </p>
-                      )}
-                    </div>
-                  )}
+                <div
+                  className="h-1 w-full overflow-hidden rounded-full bg-slate-200"
+                  role="progressbar"
+                  aria-valuenow={activeAnsweredCount}
+                  aria-valuemin={0}
+                  aria-valuemax={activeAnswers.length}
+                  aria-label="התקדמות מילוי מפתח התשובות"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ${
+                      activeMissingQuestions.length === 0
+                        ? 'bg-emerald-500'
+                        : showMissingAlert
+                          ? 'bg-amber-500'
+                          : 'bg-blue-600'
+                    }`}
+                    style={{ width: `${progressPercent}%` }}
+                  />
                 </div>
-
-                {/* Progress indicator above the key grid */}
-                <div className="mb-3 space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
-                    <span
-                      className={`font-semibold ${
-                        activeMissingQuestions.length === 0
-                          ? 'text-emerald-700'
-                          : showMissingAlert
-                            ? 'text-amber-900'
-                            : 'text-slate-700'
-                      }`}
-                    >
-                      סומנו {activeAnsweredCount} מתוך {activeAnswers.length} שאלות
-                      {activeMissingQuestions.length === 0 ? ' ✓' : ''}
-                    </span>
-                    <span
-                      className={`text-[11px] font-medium ${
-                        activeMissingQuestions.length === 0 ? 'text-emerald-700' : 'text-amber-700'
-                      }`}
-                    >
-                      {activeMissingQuestions.length === 0
-                        ? 'המפתח מלא'
-                        : activeMissingQuestions.length === 1
-                          ? 'חסרה תשובה אחת'
-                          : `חסרות ${activeMissingQuestions.length} תשובות`}
-                    </span>
-                  </div>
-                  <div
-                    className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200"
-                    role="progressbar"
-                    aria-valuenow={activeAnsweredCount}
-                    aria-valuemin={0}
-                    aria-valuemax={activeAnswers.length}
-                    aria-label="התקדמות מילוי מפתח התשובות"
-                  >
-                    <div
-                      className={`h-full rounded-full transition-all duration-200 ${
-                        activeMissingQuestions.length === 0
-                          ? 'bg-emerald-500'
-                          : showMissingAlert
-                            ? 'bg-amber-500'
-                            : 'bg-blue-600'
-                      }`}
-                      style={{ width: `${progressPercent}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Pre-print Hebrew alert listing exact missing question numbers */}
-                {activeMissingAlertHe && (
-                  <div
-                    role="alert"
-                    className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800"
-                  >
-                    <span>{activeMissingAlertHe}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        focusQuestionRow(effectiveTab, activeMissingQuestions[0]! - 1)
-                      }
-                      className="shrink-0 rounded-md bg-white px-2 py-1 text-[11px] font-bold text-red-700 ring-1 ring-red-200 hover:bg-red-100"
-                    >
-                      עבור לשאלה {activeMissingQuestions[0]}
-                    </button>
-                  </div>
-                )}
-
-                {/* Vertical top-to-bottom column layout matching the printed A4 sheet 1:1 */}
-                {leftColIndices.length === 0 ? (
-                  <div className="flex flex-col gap-1.5" data-layout="single-column">
-                    {rightColIndices.map((qIdx) => renderQuestionRow(qIdx, false))}
-                  </div>
-                ) : (
-                  <div
-                    className="grid grid-cols-1 gap-2 sm:grid-cols-2 sm:items-start xl:gap-3"
-                    data-layout="two-vertical-columns"
-                  >
-                    {/* Right column in RTL: Questions 1–15 top-to-bottom */}
-                    <div className="flex flex-col gap-1.5" data-column="right">
-                      <div className="px-1 text-[11px] font-semibold text-slate-500">
-                        שאלות 1–{rowsPerColumn}
-                      </div>
-                      {rightColIndices.map((qIdx) => renderQuestionRow(qIdx, true))}
-                    </div>
-
-                    {/* Left column in RTL: Questions 16–N top-to-bottom */}
-                    <div className="flex flex-col gap-1.5" data-column="left">
-                      <div className="px-1 text-[11px] font-semibold text-slate-500">
-                        שאלות {rowsPerColumn + 1}–{activeAnswers.length}
-                      </div>
-                      {leftColIndices.map((qIdx) => renderQuestionRow(qIdx, true))}
-                    </div>
-                  </div>
-                )}
               </div>
+
+              {/* Pre-print Hebrew alert listing exact missing question numbers */}
+              {activeMissingAlertHe && (
+                <div
+                  role="alert"
+                  className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-xs font-semibold text-red-800"
+                >
+                  <span>{activeMissingAlertHe}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      focusQuestionRow(effectiveTab, activeMissingQuestions[0]! - 1)
+                    }
+                    className="shrink-0 rounded-md bg-white px-2 py-1 text-[11px] font-bold text-red-700 ring-1 ring-red-200 hover:bg-red-100"
+                  >
+                    לשאלה {activeMissingQuestions[0]}
+                  </button>
+                </div>
+              )}
+
+              {/* Vertical top-to-bottom column layout matching the printed A4 sheet 1:1 */}
+              {leftColIndices.length === 0 ? (
+                <div className="flex flex-col gap-1.5" data-layout="single-column">
+                  {rightColIndices.map((qIdx) => renderQuestionRow(qIdx, false))}
+                </div>
+              ) : (
+                <div
+                  className="grid grid-cols-1 gap-2 sm:grid-cols-2 sm:items-start xl:gap-3"
+                  data-layout="two-vertical-columns"
+                >
+                  {/* Right column in RTL: Questions 1–15 top-to-bottom */}
+                  <div className="flex flex-col gap-1.5" data-column="right">
+                    <div className="px-1 text-[11px] font-semibold text-slate-500">
+                      שאלות 1–{rowsPerColumn}
+                    </div>
+                    {rightColIndices.map((qIdx) => renderQuestionRow(qIdx, true))}
+                  </div>
+
+                  {/* Left column in RTL: Questions 16–N top-to-bottom */}
+                  <div className="flex flex-col gap-1.5" data-column="left">
+                    <div className="px-1 text-[11px] font-semibold text-slate-500">
+                      שאלות {rowsPerColumn + 1}–{activeAnswers.length}
+                    </div>
+                    {leftColIndices.map((qIdx) => renderQuestionRow(qIdx, true))}
+                  </div>
+                </div>
+              )}
             </div>
+
+            {hasAnyUrlError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
+              >
+                <span>קישור מסמך הבוחן אינו תקין.</span>
+                <button
+                  type="button"
+                  onClick={() => setUrlModalOpen(true)}
+                  className="font-bold underline hover:text-red-900"
+                >
+                  ערוך קישור
+                </button>
+              </div>
+            )}
 
             {qrError && (
               <p className="rounded-xl bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
@@ -1677,79 +1708,59 @@ export function GeneratorView({
               </p>
             )}
 
-            {/* Pending notice while title or answers are incomplete */}
-            {!qrMetrics && (hasAnyMissingAnswers || !isTitleValid) && !qrError && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs font-medium text-amber-900">
-                {!isTitleValid
-                  ? 'הזן שם למבחן והשלם את כל התשובות כדי ליצור את הדף להדפסה.'
-                  : 'הדף יהיה מוכן להדפסה מיד לאחר השלמת כל התשובות במפתח.'}
+            {/* Concise high-density warning (only shown if QR gets unusually dense) */}
+            {qrMetrics && qrMetrics.version > 10 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                צפיפות QR גבוהה — מומלץ לקצר כותרת ארוכה לסריקה מהירה יותר.
               </div>
             )}
 
-            {/* Plain-Hebrew high-density warning (only shown if QR gets unusually dense) */}
-            {qrMetrics && qrMetrics.version > 10 && (
-              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900">
-                מספר הטורים, הניקוד המותאם או אורך השמות מגדילים את צפיפות הקוד. מומלץ לקצר כותרת
-                ארוכה כדי לשפר את מהירות הסריקה בטלפון.
+            {/* Technical QR diagnostics (toggled on demand from ⋮ menu) */}
+            {diagnosticsOpen && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                <span>
+                  {qrMetrics
+                    ? `צפיפות QR${printMode === 'named_class' ? ' (מקס׳ בכיתה)' : ''}: גרסה ${qrMetrics.version} (${qrMetrics.matrixModules}×${qrMetrics.matrixModules}) • ${qrMetrics.moduleSizeMm.toFixed(2)} מ״מ`
+                    : 'השלם שם ומפתח תשובות לחישוב צפיפות ה-QR.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDiagnosticsOpen(false)}
+                  aria-label="סגור מידע טכני"
+                  className="shrink-0 rounded px-1.5 py-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-900"
+                >
+                  ✕
+                </button>
               </div>
             )}
 
             {/* Primary Print Action */}
-            <div className="space-y-2.5 pt-1">
-              <button
-                type="button"
-                onClick={handlePrint}
-                disabled={!canClickPrintOrValidate}
-                className="w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
-              >
-                {printMode === 'single'
-                  ? 'הדפסת דף תשובות (A4)'
-                  : isEncodingBatch
-                    ? `מכין ${rosterSelection.students.length} דפים שמיים...`
-                    : rosterSelection.students.length > 0
-                      ? `הדפסת ${rosterSelection.students.length} דפים שמיים (A4)`
-                      : 'בחר כיתה או הזן שמות להדפסה'}
-              </button>
-
-              {/* Advanced options & technical diagnostics hidden behind a collapsible toggle */}
-              <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-xs text-slate-600">
-                <summary className="cursor-pointer font-semibold text-slate-600 select-none hover:text-slate-900">
-                  אפשרויות מתקדמות
-                </summary>
-                <div className="mt-2.5 space-y-2.5 border-t border-slate-200/80 pt-2.5">
-                  <button
-                    type="button"
-                    onClick={handleDownloadSvg}
-                    disabled={!canClickPrintOrValidate}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {printMode === 'named_class' ? 'הורדת קובץ דף נוכחי' : 'הורדת קובץ להדפסה'}
-                  </button>
-
-                  {qrMetrics && (
-                    <div className="text-[11px] text-slate-500">
-                      צפיפות קוד{printMode === 'named_class' ? ' (מקסימלית בכיתה)' : ''}: גרסה{' '}
-                      {qrMetrics.version} ({qrMetrics.matrixModules}×{qrMetrics.matrixModules}) •{' '}
-                      {qrMetrics.moduleSizeMm.toFixed(2)} מ״מ ליחידה
-                    </div>
-                  )}
-                </div>
-              </details>
-            </div>
+            <button
+              type="button"
+              onClick={handlePrint}
+              disabled={!canClickPrintOrValidate}
+              className="w-full rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+            >
+              {printMode === 'single'
+                ? 'הדפסת דף תשובות (A4)'
+                : isEncodingBatch
+                  ? `מכין ${activeStudents.length} דפים שמיים...`
+                  : `הדפסת ${activeStudents.length} דפים שמיים (A4)`}
+            </button>
           </section>
 
           {/* Live A4 Sheet Preview (Left column in RTL) */}
-          <section className="lg:col-span-7">
+          <section className="min-w-0 lg:col-span-7">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-bold text-slate-700">תצוגה מקדימה להדפסה (A4)</h2>
             </div>
 
             {/* Student preview pager in named class mode */}
-            {printMode === 'named_class' && rosterSelection.students.length > 0 && (
+            {printMode === 'named_class' && activeStudents.length > 0 && (
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2 font-bold text-blue-950">
                   <span>
-                    דף {previewStudentIndex + 1} מתוך {rosterSelection.students.length}:
+                    דף {previewStudentIndex + 1} מתוך {activeStudents.length}:
                   </span>
                   <span className="rounded-md bg-white px-2 py-0.5 text-blue-800 shadow-2xs">
                     {activePreviewStudentName}
@@ -1775,11 +1786,9 @@ export function GeneratorView({
                   <button
                     type="button"
                     onClick={() =>
-                      setPreviewStudentIndex((i) =>
-                        Math.min(rosterSelection.students.length - 1, i + 1)
-                      )
+                      setPreviewStudentIndex((i) => Math.min(activeStudents.length - 1, i + 1))
                     }
-                    disabled={previewStudentIndex >= rosterSelection.students.length - 1}
+                    disabled={previewStudentIndex >= activeStudents.length - 1}
                     className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-40"
                   >
                     הבא
@@ -1801,15 +1810,16 @@ export function GeneratorView({
                     : (activePreviewSheet?.qrText ?? '')
                 }
                 studentName={printMode === 'named_class' ? activePreviewStudentName : undefined}
-                classNameLabel={
-                  printMode === 'named_class' ? rosterSelection.savedClassName : undefined
-                }
+                classNameLabel={printMode === 'named_class' ? selectedRoster?.name : undefined}
                 className="block h-auto w-full"
               />
             </div>
           </section>
         </div>
       </div>
+
+      {urlModalNode &&
+        (typeof document !== 'undefined' ? createPortal(urlModalNode, document.body) : urlModalNode)}
 
       {/* Exact A4 sheet(s) shown exclusively during window.print() — 1 page per student, zero trailing blank page */}
       <div className="print-deck hidden">
@@ -1834,7 +1844,7 @@ export function GeneratorView({
                 questionCount={questionCount}
                 qrText={sheet.qrText}
                 studentName={sheet.studentName}
-                classNameLabel={rosterSelection.savedClassName}
+                classNameLabel={selectedRoster?.name}
                 className="block h-auto w-full"
               />
             </div>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { BackupImportMode } from '../shared/types';
 import { downloadBackupJson } from '../storage/backup';
 import { getGraderStore } from '../storage/db';
@@ -46,7 +47,10 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
     setErrorMessage(null);
     setConfirmClear(false);
     void refreshStats();
+  }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isBusy) {
         onClose();
@@ -120,7 +124,7 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
   const hasAnyData =
     stats !== null && (stats.rostersCount > 0 || stats.sessionsCount > 0 || stats.scansCount > 0);
 
-  return (
+  const modalContent = (
     <div
       role="dialog"
       aria-modal="true"
@@ -131,12 +135,12 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
       }}
     >
       <div
-        className="w-full max-w-md space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:p-6"
+        className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-          <div>
+          <div className="min-w-0">
             <h2 id="settings-modal-title" className="text-base font-extrabold text-slate-900">
               הגדרות וגיבוי מקומי
             </h2>
@@ -149,7 +153,7 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
             disabled={isBusy}
             onClick={onClose}
             aria-label="סגור הגדרות"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
           >
             ✕
           </button>
@@ -205,7 +209,7 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
               type="button"
               disabled={isBusy}
               onClick={() => void handleExportBackup()}
-              className="flex-1 rounded-xl bg-blue-700 px-3.5 py-2.5 text-xs font-extrabold text-white shadow-2xs transition hover:bg-blue-800 disabled:bg-slate-300"
+              className="min-w-[130px] flex-1 rounded-xl bg-blue-700 px-3.5 py-2.5 text-xs font-extrabold text-white shadow-2xs transition hover:bg-blue-800 disabled:bg-slate-300"
             >
               ייצוא גיבוי (JSON)
             </button>
@@ -213,7 +217,7 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
               type="button"
               disabled={isBusy}
               onClick={() => fileInputRef.current?.click()}
-              className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-800 transition hover:bg-slate-50 disabled:opacity-50"
+              className="min-w-[130px] flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-800 transition hover:bg-slate-50 disabled:opacity-50"
             >
               ייבוא מקובץ (JSON)
             </button>
@@ -299,4 +303,6 @@ export function SettingsModal({ open, onClose, onDataChanged }: SettingsModalPro
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }
