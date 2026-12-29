@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { ActionMenu, type ActionMenuItem } from '../components/ActionMenu';
+import { CreateClassFromQuizModal } from '../components/CreateClassFromQuizModal';
 import { optionIndexToHebrew } from '../shared/answerKey';
 import {
   MAX_STUDENT_ID_LENGTH,
@@ -26,7 +27,11 @@ import {
   type SessionQuestionAdjustments,
   type StoredScanRecord,
 } from '../shared/types';
-import { getGraderStore, type SessionSummary } from '../storage/db';
+import {
+  extractUniqueStudentsFromScans,
+  getGraderStore,
+  type SessionSummary,
+} from '../storage/db';
 import { getSessionKeyForVersion, getSessionVersionAdjustments } from '../storage/signature';
 import {
   WEAK_QUESTION_THRESHOLD_PERCENT,
@@ -96,6 +101,7 @@ export function ClassResultsView({
   const [adjustmentsOpen, setAdjustmentsOpen] = useState(false);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
   const [classAssignOpen, setClassAssignOpen] = useState(false);
+  const [createClassOpen, setCreateClassOpen] = useState(false);
   const [isUpdatingClassLink, setIsUpdatingClassLink] = useState(false);
 
   const [adjustmentVersionTab, setAdjustmentVersionTab] = useState<OptionIndex>(0);
@@ -160,6 +166,7 @@ export function ClassResultsView({
     setAdjustmentsOpen(false);
     setAnalyticsOpen(false);
     setClassAssignOpen(false);
+    setCreateClassOpen(false);
     setConfirmDeleteSession(false);
     setConfirmDeleteRowId(null);
     setAdjustmentVersionTab(0);
@@ -180,6 +187,8 @@ export function ClassResultsView({
   }, [rosters]);
 
   const linkedClass = activeSession?.classId ? (rosterById.get(activeSession.classId) ?? null) : null;
+
+  const extractedStudents = useMemo(() => extractUniqueStudentsFromScans(records), [records]);
 
   const isMultiVersion = Boolean(
     activeSession?.answerKeys && activeSession.answerKeys.length > 1
@@ -603,6 +612,16 @@ export function ClassResultsView({
       badge: weakItemsCount > 0 ? `${weakItemsCount} חלשות` : undefined,
       onSelect: () => setAnalyticsOpen((prev) => !prev),
     },
+    ...(!linkedClass
+      ? [
+          {
+            id: 'create-class-from-quiz',
+            label: 'צור כיתה מבוחן זה',
+            badge: extractedStudents.length > 0 ? String(extractedStudents.length) : undefined,
+            onSelect: () => setCreateClassOpen(true),
+          } satisfies ActionMenuItem,
+        ]
+      : []),
     ...(rosters.length > 0
       ? [
           {
@@ -640,13 +659,15 @@ export function ClassResultsView({
   ];
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-6 lg:px-8">
+    <div className="mx-auto w-full max-w-6xl min-w-0 space-y-5 overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8">
       {/* Uncluttered Primary Quiz Header, Compact Summary Strip & Export Toolbar */}
-      <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-xl font-extrabold text-slate-900">{activeSession.title}</h2>
+      <section className="min-w-0 max-w-full space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+        <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2 className="break-words text-xl font-extrabold text-slate-900">
+                {activeSession.title}
+              </h2>
               {linkedClass && (
                 <span className="rounded-lg bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
                   {linkedClass.name}
@@ -676,7 +697,7 @@ export function ClassResultsView({
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full items-center gap-2">
             {sessions.length > 1 && (
               <select
                 id="session-selector"
@@ -687,7 +708,7 @@ export function ClassResultsView({
                   cancelEditingRow();
                   onSelectSession(e.target.value);
                 }}
-                className="max-w-[230px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none sm:max-w-xs sm:text-sm"
+                className="min-w-0 max-w-[210px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none sm:max-w-xs sm:text-sm"
               >
                 {sessions.map((s) => {
                   const cls = s.classId ? rosterById.get(s.classId) : undefined;
@@ -709,7 +730,7 @@ export function ClassResultsView({
         {/* Compact Summary Strip */}
         <div
           aria-label="סיכום ציונים"
-          className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl bg-slate-50 px-4 py-2.5 text-sm"
+          className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-2 rounded-xl bg-slate-50 px-4 py-2.5 text-sm"
         >
           <div className="flex items-baseline gap-1.5">
             <span className="text-xs font-semibold text-slate-500">נבדקו:</span>
@@ -738,7 +759,7 @@ export function ClassResultsView({
         </div>
 
         {/* Primary Export & Scan Actions */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={records.length === 0}
@@ -769,7 +790,7 @@ export function ClassResultsView({
           <button
             type="button"
             onClick={onGoToScanner}
-            className="mr-auto rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-extrabold text-blue-800 transition hover:bg-blue-100 sm:text-sm"
+            className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-extrabold text-blue-800 transition hover:bg-blue-100 sm:mr-auto sm:text-sm"
           >
             + סרוק דף נוסף
           </button>
@@ -854,8 +875,8 @@ export function ClassResultsView({
 
       {/* Retroactive Question Adjustments Panel (opened on demand via quiz header ⋮ menu) */}
       {adjustmentsOpen && (
-        <section className="rounded-2xl border border-indigo-200 bg-white shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-3.5 sm:px-6">
+        <section className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-indigo-200 bg-white shadow-sm">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-3.5 sm:px-6">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-extrabold text-slate-900">התאמת שאלות / ביטול שאלה</h3>
               {activeAdjustmentsCount > 0 && (
@@ -1077,9 +1098,9 @@ export function ClassResultsView({
 
       {/* Item & Distractor Analysis Section (opened on demand via quiz header ⋮ menu) */}
       {analyticsOpen && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
+        <section className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
               <h3 className="text-base font-extrabold text-slate-900">ניתוח שאלות ומסיחים</h3>
               <p className="mt-0.5 text-xs text-slate-500">
                 התפלגות תשובות לכל שאלה (א / ב / ג / ד / ריק). שאלות מתחת ל-
@@ -1087,7 +1108,7 @@ export function ClassResultsView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               {weakItemsCount > 0 && (
                 <span className="rounded-full bg-red-100 px-3 py-1 text-xs font-bold text-red-800">
                   {weakItemsCount} שאלות חלשות (&lt;{WEAK_QUESTION_THRESHOLD_PERCENT}%)
@@ -1180,7 +1201,7 @@ export function ClassResultsView({
             מצוין! אין אף שאלה מתחת ל-{WEAK_QUESTION_THRESHOLD_PERCENT}% הצלחה בכיתה.
           </p>
         ) : (
-          <div className="mt-4 overflow-x-auto">
+          <div className="mt-4 w-full max-w-full overflow-x-auto overscroll-x-contain">
             <table className="w-full min-w-[680px] border-collapse text-right text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
@@ -1348,21 +1369,21 @@ export function ClassResultsView({
       )}
 
       {/* Clean Alphabetically Sorted Student Grades Table */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <section className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
           <h3 className="text-base font-extrabold text-slate-900">
             ציוני תלמידים ({records.length})
           </h3>
 
-          <div className="flex items-center gap-2">
-            <label htmlFor="grades-sort-select" className="text-xs font-bold text-slate-600">
+          <div className="flex min-w-0 items-center gap-2">
+            <label htmlFor="grades-sort-select" className="shrink-0 text-xs font-bold text-slate-600">
               מיון:
             </label>
             <select
               id="grades-sort-select"
               value={sortMode}
               onChange={(e) => setSortMode(e.target.value as GradesSortMode)}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+              className="min-w-0 max-w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
             >
               <option value="name_asc">שם תלמיד/ה (א–ת)</option>
               <option value="score_desc">ציון (גבוה לנמוך)</option>
@@ -1378,8 +1399,8 @@ export function ClassResultsView({
             אין תלמידים שמורים במבחן זה.
           </p>
         ) : (
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[520px] border-collapse text-right text-sm">
+          <div className="mt-4 w-full max-w-full overflow-x-auto overscroll-x-contain">
+            <table className="w-full min-w-[460px] border-collapse text-right text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
                   <th className="w-10 px-3 py-2.5 font-bold">#</th>
@@ -1719,6 +1740,23 @@ export function ClassResultsView({
           </div>
         )}
       </section>
+
+      <CreateClassFromQuizModal
+        open={createClassOpen}
+        sessionSignature={activeSession.signature}
+        quizTitle={activeSession.title}
+        students={extractedStudents}
+        onClose={() => setCreateClassOpen(false)}
+        onCreated={(roster) => {
+          setCreateClassOpen(false);
+          setCopyFeedback(
+            `הכיתה "${roster.name}" נוצרה (${roster.students.length} תלמידים) והבוחן שויך אליה.`
+          );
+          setTimeout(() => setCopyFeedback(null), 5000);
+          void loadSessionsAndRecords(activeSession.signature);
+          onSessionsChanged?.();
+        }}
+      />
     </div>
   );
 }

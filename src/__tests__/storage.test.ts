@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createMemoryStore, normalizeStoredRoster } from '../storage/db';
+import {
+  createMemoryStore,
+  extractUniqueStudentsFromScans,
+  isAnonymousStudentName,
+  normalizeStoredRoster,
+} from '../storage/db';
 import {
   computeQuizSignature,
   formatStudentLines,
@@ -690,5 +695,150 @@ describe('GraderStore (rosters, sessions, scans, duplicate guard)', () => {
     expect(await targetStore.listRosters()).toHaveLength(0);
     expect(await targetStore.listSessions()).toHaveLength(0);
     expect(await targetStore.getQuizLocalMetadata(sig)).toBeNull();
+  });
+
+  it('extracts and deduplicates unique students from quiz scans (studentId first, then normalized name, skipping empty/anonymous)', () => {
+    // Anonymous & empty names are detected and skipped
+    expect(isAnonymousStudentName('')).toBe(true);
+    expect(isAnonymousStudentName('   ')).toBe(true);
+    expect(isAnonymousStudentName('תלמיד #1')).toBe(true);
+    expect(isAnonymousStudentName('תלמידה #12')).toBe(true);
+    expect(isAnonymousStudentName('ללא שם')).toBe(true);
+    expect(isAnonymousStudentName('תלמיד ללא שם')).toBe(true);
+    expect(isAnonymousStudentName('אנונימי')).toBe(true);
+    expect(isAnonymousStudentName('Anonymous')).toBe(true);
+    expect(isAnonymousStudentName('Student #4')).toBe(true);
+    expect(isAnonymousStudentName('---')).toBe(true);
+
+    // Real student names are preserved
+    expect(isAnonymousStudentName('נועה ישראלי')).toBe(false);
+    expect(isAnonymousStudentName('דנה לוי')).toBe(false);
+    expect(isAnonymousStudentName('Dana Levi')).toBe(false);
+
+    const extracted = extractUniqueStudentsFromScans([
+      // Empty & anonymous placeholders -> skipped
+      { studentName: '   ' },
+      { studentName: 'תלמיד #1' },
+      { studentName: 'ללא שם' },
+      { studentName: 'אנונימי' },
+      { studentName: 'Anonymous' },
+      // Two distinct students with identical name & distinct studentIds (leading zeros preserved)
+      { studentName: 'נועה ישראלי', studentId: '034567891' },
+      { studentName: 'נועה ישראלי', studentId: '009876543' },
+      // Duplicate by studentId (even with different display spacing/spelling) -> deduplicated
+      { studentName: 'נועה   ישראלי ', studentId: '034567891' },
+      // Same student scanned first without ID, then with ID -> merged into single entry with ID
+      { studentName: 'יוסי כהן' },
+      { studentName: '  יוסי   כהן ', studentId: '012345678' },
+      // Same student scanned first with ID, then without ID -> kept once with ID
+      { studentName: 'איתי מזרחי', studentId: '055512345' },
+      { studentName: 'איתי מזרחי' },
+      // Name-only duplicate with whitespace/case differences -> deduplicated by normalized name
+      { studentName: '  דנה   לוי ' },
+      { studentName: 'דנה לוי' },
+      { studentName: 'Dana Levi' },
+      { studentName: 'dana   levi' },
+    ]);
+
+    expect(extracted).toEqual([
+      { name: 'נועה ישראלי', studentId: '034567891' },
+      { name: 'נועה ישראלי', studentId: '009876543' },
+      { name: 'יוסי כהן', studentId: '012345678' },
+      { name: 'איתי מזרחי', studentId: '055512345' },
+      { name: 'דנה לוי' },
+      { name: 'Dana Levi' },
+    ]);
+  });
+
+  it('creates a new ClassRoster from an unassigned quiz session and automatically links the quiz', async () => {
+    const store = createMemoryStore();
+    const basePayload = { t: 'בוחן בגיאומטריה', v: '', k: '0123' };
+    const sig = computeQuizSignature(basePayload);
+    const quizUrl = 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view';
+
+    // Save local quiz URL metadata without a classId yet
+    await store.saveQuizLocalMetadata({ signature: sig, quizUrl });
+
+    const saveScanHelper = (studentName: string, studentId?: string) =>
+      store.saveScan({
+        payload: { ...basePayload, s: studentName, id: studentId },
+        studentName,
+        studentId,
+        fromQrStudent: Boolean(studentId),
+        answers: [0, 1, 2, 3],
+        statuses: ['correct', 'correct', 'correct', 'correct'],
+        correctCount: 4,
+        totalCount: 4,
+        scorePercent: 100,
+        flaggedCount: 0,
+        overrideCount: 0,
+      });
+
+    await saveScanHelper('תלמיד #1');
+    await saveScanHelper('נועה ישראלי', '034567891');
+    await saveScanHelper('נועה ישראלי', '009876543');
+    await saveScanHelper('נועה  ישראלי', '034567891'); // duplicate ID
+    await saveScanHelper('דנה לוי');
+    await saveScanHelper('  דנה   לוי '); // duplicate normalized name
+    await saveScanHelper('ללא שם');
+
+    // Confirm quiz starts unassigned
+    const beforeSession = await store.getSession(sig);
+    expect(beforeSession?.classId).toBeUndefined();
+
+    // Validation: rejects blank class name
+    await expect(
+      store.createClassFromSession({ sessionSignature: sig, name: '   ' })
+    ).rejects.toThrow();
+
+    // Create class from quiz session
+    const { roster, session } = await store.createClassFromSession({
+      sessionSignature: sig,
+      name: 'ח׳2 — מתמטיקה',
+      schoolYear: 'תשפ״ז',
+    });
+
+    expect(roster.id).toBeTruthy();
+    expect(roster.name).toBe('ח׳2 — מתמטיקה');
+    expect(roster.schoolYear).toBe('תשפ״ז');
+    expect(roster.students).toEqual([
+      { name: 'נועה ישראלי', studentId: '034567891' },
+      { name: 'נועה ישראלי', studentId: '009876543' },
+      { name: 'דנה לוי' },
+    ]);
+
+    // Quiz session & local metadata are automatically linked to the new class without losing quizUrl
+    expect(session.classId).toBe(roster.id);
+    const persistedSession = await store.getSession(sig);
+    expect(persistedSession?.classId).toBe(roster.id);
+    expect(persistedSession?.quizUrl).toBe(quizUrl);
+
+    const persistedMeta = await store.getQuizLocalMetadata(sig);
+    expect(persistedMeta?.classId).toBe(roster.id);
+    expect(persistedMeta?.quizUrl).toBe(quizUrl);
+
+    const allRosters = await store.listRosters();
+    expect(allRosters).toHaveLength(1);
+    expect(allRosters[0]?.id).toBe(roster.id);
+
+    // A session containing ONLY anonymous scans cannot create an empty class
+    const anonPayload = { t: 'בוחן אנונימי', v: '', k: '0123' };
+    const anonSig = computeQuizSignature(anonPayload);
+    await store.saveScan({
+      payload: anonPayload,
+      studentName: 'תלמיד #1',
+      fromQrStudent: false,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    await expect(
+      store.createClassFromSession({ sessionSignature: anonSig, name: 'ט׳1' })
+    ).rejects.toThrow();
+    expect(await store.listRosters()).toHaveLength(1);
   });
 });

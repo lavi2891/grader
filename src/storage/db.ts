@@ -1,4 +1,5 @@
 import {
+  MAX_STUDENT_NAME_LENGTH,
   getMultiVersionSummaryLabel,
   getVersionLabel,
   isMultiVersionPayload,
@@ -53,6 +54,18 @@ export interface SaveRosterInput {
   students: readonly (RosterStudent | string)[];
 }
 
+export interface CreateClassFromSessionInput {
+  sessionSignature: string;
+  name: string;
+  /** Optional school year label (e.g. "תשפ״ז") */
+  schoolYear?: string;
+}
+
+export interface CreateClassFromSessionResult {
+  roster: ClassRoster;
+  session: QuizSession;
+}
+
 export interface SaveQuizLocalMetadataInput {
   signature: string;
   /** Optional linked class roster ID; pass null or '' to unlink, undefined to preserve existing */
@@ -96,6 +109,7 @@ export interface UpdateScanPatch {
 export interface GraderStore {
   listRosters(): Promise<ClassRoster[]>;
   saveRoster(input: SaveRosterInput): Promise<ClassRoster>;
+  createClassFromSession(input: CreateClassFromSessionInput): Promise<CreateClassFromSessionResult>;
   deleteRoster(id: string): Promise<void>;
 
   getQuizLocalMetadata(signature: string): Promise<QuizLocalMetadata | null>;
@@ -157,6 +171,85 @@ export function normalizeStoredRoster(
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
+}
+
+const ANONYMOUS_STUDENT_PATTERNS: readonly RegExp[] = [
+  /^תלמיד(?:\/ה|ה)?\s*#?\s*\d+$/i,
+  /^(?:תלמיד(?:\/ה|ה)?\s+)?ללא\s+שם(?:\s*#?\s*\d+)?$/i,
+  /^(?:תלמיד(?:\/ה|ה)?\s+)?אנונימי(?:ת)?(?:\s*#?\s*\d+)?$/i,
+  /^(?:anonymous|unknown|unnamed|no\s+name)(?:\s*#?\s*\d+)?$/i,
+  /^student\s*#?\s*\d+$/i,
+  /^[-–—_.#]+$/,
+];
+
+/**
+ * Returns true if a student name is empty or an auto-generated/anonymous placeholder
+ * (e.g. "", "תלמיד #1", "ללא שם", "אנונימי", "Anonymous").
+ */
+export function isAnonymousStudentName(rawName: string | undefined | null): boolean {
+  if (typeof rawName !== 'string') return true;
+  const cleaned = rawName.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return true;
+  return ANONYMOUS_STUDENT_PATTERNS.some((pattern) => pattern.test(cleaned));
+}
+
+/**
+ * Extracts unique students (`name` + optional `studentId`) from a quiz session's scan records.
+ * - Skips empty or anonymous placeholder names (e.g. "תלמיד #1", "ללא שם", "אנונימי").
+ * - Deduplicates by `studentId` first (preserving distinct students with identical names
+ *   when they have different `studentId`s), then by normalized `name`.
+ * - If the same student appears once without `studentId` and once with `studentId`, merges them
+ *   so the resulting roster entry retains the `studentId`.
+ */
+export function extractUniqueStudentsFromScans(
+  scans: readonly Pick<StoredScanRecord, 'studentName' | 'studentId'>[]
+): RosterStudent[] {
+  const result: RosterStudent[] = [];
+  const seenIds = new Set<string>();
+  const indexByNormName = new Map<string, number>();
+
+  for (const scan of scans) {
+    if (isAnonymousStudentName(scan.studentName)) continue;
+
+    const cleanName = scan.studentName
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, MAX_STUDENT_NAME_LENGTH)
+      .trim();
+    if (!cleanName || isAnonymousStudentName(cleanName)) continue;
+
+    const normName = normalizeStudentName(cleanName);
+    const cleanId = sanitizeQrStudentId(scan.studentId);
+
+    if (cleanId) {
+      if (seenIds.has(cleanId)) {
+        continue;
+      }
+      seenIds.add(cleanId);
+
+      // If an earlier scan with the same normalized name lacked a studentId, attach it in-place
+      const existingIdx = indexByNormName.get(normName);
+      if (existingIdx !== undefined && !result[existingIdx]!.studentId) {
+        result[existingIdx] = { name: result[existingIdx]!.name, studentId: cleanId };
+        continue;
+      }
+
+      const nextIdx = result.length;
+      result.push({ name: cleanName, studentId: cleanId });
+      if (existingIdx === undefined) {
+        indexByNormName.set(normName, nextIdx);
+      }
+    } else {
+      if (indexByNormName.has(normName)) {
+        continue;
+      }
+      const nextIdx = result.length;
+      result.push({ name: cleanName });
+      indexByNormName.set(normName, nextIdx);
+    }
+  }
+
+  return result;
 }
 
 function cloneQuizLocalMetadata(meta: QuizLocalMetadata): QuizLocalMetadata {
@@ -604,6 +697,73 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       return { ...roster, students: cloneRosterStudents(roster.students) };
     },
 
+    async createClassFromSession(
+      input: CreateClassFromSessionInput
+    ): Promise<CreateClassFromSessionResult> {
+      const name = input.name.trim();
+      if (!name) {
+        throw new Error('יש להזין שם לכיתה.');
+      }
+
+      const db = await getDb();
+      const tx = db.transaction(
+        [STORE_ROSTERS, STORE_SESSIONS, STORE_SCANS, STORE_QUIZ_META],
+        'readwrite'
+      );
+      const rosterStore = tx.objectStore(STORE_ROSTERS);
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const scanStore = tx.objectStore(STORE_SCANS);
+      const metaStore = tx.objectStore(STORE_QUIZ_META);
+
+      const [existingSession, sessionScans, existingMeta] = (await Promise.all([
+        idbRequest(sessionStore.get(input.sessionSignature)),
+        idbRequest(scanStore.index('by_session').getAll(input.sessionSignature)),
+        idbRequest(metaStore.get(input.sessionSignature)),
+      ])) as [QuizSession | undefined, StoredScanRecord[], QuizLocalMetadata | undefined];
+
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const sortedScans = [...sessionScans].sort((a, b) => a.scannedAt - b.scannedAt);
+      const students = extractUniqueStudentsFromScans(sortedScans);
+      if (students.length === 0) {
+        throw new Error('לא נמצאו שמות תלמידים תקינים בסריקות של בוחן זה.');
+      }
+
+      const now = Date.now();
+      const resolvedSchoolYear = normalizeSchoolYear(input.schoolYear);
+      const roster: ClassRoster = {
+        id: generateId(),
+        name,
+        ...(resolvedSchoolYear ? { schoolYear: resolvedSchoolYear } : {}),
+        students,
+        createdAt: now,
+        updatedAt: now,
+      };
+      rosterStore.put(roster);
+
+      const updatedSession: QuizSession = {
+        ...existingSession,
+        classId: roster.id,
+        updatedAt: now,
+      };
+      sessionStore.put(updatedSession);
+
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature: input.sessionSignature, classId: roster.id },
+        existingMeta,
+        now
+      );
+      metaStore.put(nextMeta);
+
+      await idbTransactionDone(tx);
+      return {
+        roster: { ...roster, students: cloneRosterStudents(roster.students) },
+        session: cloneSession(updatedSession),
+      };
+    },
+
     async deleteRoster(id: string): Promise<void> {
       const db = await getDb();
       const tx = db.transaction([STORE_ROSTERS, STORE_SESSIONS, STORE_QUIZ_META], 'readwrite');
@@ -1049,6 +1209,60 @@ export function createMemoryStore(): GraderStore {
       };
       rosters.set(roster.id, roster);
       return { ...roster, students: cloneRosterStudents(roster.students) };
+    },
+
+    async createClassFromSession(
+      input: CreateClassFromSessionInput
+    ): Promise<CreateClassFromSessionResult> {
+      const name = input.name.trim();
+      if (!name) {
+        throw new Error('יש להזין שם לכיתה.');
+      }
+
+      const existingSession = sessions.get(input.sessionSignature);
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const sessionScans = [...scans.values()]
+        .filter((s) => s.sessionSignature === input.sessionSignature)
+        .sort((a, b) => a.scannedAt - b.scannedAt);
+      const students = extractUniqueStudentsFromScans(sessionScans);
+      if (students.length === 0) {
+        throw new Error('לא נמצאו שמות תלמידים תקינים בסריקות של בוחן זה.');
+      }
+
+      const now = Date.now();
+      const resolvedSchoolYear = normalizeSchoolYear(input.schoolYear);
+      const roster: ClassRoster = {
+        id: generateId(),
+        name,
+        ...(resolvedSchoolYear ? { schoolYear: resolvedSchoolYear } : {}),
+        students: cloneRosterStudents(students),
+        createdAt: now,
+        updatedAt: now,
+      };
+      rosters.set(roster.id, roster);
+
+      const updatedSession: QuizSession = {
+        ...existingSession,
+        classId: roster.id,
+        updatedAt: now,
+      };
+      sessions.set(input.sessionSignature, updatedSession);
+
+      const existingMeta = quizMeta.get(input.sessionSignature);
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature: input.sessionSignature, classId: roster.id },
+        existingMeta,
+        now
+      );
+      quizMeta.set(input.sessionSignature, nextMeta);
+
+      return {
+        roster: { ...roster, students: cloneRosterStudents(roster.students) },
+        session: cloneSession(updatedSession),
+      };
     },
 
     async deleteRoster(id: string): Promise<void> {

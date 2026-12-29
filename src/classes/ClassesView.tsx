@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActionMenu } from '../components/ActionMenu';
+import { CreateClassFromQuizModal } from '../components/CreateClassFromQuizModal';
 import type { ClassRoster, RosterStudent } from '../shared/types';
-import { getGraderStore, type SessionSummary } from '../storage/db';
+import {
+  extractUniqueStudentsFromScans,
+  getGraderStore,
+  type SessionSummary,
+} from '../storage/db';
 import {
   formatStudentLines,
   normalizeStudentName,
@@ -60,6 +65,11 @@ export function ClassesView({
   // Expanded student preview per class card
   const [expandedStudentsId, setExpandedStudentsId] = useState<string | null>(null);
   const [assigningSessionSig, setAssigningSessionSig] = useState<string | null>(null);
+
+  // Create Class from Unassigned Quiz modal state
+  const [createFromQuizSession, setCreateFromQuizSession] = useState<SessionSummary | null>(null);
+  const [createFromQuizStudents, setCreateFromQuizStudents] = useState<RosterStudent[]>([]);
+  const [isLoadingQuizStudents, setIsLoadingQuizStudents] = useState(false);
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
@@ -226,6 +236,32 @@ export function ClassesView({
     }
   }
 
+  async function openCreateClassFromSession(session: SessionSummary) {
+    setErrorMessage(null);
+    setCreateFromQuizSession(session);
+    setCreateFromQuizStudents([]);
+    setIsLoadingQuizStudents(true);
+    try {
+      const scans = await getGraderStore().listScansForSession(session.signature);
+      setCreateFromQuizStudents(extractUniqueStudentsFromScans(scans));
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה בטעינת התלמידים מהבוחן.');
+      setCreateFromQuizSession(null);
+    } finally {
+      setIsLoadingQuizStudents(false);
+    }
+  }
+
+  async function handleClassCreatedFromQuiz(roster: ClassRoster) {
+    setCreateFromQuizSession(null);
+    setCreateFromQuizStudents([]);
+    await loadData();
+    onDataChanged?.();
+    setStatusMessage(
+      `הכיתה "${roster.name}" נוצרה (${roster.students.length} תלמידים) והבוחן שויך אליה.`
+    );
+  }
+
   if (isLoading && rosters.length === 0 && sessions.length === 0) {
     return (
       <div className="mx-auto max-w-5xl px-4 py-10 sm:px-6 lg:px-8">
@@ -238,10 +274,10 @@ export function ClassesView({
   }
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+    <div className="mx-auto w-full max-w-5xl min-w-0 space-y-6 overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8">
       {/* Header & Primary Action */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h2 className="text-xl font-extrabold text-slate-900">כיתות וארכיון מבחנים</h2>
           <p className="mt-0.5 text-sm text-slate-500">
             נהל רשימות תלמידים להדפסה שמית וצפה בכל המבחנים של כל כיתה במקום אחד.
@@ -619,9 +655,9 @@ export function ClassesView({
 
       {/* Unassigned / Legacy Quizzes Archive (always accessible in Grades, optionally assignable here) */}
       {unassignedSessions.length > 0 && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+        <section className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
+            <div className="min-w-0">
               <h3 className="text-sm font-extrabold text-slate-800">
                 מבחנים ללא שיוך לכיתה ({unassignedSessions.length})
               </h3>
@@ -635,14 +671,16 @@ export function ClassesView({
             {unassignedSessions.map((session) => (
               <div
                 key={session.signature}
-                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+                className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
               >
                 <button
                   type="button"
                   onClick={() => onOpenQuizResults(session.signature)}
-                  className="flex flex-1 flex-wrap items-center gap-2 text-right transition hover:text-blue-700"
+                  className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-right transition hover:text-blue-700"
                 >
-                  <span className="text-sm font-bold text-slate-900">{session.title}</span>
+                  <span className="break-words text-sm font-bold text-slate-900">
+                    {session.title}
+                  </span>
                   {session.version && (
                     <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
                       {session.version}
@@ -661,29 +699,54 @@ export function ClassesView({
                   </span>
                 </button>
 
-                {rosters.length > 0 && (
-                  <select
-                    aria-label={`שיוך מבחן ${session.title} לכיתה`}
-                    value=""
-                    disabled={assigningSessionSig === session.signature}
-                    onChange={(e) =>
-                      void handleAssignSessionToClass(session.signature, e.target.value)
-                    }
-                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-blue-600 focus:outline-none"
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openCreateClassFromSession(session)}
+                    className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-800 transition hover:bg-blue-100"
                   >
-                    <option value="">שייך לכיתה...</option>
-                    {rosters.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name}
-                        {r.schoolYear ? ` (${r.schoolYear})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                    צור כיתה מבוחן זה
+                  </button>
+
+                  {rosters.length > 0 && (
+                    <select
+                      aria-label={`שיוך מבחן ${session.title} לכיתה`}
+                      value=""
+                      disabled={assigningSessionSig === session.signature}
+                      onChange={(e) =>
+                        void handleAssignSessionToClass(session.signature, e.target.value)
+                      }
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-blue-600 focus:outline-none"
+                    >
+                      <option value="">שייך לכיתה...</option>
+                      {rosters.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                          {r.schoolYear ? ` (${r.schoolYear})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               </div>
             ))}
           </div>
         </section>
+      )}
+
+      {createFromQuizSession && (
+        <CreateClassFromQuizModal
+          open={true}
+          sessionSignature={createFromQuizSession.signature}
+          quizTitle={createFromQuizSession.title}
+          students={createFromQuizStudents}
+          isLoadingStudents={isLoadingQuizStudents}
+          onClose={() => {
+            setCreateFromQuizSession(null);
+            setCreateFromQuizStudents([]);
+          }}
+          onCreated={(roster) => void handleClassCreatedFromQuiz(roster)}
+        />
       )}
     </div>
   );

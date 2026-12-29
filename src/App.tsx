@@ -67,15 +67,15 @@ export function App() {
   const isHome = activeView === 'home';
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="no-print sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-slate-50 text-slate-900">
+      <header className="no-print sticky top-0 z-20 w-full max-w-full overflow-x-clip border-b border-slate-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
           <button
             type="button"
             onClick={() => setActiveView('home')}
             title={isHome ? undefined : 'חזרה למסך הבית'}
             aria-label={isHome ? 'בודק מבחנים אמריקאיים' : 'חזרה למסך הבית'}
-            className="flex items-center gap-3 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="flex min-w-0 items-center gap-3 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <div
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white"
@@ -94,17 +94,17 @@ export function App() {
                 <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
               </svg>
             </div>
-            <div>
-              <h1 className="text-base font-bold text-slate-900 sm:text-lg">
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-bold text-slate-900 sm:text-lg">
                 בודק מבחנים אמריקאיים
               </h1>
-              <p className="text-xs text-slate-500">
+              <p className="truncate text-xs text-slate-500">
                 100% מקומי בדפדפן • ללא שרת • שאלות א׳–ד׳
               </p>
             </div>
           </button>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             {!isHome && (
               <>
                 <button
@@ -112,7 +112,7 @@ export function App() {
                   onClick={() => setActiveView('home')}
                   aria-label="מסך הבית"
                   title="מסך הבית"
-                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                 >
                   <svg
                     viewBox="0 0 24 24"
@@ -130,7 +130,7 @@ export function App() {
                 </button>
 
                 <nav
-                  className="flex flex-wrap rounded-xl bg-slate-100 p-1"
+                  className="flex min-w-0 max-w-full flex-wrap rounded-xl bg-slate-100 p-1"
                   aria-label="ניווט ראשי"
                 >
                   <button
@@ -191,7 +191,7 @@ export function App() {
               onClick={() => setSettingsOpen(true)}
               aria-label="הגדרות וגיבוי"
               title="הגדרות וגיבוי מקומי"
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -211,7 +211,7 @@ export function App() {
         </div>
       </header>
 
-      <main>
+      <main className="w-full min-w-0 overflow-x-hidden">
         {isHome && (
           <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
             <div className="mb-6 text-center sm:mb-8">
