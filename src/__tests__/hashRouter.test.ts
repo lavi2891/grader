@@ -114,5 +114,10 @@ describe('readAppHistoryState', () => {
       settingsModal: false,
       quizSignature: null,
     });
+    expect(readAppHistoryState({ helpModal: true })).toEqual({
+      settingsModal: false,
+      quizSignature: null,
+      helpModal: true,
+    });
   });
 });
