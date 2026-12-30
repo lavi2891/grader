@@ -119,18 +119,41 @@ describe('AI_GUIDE_TEXT constant integrity', () => {
     expect(AI_GUIDE_TEXT).toContain("טור א' וטור ב'");
     expect(AI_GUIDE_TEXT).toContain('1-א, 2-ג, 3-ב');
 
-    // Exact app navigation & feature labels
+    // Exact app navigation & feature labels across all screens
+    // Generator (בניית מחוון)
     expect(AI_GUIDE_TEXT).toContain('בניית מחוון');
+    expect(AI_GUIDE_TEXT).toContain('דף בודד');
+    expect(AI_GUIDE_TEXT).toContain('רשימת שמות מהירה');
+    expect(AI_GUIDE_TEXT).toContain('הדבקת מפתח טקסטואלי');
+    expect(AI_GUIDE_TEXT).toContain('ניקוד מותאם / בונוס');
+    expect(AI_GUIDE_TEXT).toContain('קישור למסמך הבוחן');
+
+    // Scanner (סריקה)
     expect(AI_GUIDE_TEXT).toContain('סריקה');
     expect(AI_GUIDE_TEXT).toContain('סריקה בודדת');
-    expect(AI_GUIDE_TEXT).toContain('מצב אצווה (רציף)');
+    expect(AI_GUIDE_TEXT).toContain('מצב אצווה / סריקה רציפה');
+    expect(AI_GUIDE_TEXT).toContain('העלאת תמונות מהמכשיר');
     expect(AI_GUIDE_TEXT).toContain('סריקה גמישה');
     expect(AI_GUIDE_TEXT).toContain('צלם עכשיו');
+
+    // Results (ציונים): retroactive adjustments, analytics, quiz actions & exports
     expect(AI_GUIDE_TEXT).toContain('ציונים');
+    expect(AI_GUIDE_TEXT).toContain('התאמת שאלות / ביטול שאלה');
+    expect(AI_GUIDE_TEXT).toContain('ביטול שאלה');
+    expect(AI_GUIDE_TEXT).toContain('ניקוד מלא לכולם');
     expect(AI_GUIDE_TEXT).toContain('ניתוח שאלות ומסיחים');
+    expect(AI_GUIDE_TEXT).toContain('שנה שם בוחן');
+    expect(AI_GUIDE_TEXT).toContain('העבר לארכיון');
+    expect(AI_GUIDE_TEXT).toContain('שחזר מארכיון');
+    expect(AI_GUIDE_TEXT).toContain('צור כיתה מבוחן זה');
+    expect(AI_GUIDE_TEXT).toContain('ייצוא למשו״ב');
+    expect(AI_GUIDE_TEXT).toContain('CSV לאקסל');
+
+    // Classes & Settings/Backup
     expect(AI_GUIDE_TEXT).toContain('כיתות');
     expect(AI_GUIDE_TEXT).toContain('הגדרות וגיבוי');
-    expect(AI_GUIDE_TEXT).toContain('JSON');
+    expect(AI_GUIDE_TEXT).toContain('ייצוא גיבוי (JSON)');
+    expect(AI_GUIDE_TEXT).toContain('ייבוא מקובץ (JSON)');
 
     // Closing prompt to initiate AI conversation
     expect(AI_GUIDE_TEXT).toContain('עכשיו אמור לי שאתה מוכן');
