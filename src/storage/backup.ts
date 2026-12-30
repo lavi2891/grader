@@ -122,6 +122,8 @@ function sanitizeBackupQuizMeta(raw: unknown, fallbackNow: number): QuizLocalMet
   const quizUrl =
     typeof raw.quizUrl === 'string' ? (sanitizeExternalUrl(raw.quizUrl) ?? undefined) : undefined;
   const quizUrls = sanitizeUrlsArray(raw.quizUrls);
+  const archived = raw.archived === true ? true : undefined;
+  const customTitle = sanitizeOptionalString(raw.customTitle, 120);
   const updatedAt = sanitizeEpoch(raw.updatedAt, fallbackNow);
 
   return {
@@ -129,6 +131,8 @@ function sanitizeBackupQuizMeta(raw: unknown, fallbackNow: number): QuizLocalMet
     ...(classId ? { classId } : {}),
     ...(quizUrl ? { quizUrl } : {}),
     ...(quizUrls ? { quizUrls } : {}),
+    ...(archived ? { archived: true } : {}),
+    ...(customTitle ? { customTitle } : {}),
     updatedAt,
   };
 }
@@ -140,8 +144,12 @@ function sanitizeBackupSession(raw: unknown, fallbackNow: number): QuizSession |
   const answerKey = typeof raw.answerKey === 'string' ? raw.answerKey.trim() : '';
   if (!signature || !title || !answerKey) return null;
 
+  const originalTitleRaw = sanitizeOptionalString(raw.originalTitle, 120);
+  const originalTitle =
+    originalTitleRaw && originalTitleRaw !== title ? originalTitleRaw : undefined;
   const version = typeof raw.version === 'string' ? raw.version.trim() : '';
   const classId = sanitizeOptionalString(raw.classId, 128);
+  const archived = raw.archived === true ? true : undefined;
   const answerKeys =
     Array.isArray(raw.answerKeys) &&
     raw.answerKeys.length > 1 &&
@@ -171,8 +179,10 @@ function sanitizeBackupSession(raw: unknown, fallbackNow: number): QuizSession |
   return {
     signature,
     title,
+    ...(originalTitle ? { originalTitle } : {}),
     version,
     ...(classId ? { classId } : {}),
+    ...(archived ? { archived: true } : {}),
     answerKey,
     ...(answerKeys ? { answerKeys } : {}),
     ...(quizUrl ? { quizUrl } : {}),

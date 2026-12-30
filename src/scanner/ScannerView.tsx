@@ -333,14 +333,15 @@ export function ScannerView({
   const refreshActiveSessionSummary = useCallback(async (preferredSignature?: string | null) => {
     try {
       const sessions = await getGraderStore().listSessions();
-      if (sessions.length === 0) {
+      const activeSessions = sessions.filter((s) => !s.archived);
+      if (activeSessions.length === 0) {
         setActiveSessionSummary(null);
         return;
       }
       const target =
         (preferredSignature
-          ? sessions.find((s) => s.signature === preferredSignature)
-          : null) ?? sessions[0]!;
+          ? activeSessions.find((s) => s.signature === preferredSignature)
+          : null) ?? activeSessions[0]!;
       setActiveSessionSummary(target);
     } catch {
       // Non-fatal

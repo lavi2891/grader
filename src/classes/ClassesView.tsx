@@ -617,6 +617,11 @@ export function ClassesView({
                             <span className="text-sm font-bold text-slate-900">
                               {session.title}
                             </span>
+                            {session.archived && (
+                              <span className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-bold text-amber-800">
+                                בארכיון
+                              </span>
+                            )}
                             {session.version && (
                               <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
                                 {session.version}
@@ -681,6 +686,11 @@ export function ClassesView({
                   <span className="break-words text-sm font-bold text-slate-900">
                     {session.title}
                   </span>
+                  {session.archived && (
+                    <span className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-bold text-amber-800">
+                      בארכיון
+                    </span>
+                  )}
                   {session.version && (
                     <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
                       {session.version}

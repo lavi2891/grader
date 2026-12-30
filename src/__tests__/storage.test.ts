@@ -841,4 +841,190 @@ describe('GraderStore (rosters, sessions, scans, duplicate guard)', () => {
     ).rejects.toThrow();
     expect(await store.listRosters()).toHaveLength(1);
   });
+
+  it('supports non-destructive quiz archiving, active/archived filtering, auto-unarchive on new scan, and JSON backup round-trip', async () => {
+    const store = createMemoryStore();
+    const cls = await store.saveRoster({
+      name: 'ח׳1 — היסטוריה',
+      students: [
+        { name: 'נועה ישראלי', studentId: '034567891' },
+        { name: 'יוסי כהן', studentId: '098765432' },
+      ],
+    });
+
+    const payloadA = { t: 'בוחן היסטוריה א׳', v: 'טור א', k: '0123' };
+    const payloadB = { t: 'בוחן היסטוריה ב׳', v: 'טור א', k: '3210' };
+    const sigA = computeQuizSignature(payloadA);
+    const sigB = computeQuizSignature(payloadB);
+
+    await store.saveQuizLocalMetadata({
+      signature: sigA,
+      classId: cls.id,
+      quizUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view',
+    });
+
+    await store.saveScan({
+      payload: { ...payloadA, s: 'נועה ישראלי', id: '034567891' },
+      studentName: 'נועה ישראלי',
+      studentId: '034567891',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    await store.saveScan({
+      payload: { ...payloadB, s: 'יוסי כהן', id: '098765432' },
+      studentName: 'יוסי כהן',
+      studentId: '098765432',
+      fromQrStudent: true,
+      answers: [3, 2, 1, 0],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+
+    // Existing quizzes default to active (archived undefined / falsy)
+    const initialSessions = await store.listSessions();
+    expect(initialSessions).toHaveLength(2);
+    expect(initialSessions.every((s) => !s.archived)).toBe(true);
+
+    // Nonexistent signature throws
+    await expect(store.setSessionArchived('missing-sig', true)).rejects.toThrow();
+
+    // Archive quiz A without deleting scans or metadata
+    const archivedA = await store.setSessionArchived(sigA, true);
+    expect(archivedA.archived).toBe(true);
+    expect(archivedA.classId).toBe(cls.id);
+    expect(archivedA.quizUrl).toBe('https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view');
+
+    const metaArchivedA = await store.getQuizLocalMetadata(sigA);
+    expect(metaArchivedA?.archived).toBe(true);
+    expect(metaArchivedA?.classId).toBe(cls.id);
+    expect(metaArchivedA?.quizUrl).toBe(
+      'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view'
+    );
+
+    // Active vs. archived filtering leaves B active and A archived with all scans preserved
+    const afterArchive = await store.listSessions();
+    const activeOnly = afterArchive.filter((s) => !s.archived);
+    const archivedOnly = afterArchive.filter((s) => Boolean(s.archived));
+    expect(activeOnly.map((s) => s.signature)).toEqual([sigB]);
+    expect(archivedOnly.map((s) => s.signature)).toEqual([sigA]);
+    expect(await store.listScansForSession(sigA)).toHaveLength(1);
+
+    // JSON backup/restore preserves archived flag on both QuizSession and QuizLocalMetadata
+    const backup = await store.exportBackup();
+    const restoredStore = createMemoryStore();
+    await restoredStore.importBackup(JSON.stringify(backup), 'replace');
+    const restoredSessions = await restoredStore.listSessions();
+    expect(restoredSessions.find((s) => s.signature === sigA)?.archived).toBe(true);
+    expect(restoredSessions.find((s) => s.signature === sigB)?.archived).toBeUndefined();
+    expect((await restoredStore.getQuizLocalMetadata(sigA))?.archived).toBe(true);
+
+    // Saving a new scan for an archived quiz automatically unarchives both session & local metadata
+    const newScanOnArchived = await restoredStore.saveScan({
+      payload: { ...payloadA, s: 'יוסי כהן', id: '098765432' },
+      studentName: 'יוסי כהן',
+      studentId: '098765432',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 0],
+      statuses: ['correct', 'correct', 'correct', 'wrong'],
+      correctCount: 3,
+      totalCount: 4,
+      scorePercent: 75,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(newScanOnArchived.session.archived).toBeUndefined();
+    expect(newScanOnArchived.session.classId).toBe(cls.id);
+    expect((await restoredStore.getQuizLocalMetadata(sigA))?.archived).toBeUndefined();
+    expect(await restoredStore.listScansForSession(sigA)).toHaveLength(2);
+
+    // Explicit manual unarchive via setSessionArchived(sig, false)
+    await store.setSessionArchived(sigA, false);
+    expect((await store.getSession(sigA))?.archived).toBeUndefined();
+    expect((await store.getQuizLocalMetadata(sigA))?.archived).toBeUndefined();
+  });
+
+  it('renames a scanned quiz without changing quizSignature, merges subsequent scans, falls back when cleared, and persists across backup/restore', async () => {
+    const store = createMemoryStore();
+    const qrPayload = { t: 'בוחן במתמטיקה', v: 'טור א', k: '0123' };
+    const expectedSig = computeQuizSignature(qrPayload);
+
+    const firstScan = await store.saveScan({
+      payload: { ...qrPayload, s: 'נועה ישראלי', id: '034567891' },
+      studentName: 'נועה ישראלי',
+      studentId: '034567891',
+      fromQrStudent: true,
+      answers: [0, 1, 2, 3],
+      statuses: ['correct', 'correct', 'correct', 'correct'],
+      correctCount: 4,
+      totalCount: 4,
+      scorePercent: 100,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(firstScan.session.signature).toBe(expectedSig);
+    expect(firstScan.session.title).toBe('בוחן במתמטיקה');
+
+    // Nonexistent signature throws
+    await expect(store.renameSession('missing-sig', 'שם חדש')).rejects.toThrow();
+
+    // Rename quiz — displayed title updates, originalTitle preserved, signature stays identical
+    const renamed = await store.renameSession(expectedSig, '  בוחן שברים — כיתה ח׳2  ');
+    expect(renamed.signature).toBe(expectedSig);
+    expect(renamed.title).toBe('בוחן שברים — כיתה ח׳2');
+    expect(renamed.originalTitle).toBe('בוחן במתמטיקה');
+
+    const metaAfterRename = await store.getQuizLocalMetadata(expectedSig);
+    expect(metaAfterRename?.customTitle).toBe('בוחן שברים — כיתה ח׳2');
+
+    // Subsequent scan from the exact same printed QR merges into the SAME session and keeps custom title
+    const secondScan = await store.saveScan({
+      payload: { ...qrPayload, s: 'יוסי כהן', id: '098765432' },
+      studentName: 'יוסי כהן',
+      studentId: '098765432',
+      fromQrStudent: true,
+      answers: [0, 1, 0, 0],
+      statuses: ['correct', 'correct', 'wrong', 'wrong'],
+      correctCount: 2,
+      totalCount: 4,
+      scorePercent: 50,
+      flaggedCount: 0,
+      overrideCount: 0,
+    });
+    expect(secondScan.session.signature).toBe(expectedSig);
+    expect(secondScan.session.title).toBe('בוחן שברים — כיתה ח׳2');
+    expect(secondScan.session.originalTitle).toBe('בוחן במתמטיקה');
+    expect(await store.listSessions()).toHaveLength(1);
+    expect(await store.listScansForSession(expectedSig)).toHaveLength(2);
+
+    // Backup & restore round-trip preserves renamed title, originalTitle, customTitle, and signature
+    const backupJson = JSON.stringify(await store.exportBackup());
+    const targetStore = createMemoryStore();
+    await targetStore.importBackup(backupJson, 'replace');
+
+    const restoredSession = await targetStore.getSession(expectedSig);
+    expect(restoredSession?.signature).toBe(expectedSig);
+    expect(restoredSession?.title).toBe('בוחן שברים — כיתה ח׳2');
+    expect(restoredSession?.originalTitle).toBe('בוחן במתמטיקה');
+    expect((await targetStore.getQuizLocalMetadata(expectedSig))?.customTitle).toBe(
+      'בוחן שברים — כיתה ח׳2'
+    );
+
+    // Clearing custom title falls back cleanly to original QR title
+    const cleared = await targetStore.renameSession(expectedSig, '   ');
+    expect(cleared.signature).toBe(expectedSig);
+    expect(cleared.title).toBe('בוחן במתמטיקה');
+    expect(cleared.originalTitle).toBeUndefined();
+    expect((await targetStore.getQuizLocalMetadata(expectedSig))?.customTitle).toBeUndefined();
+  });
 });
