@@ -72,6 +72,10 @@ export interface SaveQuizLocalMetadataInput {
   classId?: string | null;
   quizUrl?: string;
   quizUrls?: string[];
+  /** Optional archive flag; pass undefined to preserve existing */
+  archived?: boolean;
+  /** Optional custom title override; pass null or '' to clear, undefined to preserve existing */
+  customTitle?: string | null;
 }
 
 export interface SaveScanInput {
@@ -130,6 +134,8 @@ export interface GraderStore {
     adjustments: SessionQuestionAdjustments | undefined
   ): Promise<{ session: QuizSession; records: StoredScanRecord[] }>;
   updateSessionClass(signature: string, classId: string | null): Promise<QuizSession>;
+  setSessionArchived(quizSignature: string, archived: boolean): Promise<QuizSession>;
+  renameSession(quizSignature: string, newTitle: string): Promise<QuizSession>;
   deleteScanRecord(id: string): Promise<void>;
   deleteSession(signature: string): Promise<void>;
 
@@ -307,6 +313,53 @@ function cloneRecord(record: StoredScanRecord): StoredScanRecord {
   };
 }
 
+export const MAX_CUSTOM_QUIZ_TITLE_LENGTH = 120;
+
+function normalizeCustomTitle(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw
+    .trim()
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_CUSTOM_QUIZ_TITLE_LENGTH)
+    .trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractOriginalTitleFromSignature(signature: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(signature);
+    if (Array.isArray(parsed) && typeof parsed[0] === 'string') {
+      const trimmed = parsed[0].trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  } catch {
+    // Non-JSON signature fallback
+  }
+  return undefined;
+}
+
+function applyCustomTitleToSession(
+  existingSession: QuizSession,
+  rawCustomTitle: string | undefined
+): { session: QuizSession; storedCustomTitle: string | undefined } {
+  const originalTitle =
+    existingSession.originalTitle ??
+    extractOriginalTitleFromSignature(existingSession.signature) ??
+    existingSession.title;
+  const cleanCustom = normalizeCustomTitle(rawCustomTitle);
+  const effectiveCustom = cleanCustom && cleanCustom !== originalTitle ? cleanCustom : undefined;
+  const nextSession: QuizSession = {
+    ...existingSession,
+    title: effectiveCustom ?? originalTitle,
+  };
+  if (effectiveCustom) {
+    nextSession.originalTitle = originalTitle;
+  } else {
+    delete nextSession.originalTitle;
+  }
+  return { session: nextSession, storedCustomTitle: effectiveCustom };
+}
+
 function buildSessionFromPayload(
   signature: string,
   payload: QrPayload,
@@ -326,6 +379,17 @@ function buildSessionFromPayload(
   const questionAdjustments = existingSession?.questionAdjustments;
   const resolvedClassId = existingSession?.classId ?? localMeta?.classId;
 
+  // Preserve custom display title override if set (while keeping quizSignature anchored to QR payload).
+  // Automatically unarchive whenever a new scan is saved for this quiz (archived is intentionally omitted).
+  const qrTitle = payload.t.trim();
+  const customTitle =
+    normalizeCustomTitle(localMeta?.customTitle) ??
+    (existingSession?.originalTitle && existingSession.title !== existingSession.originalTitle
+      ? normalizeCustomTitle(existingSession.title)
+      : undefined);
+  const resolvedTitle = customTitle && customTitle !== qrTitle ? customTitle : qrTitle;
+  const resolvedOriginalTitle = customTitle && customTitle !== qrTitle ? qrTitle : undefined;
+
   if (isMultiVersionPayload(payload)) {
     const answerKeys = payload.ks!.map((k) => k.trim());
     const payloadUrls = sanitizeQuizUrlsArray(payload.us?.slice(0, answerKeys.length));
@@ -334,7 +398,8 @@ function buildSessionFromPayload(
 
     return {
       signature,
-      title: payload.t.trim(),
+      title: resolvedTitle,
+      ...(resolvedOriginalTitle ? { originalTitle: resolvedOriginalTitle } : {}),
       version: getMultiVersionSummaryLabel(answerKeys.length),
       ...(resolvedClassId ? { classId: resolvedClassId } : {}),
       answerKey: answerKeys[0]!,
@@ -356,7 +421,8 @@ function buildSessionFromPayload(
 
   return {
     signature,
-    title: payload.t.trim(),
+    title: resolvedTitle,
+    ...(resolvedOriginalTitle ? { originalTitle: resolvedOriginalTitle } : {}),
     version: (payload.v ?? '').trim(),
     ...(resolvedClassId ? { classId: resolvedClassId } : {}),
     answerKey: (payload.k ?? '').trim(),
@@ -534,12 +600,28 @@ function buildSanitizedQuizLocalMetadata(
       : input.classId === null
         ? undefined
         : input.classId.trim() || undefined;
+  const resolvedArchived =
+    input.archived === undefined
+      ? existingMeta?.archived === true
+        ? true
+        : undefined
+      : input.archived
+        ? true
+        : undefined;
+  const resolvedCustomTitle =
+    input.customTitle === undefined
+      ? existingMeta?.customTitle
+      : input.customTitle === null
+        ? undefined
+        : normalizeCustomTitle(input.customTitle);
 
   return {
     signature: input.signature,
     ...(resolvedClassId ? { classId: resolvedClassId } : {}),
     ...(safeUrl ? { quizUrl: safeUrl } : {}),
     ...(safeUrls ? { quizUrls: safeUrls } : {}),
+    ...(resolvedArchived ? { archived: true } : {}),
+    ...(resolvedCustomTitle ? { customTitle: resolvedCustomTitle } : {}),
     updatedAt: now,
   };
 }
@@ -820,7 +902,7 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
       metaStore.put(meta);
 
       if (existingSession) {
-        const nextSession: QuizSession = { ...existingSession, updatedAt: now };
+        let nextSession: QuizSession = { ...existingSession, updatedAt: now };
         if (meta.quizUrl) {
           nextSession.quizUrl = meta.quizUrl;
         }
@@ -833,6 +915,16 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
           } else {
             delete nextSession.classId;
           }
+        }
+        if (input.archived !== undefined) {
+          if (meta.archived) {
+            nextSession.archived = true;
+          } else {
+            delete nextSession.archived;
+          }
+        }
+        if (input.customTitle !== undefined) {
+          nextSession = applyCustomTitleToSession(nextSession, meta.customTitle).session;
         }
         sessionStore.put(nextSession);
       }
@@ -923,6 +1015,15 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
         now
       );
       sessionStore.put(session);
+
+      if (localMeta?.archived) {
+        const unarchivedMeta = buildSanitizedQuizLocalMetadata(
+          { signature, archived: false },
+          localMeta,
+          now
+        );
+        metaStore.put(unarchivedMeta);
+      }
 
       const existingRecord = input.replaceRecordId
         ? ((await idbRequest(scanStore.get(input.replaceRecordId))) as StoredScanRecord | undefined)
@@ -1039,6 +1140,76 @@ export function createIndexedDbStore(dbName = DEFAULT_DB_NAME): GraderStore {
         | undefined;
       const nextMeta = buildSanitizedQuizLocalMetadata(
         { signature, classId: cleanClassId ?? null },
+        existingMeta,
+        now
+      );
+      metaStore.put(nextMeta);
+
+      await idbTransactionDone(tx);
+      return cloneSession(updatedSession);
+    },
+
+    async setSessionArchived(quizSignature: string, archived: boolean): Promise<QuizSession> {
+      const db = await getDb();
+      const tx = db.transaction([STORE_SESSIONS, STORE_QUIZ_META], 'readwrite');
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const metaStore = tx.objectStore(STORE_QUIZ_META);
+
+      const existingSession = (await idbRequest(sessionStore.get(quizSignature))) as
+        | QuizSession
+        | undefined;
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const updatedSession: QuizSession = { ...existingSession };
+      if (archived) {
+        updatedSession.archived = true;
+      } else {
+        delete updatedSession.archived;
+      }
+      sessionStore.put(updatedSession);
+
+      const existingMeta = (await idbRequest(metaStore.get(quizSignature))) as
+        | QuizLocalMetadata
+        | undefined;
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature: quizSignature, archived },
+        existingMeta,
+        now
+      );
+      metaStore.put(nextMeta);
+
+      await idbTransactionDone(tx);
+      return cloneSession(updatedSession);
+    },
+
+    async renameSession(quizSignature: string, newTitle: string): Promise<QuizSession> {
+      const db = await getDb();
+      const tx = db.transaction([STORE_SESSIONS, STORE_QUIZ_META], 'readwrite');
+      const sessionStore = tx.objectStore(STORE_SESSIONS);
+      const metaStore = tx.objectStore(STORE_QUIZ_META);
+
+      const existingSession = (await idbRequest(sessionStore.get(quizSignature))) as
+        | QuizSession
+        | undefined;
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const { session: updatedSession, storedCustomTitle } = applyCustomTitleToSession(
+        existingSession,
+        newTitle
+      );
+      sessionStore.put(updatedSession);
+
+      const existingMeta = (await idbRequest(metaStore.get(quizSignature))) as
+        | QuizLocalMetadata
+        | undefined;
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature: quizSignature, customTitle: storedCustomTitle ?? null },
         existingMeta,
         now
       );
@@ -1296,7 +1467,7 @@ export function createMemoryStore(): GraderStore {
 
       const existingSession = sessions.get(input.signature);
       if (existingSession) {
-        const nextSession: QuizSession = { ...existingSession, updatedAt: now };
+        let nextSession: QuizSession = { ...existingSession, updatedAt: now };
         if (meta.quizUrl) {
           nextSession.quizUrl = meta.quizUrl;
         }
@@ -1309,6 +1480,16 @@ export function createMemoryStore(): GraderStore {
           } else {
             delete nextSession.classId;
           }
+        }
+        if (input.archived !== undefined) {
+          if (meta.archived) {
+            nextSession.archived = true;
+          } else {
+            delete nextSession.archived;
+          }
+        }
+        if (input.customTitle !== undefined) {
+          nextSession = applyCustomTitleToSession(nextSession, meta.customTitle).session;
         }
         sessions.set(input.signature, nextSession);
       }
@@ -1374,6 +1555,15 @@ export function createMemoryStore(): GraderStore {
         now
       );
       sessions.set(signature, session);
+
+      if (localMeta?.archived) {
+        const unarchivedMeta = buildSanitizedQuizLocalMetadata(
+          { signature, archived: false },
+          localMeta,
+          now
+        );
+        quizMeta.set(signature, unarchivedMeta);
+      }
 
       const existingRecord = input.replaceRecordId ? scans.get(input.replaceRecordId) : undefined;
       const record = buildStoredRecord(input, signature, displayName, existingRecord, now);
@@ -1467,6 +1657,56 @@ export function createMemoryStore(): GraderStore {
         now
       );
       quizMeta.set(signature, nextMeta);
+
+      return cloneSession(updatedSession);
+    },
+
+    async setSessionArchived(quizSignature: string, archived: boolean): Promise<QuizSession> {
+      const existingSession = sessions.get(quizSignature);
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const updatedSession: QuizSession = { ...existingSession };
+      if (archived) {
+        updatedSession.archived = true;
+      } else {
+        delete updatedSession.archived;
+      }
+      sessions.set(quizSignature, updatedSession);
+
+      const existingMeta = quizMeta.get(quizSignature);
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature: quizSignature, archived },
+        existingMeta,
+        now
+      );
+      quizMeta.set(quizSignature, nextMeta);
+
+      return cloneSession(updatedSession);
+    },
+
+    async renameSession(quizSignature: string, newTitle: string): Promise<QuizSession> {
+      const existingSession = sessions.get(quizSignature);
+      if (!existingSession) {
+        throw new Error('המבחן לא נמצא.');
+      }
+
+      const now = Date.now();
+      const { session: updatedSession, storedCustomTitle } = applyCustomTitleToSession(
+        existingSession,
+        newTitle
+      );
+      sessions.set(quizSignature, updatedSession);
+
+      const existingMeta = quizMeta.get(quizSignature);
+      const nextMeta = buildSanitizedQuizLocalMetadata(
+        { signature: quizSignature, customTitle: storedCustomTitle ?? null },
+        existingMeta,
+        now
+      );
+      quizMeta.set(quizSignature, nextMeta);
 
       return cloneSession(updatedSession);
     },

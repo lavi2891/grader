@@ -100,6 +100,10 @@ export interface QuizLocalMetadata {
   classId?: string;
   quizUrl?: string;
   quizUrls?: string[];
+  /** Non-destructive archive flag (defaults to false/undefined) */
+  archived?: boolean;
+  /** Optional local display title override (never changes quizSignature) */
+  customTitle?: string;
   updatedAt: number;
 }
 
@@ -107,9 +111,13 @@ export interface QuizSession {
   /** Deterministic canonical key derived from (title, version, answerKey) or (title, answerKeys) plus optional QR weights/bonus */
   signature: string;
   title: string;
+  /** Original QR title preserved when a local customTitle override is active */
+  originalTitle?: string;
   version: string;
   /** Optional linked ClassRoster ID for the Class Quiz Archive */
   classId?: string;
+  /** Non-destructive archive flag (defaults to false/undefined) */
+  archived?: boolean;
   /** Compact '0'-'3' answer key digits (for multi-version, equals answerKeys[0] for question count) */
   answerKey: string;
   /** Multi-version answer keys (present only for 2..4 version sessions, indexed 0..3 for א..ד) */

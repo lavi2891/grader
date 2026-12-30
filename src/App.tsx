@@ -24,12 +24,15 @@ export function App() {
     try {
       const store = getGraderStore();
       const [sessions, rosters] = await Promise.all([store.listSessions(), store.listRosters()]);
-      const total = sessions.reduce((sum, s) => sum + s.scanCount, 0);
+      const activeSessions = sessions.filter((s) => !s.archived);
+      const total = activeSessions.reduce((sum, s) => sum + s.scanCount, 0);
       setTotalSavedScans(total);
       setSavedClassesCount(rosters.length);
       if (sessions.length > 0) {
         setActiveSessionSignature((prev) =>
-          prev && sessions.some((s) => s.signature === prev) ? prev : sessions[0]!.signature
+          prev && sessions.some((s) => s.signature === prev)
+            ? prev
+            : (activeSessions[0]?.signature ?? null)
         );
       } else {
         setActiveSessionSignature(null);

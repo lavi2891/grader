@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionMenu, type ActionMenuItem } from '../components/ActionMenu';
 import { CreateClassFromQuizModal } from '../components/CreateClassFromQuizModal';
 import { optionIndexToHebrew } from '../shared/answerKey';
@@ -28,6 +28,7 @@ import {
   type StoredScanRecord,
 } from '../shared/types';
 import {
+  MAX_CUSTOM_QUIZ_TITLE_LENGTH,
   extractUniqueStudentsFromScans,
   getGraderStore,
   type SessionSummary,
@@ -89,6 +90,11 @@ export function ClassResultsView({
   const [records, setRecords] = useState<StoredScanRecord[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+
+  const [showArchived, setShowArchived] = useState(false);
+  const showArchivedRef = useRef(false);
+  const [isUpdatingArchive, setIsUpdatingArchive] = useState(false);
 
   const [sortMode, setSortMode] = useState<GradesSortMode>('name_asc');
   const [showWeakOnly, setShowWeakOnly] = useState(false);
@@ -104,6 +110,11 @@ export function ClassResultsView({
   const [createClassOpen, setCreateClassOpen] = useState(false);
   const [isUpdatingClassLink, setIsUpdatingClassLink] = useState(false);
 
+  // Rename quiz inline bar state
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [isRenaming, setIsRenaming] = useState(false);
+
   const [adjustmentVersionTab, setAdjustmentVersionTab] = useState<OptionIndex>(0);
   const [isUpdatingAdjustments, setIsUpdatingAdjustments] = useState(false);
   const [weightInputDrafts, setWeightInputDrafts] = useState<Record<string, string>>({});
@@ -117,7 +128,10 @@ export function ClassResultsView({
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const loadSessionsAndRecords = useCallback(
-    async (preferredSig: string | null) => {
+    async (
+      preferredSig: string | null,
+      options?: { includeArchived?: boolean; revealIfArchived?: boolean }
+    ) => {
       setIsLoading(true);
       setErrorMessage(null);
       try {
@@ -137,9 +151,36 @@ export function ClassResultsView({
           return;
         }
 
+        const activeOnly = allSessions.filter((s) => !s.archived);
+        const hasArchived = allSessions.some((s) => Boolean(s.archived));
+        let includeArchived = options?.includeArchived ?? showArchivedRef.current;
+
+        // If an archived quiz was explicitly requested (e.g. opened from Classes archive), reveal it automatically
+        const preferredMatch = preferredSig
+          ? allSessions.find((s) => s.signature === preferredSig)
+          : undefined;
+        if (preferredMatch?.archived && options?.revealIfArchived) {
+          includeArchived = true;
+          showArchivedRef.current = true;
+          setShowArchived(true);
+        } else if (!hasArchived && includeArchived) {
+          includeArchived = false;
+          showArchivedRef.current = false;
+          setShowArchived(false);
+        }
+
+        const visibleList = includeArchived ? allSessions : activeOnly;
+        if (visibleList.length === 0) {
+          setRecords([]);
+          if (preferredSig !== null) {
+            onSelectSession(null);
+          }
+          return;
+        }
+
         const active =
-          (preferredSig ? allSessions.find((s) => s.signature === preferredSig) : null) ??
-          allSessions[0]!;
+          (preferredSig ? visibleList.find((s) => s.signature === preferredSig) : null) ??
+          visibleList[0]!;
 
         if (active.signature !== preferredSig) {
           onSelectSession(active.signature);
@@ -157,7 +198,10 @@ export function ClassResultsView({
   );
 
   useEffect(() => {
-    void loadSessionsAndRecords(selectedSessionSignature);
+    void loadSessionsAndRecords(selectedSessionSignature, {
+      includeArchived: showArchivedRef.current,
+      revealIfArchived: true,
+    });
   }, [selectedSessionSignature, dataVersion, loadSessionsAndRecords]);
 
   // Reset per-session filters & secondary drawers whenever active session changes
@@ -167,15 +211,26 @@ export function ClassResultsView({
     setAnalyticsOpen(false);
     setClassAssignOpen(false);
     setCreateClassOpen(false);
+    setRenameOpen(false);
     setConfirmDeleteSession(false);
     setConfirmDeleteRowId(null);
     setAdjustmentVersionTab(0);
     setWeightInputDrafts({});
   }, [selectedSessionSignature]);
 
+  const activeSessions = useMemo(() => sessions.filter((s) => !s.archived), [sessions]);
+  const archivedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archived)), [sessions]);
+  const visibleSessions = useMemo(
+    () => (showArchived ? sessions : activeSessions),
+    [showArchived, sessions, activeSessions]
+  );
+
   const activeSession = useMemo(
-    () => sessions.find((s) => s.signature === selectedSessionSignature) ?? sessions[0] ?? null,
-    [sessions, selectedSessionSignature]
+    () =>
+      visibleSessions.find((s) => s.signature === selectedSessionSignature) ??
+      visibleSessions[0] ??
+      null,
+    [visibleSessions, selectedSessionSignature]
   );
 
   const rosterById = useMemo(() => {
@@ -523,13 +578,128 @@ export function ClassResultsView({
         activeSession.signature,
         nextClassId.trim() ? nextClassId.trim() : null
       );
-      await loadSessionsAndRecords(activeSession.signature);
+      await loadSessionsAndRecords(activeSession.signature, {
+        includeArchived: showArchivedRef.current,
+        revealIfArchived: false,
+      });
       onSessionsChanged?.();
       setClassAssignOpen(false);
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'שגיאה בעדכון שיוך הכיתה.');
     } finally {
       setIsUpdatingClassLink(false);
+    }
+  }
+
+  function handleToggleShowArchived() {
+    const nextShow = !showArchived;
+    showArchivedRef.current = nextShow;
+    setShowArchived(nextShow);
+    setConfirmDeleteSession(false);
+    setRenameOpen(false);
+    cancelEditingRow();
+
+    if (nextShow) {
+      const targetSig = selectedSessionSignature ?? sessions[0]?.signature ?? null;
+      if (targetSig !== selectedSessionSignature) {
+        onSelectSession(targetSig);
+      } else {
+        void loadSessionsAndRecords(targetSig, {
+          includeArchived: true,
+          revealIfArchived: false,
+        });
+      }
+    } else {
+      const currentIsArchived = Boolean(activeSession?.archived);
+      const nextSig = currentIsArchived
+        ? (activeSessions[0]?.signature ?? null)
+        : selectedSessionSignature;
+      if (nextSig !== selectedSessionSignature) {
+        onSelectSession(nextSig);
+      } else {
+        void loadSessionsAndRecords(nextSig, {
+          includeArchived: false,
+          revealIfArchived: false,
+        });
+      }
+    }
+  }
+
+  async function handleSetSessionArchived(archived: boolean) {
+    if (!activeSession) return;
+    setIsUpdatingArchive(true);
+    setErrorMessage(null);
+    setStatusFeedback(null);
+    try {
+      const titleForFeedback = activeSession.title;
+      const sig = activeSession.signature;
+      await getGraderStore().setSessionArchived(sig, archived);
+      setConfirmDeleteSession(false);
+      setRenameOpen(false);
+      cancelEditingRow();
+
+      let nextSig: string | null = sig;
+      let nextIncludeArchived = showArchivedRef.current;
+
+      if (archived && !showArchivedRef.current) {
+        const remainingActive = sessions.filter((s) => s.signature !== sig && !s.archived);
+        nextSig = remainingActive[0]?.signature ?? null;
+      } else if (!archived) {
+        const remainingArchived = sessions.filter(
+          (s) => s.signature !== sig && Boolean(s.archived)
+        );
+        if (remainingArchived.length === 0) {
+          nextIncludeArchived = false;
+          showArchivedRef.current = false;
+          setShowArchived(false);
+        }
+      }
+
+      if (nextSig !== selectedSessionSignature) {
+        onSelectSession(nextSig);
+      }
+      await loadSessionsAndRecords(nextSig, {
+        includeArchived: nextIncludeArchived,
+        revealIfArchived: false,
+      });
+      onSessionsChanged?.();
+      setStatusFeedback(
+        archived
+          ? `הבוחן "${titleForFeedback}" הועבר לארכיון — הציונים נשמרו וניתן לשחזר בכל עת.`
+          : `הבוחן "${titleForFeedback}" שוחזר לרשימת הבחנים הפעילים.`
+      );
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה בעדכון מצב הארכיון.');
+    } finally {
+      setIsUpdatingArchive(false);
+    }
+  }
+
+  async function handleSaveRename(event?: React.FormEvent, overrideTitle?: string) {
+    event?.preventDefault();
+    if (!activeSession) return;
+    setIsRenaming(true);
+    setErrorMessage(null);
+    setStatusFeedback(null);
+    try {
+      const rawNext = overrideTitle !== undefined ? overrideTitle : renameDraft;
+      const updated = await getGraderStore().renameSession(activeSession.signature, rawNext);
+      setRenameOpen(false);
+      await loadSessionsAndRecords(activeSession.signature, {
+        includeArchived: showArchivedRef.current,
+        revealIfArchived: false,
+      });
+      onSessionsChanged?.();
+      const restoredOriginal = !rawNext.trim() || (!updated.originalTitle && overrideTitle === '');
+      setStatusFeedback(
+        restoredOriginal
+          ? `שם הבוחן שוחזר לשם המקורי: "${updated.title}".`
+          : `שם הבוחן עודכן ל-"${updated.title}".`
+      );
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'שגיאה בשינוי שם הבוחן.');
+    } finally {
+      setIsRenaming(false);
     }
   }
 
@@ -573,6 +743,57 @@ export function ClassResultsView({
   }
 
   if (!activeSession) {
+    if (archivedSessions.length > 0) {
+      return (
+        <div className="mx-auto max-w-3xl space-y-4 px-4 py-10 sm:px-6">
+          {statusFeedback && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-800"
+            >
+              <span>✓ {statusFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setStatusFeedback(null)}
+                className="rounded-md px-1.5 py-0.5 text-emerald-700 hover:bg-emerald-100"
+                aria-label="סגור הודעה"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-2xl">
+              📦
+            </div>
+            <h2 className="text-xl font-extrabold text-slate-900">אין כרגע בחנים פעילים</h2>
+            <p className="mx-auto max-w-md text-sm text-slate-500">
+              {archivedSessions.length === 1
+                ? 'בוחן שמור אחד נמצא בארכיון. כל הציונים נשמרו וניתן להציג אותם כאן בכל עת או מתוך לשונית ״כיתות״.'
+                : `${archivedSessions.length} בחנים שמורים נמצאים בארכיון. כל הציונים נשמרו וניתן להציג אותם כאן בכל עת או מתוך לשונית ״כיתות״.`}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={handleToggleShowArchived}
+                className="rounded-xl border border-amber-300 bg-amber-50 px-5 py-3 text-sm font-extrabold text-amber-900 shadow-2xs transition hover:bg-amber-100"
+              >
+                הצג ארכיון ({archivedSessions.length})
+              </button>
+              <button
+                type="button"
+                onClick={onGoToScanner}
+                className="rounded-xl bg-blue-700 px-5 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-blue-800"
+              >
+                עבור לסריקת מבחנים
+              </button>
+            </div>
+          </section>
+        </div>
+      );
+    }
+
     return (
       <div className="mx-auto max-w-3xl px-4 py-10 sm:px-6">
         <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
@@ -600,6 +821,16 @@ export function ClassResultsView({
 
   // Secondary quiz-level actions consolidated behind the quiz header ⋮ menu
   const quizMenuItems: ActionMenuItem[] = [
+    {
+      id: 'rename-quiz',
+      label: 'שנה שם בוחן',
+      onSelect: () => {
+        setRenameDraft(activeSession.title);
+        setRenameOpen(true);
+        setConfirmDeleteSession(false);
+        setClassAssignOpen(false);
+      },
+    },
     {
       id: 'adjustments',
       label: adjustmentsOpen ? 'הסתר התאמת שאלות / ביטול שאלה' : 'התאמת שאלות / ביטול שאלה',
@@ -650,11 +881,20 @@ export function ClassResultsView({
       })
     ),
     {
+      id: 'toggle-archive-quiz',
+      label: activeSession.archived ? 'שחזר מארכיון' : 'העבר לארכיון',
+      dividerBefore: true,
+      disabled: isUpdatingArchive,
+      onSelect: () => void handleSetSessionArchived(!activeSession.archived),
+    },
+    {
       id: 'delete-quiz',
       label: 'מחיקת מבחן',
       danger: true,
-      dividerBefore: true,
-      onSelect: () => setConfirmDeleteSession(true),
+      onSelect: () => {
+        setRenameOpen(false);
+        setConfirmDeleteSession(true);
+      },
     },
   ];
 
@@ -668,6 +908,11 @@ export function ClassResultsView({
               <h2 className="break-words text-xl font-extrabold text-slate-900">
                 {activeSession.title}
               </h2>
+              {activeSession.archived && (
+                <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-bold text-amber-800">
+                  בארכיון
+                </span>
+              )}
               {linkedClass && (
                 <span className="rounded-lg bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
                   {linkedClass.name}
@@ -697,23 +942,42 @@ export function ClassResultsView({
             </p>
           </div>
 
-          <div className="flex min-w-0 max-w-full items-center gap-2">
-            {sessions.length > 1 && (
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            {archivedSessions.length > 0 && (
+              <button
+                type="button"
+                aria-pressed={showArchived}
+                onClick={handleToggleShowArchived}
+                className={`shrink-0 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                  showArchived
+                    ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                {showArchived
+                  ? `מציג ארכיון (${archivedSessions.length})`
+                  : `הצג ארכיון (${archivedSessions.length})`}
+              </button>
+            )}
+
+            {visibleSessions.length > 1 && (
               <select
                 id="session-selector"
                 aria-label="בחר מבחן"
                 value={activeSession.signature}
                 onChange={(e) => {
                   setConfirmDeleteSession(false);
+                  setRenameOpen(false);
                   cancelEditingRow();
                   onSelectSession(e.target.value);
                 }}
                 className="min-w-0 max-w-[210px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none sm:max-w-xs sm:text-sm"
               >
-                {sessions.map((s) => {
+                {visibleSessions.map((s) => {
                   const cls = s.classId ? rosterById.get(s.classId) : undefined;
                   return (
                     <option key={s.signature} value={s.signature}>
+                      {s.archived ? '[בארכיון] ' : ''}
                       {cls ? `[${cls.name}] ` : ''}
                       {s.title}
                       {s.version ? ` (${s.version})` : ''} — {s.scanCount}
@@ -796,6 +1060,63 @@ export function ClassResultsView({
           </button>
         </div>
 
+        {/* Inline Rename Quiz Bar (opened from quiz ⋮ menu) */}
+        {renameOpen && (
+          <form
+            onSubmit={(e) => void handleSaveRename(e)}
+            className="space-y-2 rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="rename-quiz-input" className="font-bold text-blue-950">
+                שינוי שם הבוחן (לתצוגה ולקובצי הייצוא בלבד — דפים נוספים שיסרקו ימשיכו להתחבר לבוחן זה):
+              </label>
+              {activeSession.originalTitle &&
+                activeSession.originalTitle !== activeSession.title && (
+                  <button
+                    type="button"
+                    disabled={isRenaming}
+                    onClick={() => void handleSaveRename(undefined, '')}
+                    className="rounded-lg px-2 py-1 font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+                  >
+                    אפס לשם המקורי ({activeSession.originalTitle})
+                  </button>
+                )}
+            </div>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <input
+                id="rename-quiz-input"
+                type="text"
+                autoFocus
+                value={renameDraft}
+                maxLength={MAX_CUSTOM_QUIZ_TITLE_LENGTH}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setRenameOpen(false);
+                  }
+                }}
+                placeholder={activeSession.originalTitle ?? activeSession.title}
+                className="min-w-0 flex-1 rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isRenaming}
+                className="rounded-lg bg-blue-700 px-3.5 py-1.5 font-bold text-white transition hover:bg-blue-800 disabled:bg-slate-300"
+              >
+                {isRenaming ? 'שומר...' : 'שמור שם'}
+              </button>
+              <button
+                type="button"
+                disabled={isRenaming}
+                onClick={() => setRenameOpen(false)}
+                className="rounded-lg px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-white"
+              >
+                ביטול
+              </button>
+            </div>
+          </form>
+        )}
+
         {/* Inline Class Assignment Bar (opened from quiz ⋮ menu) */}
         {classAssignOpen && rosters.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-2.5 text-xs">
@@ -851,6 +1172,23 @@ export function ClassResultsView({
                 ביטול
               </button>
             </div>
+          </div>
+        )}
+
+        {statusFeedback && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800"
+          >
+            <span>✓ {statusFeedback}</span>
+            <button
+              type="button"
+              onClick={() => setStatusFeedback(null)}
+              className="rounded-md px-1.5 py-0.5 text-emerald-700 hover:bg-emerald-100"
+              aria-label="סגור הודעה"
+            >
+              ✕
+            </button>
           </div>
         )}
 
