@@ -13,12 +13,18 @@ import {
   detectFiducialsAndWarp,
 } from '../omr/fiducials';
 import {
+  FLEXIBLE_LIVE_QUALITY_THRESHOLDS,
   LIVE_QUALITY_NUDGES_HE,
   LIVE_QUALITY_THRESHOLDS,
   areFiducialsStable,
   computeNormalizedLaplacianVariance,
   probeLiveCameraFrame,
 } from '../omr/livePreview';
+import {
+  canManualCaptureNow,
+  getLiveQualityThresholds,
+  hasAllFourCornersDetected,
+} from '../scanner/qualityGates';
 import { loadOpenCv, type OpenCv, type RawRgbaImage } from '../omr/opencvLoader';
 import {
   applyManualOverrides,
@@ -1127,7 +1133,7 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
   );
 
   it(
-    'enforces live auto-capture gates (<25% coverage, >1.32x skew, blur) with Hebrew nudges while keeping full/file capture permissive (0.15 / 1.5x)',
+    'enforces relaxed default live gates (18% coverage / 1.42x skew / blur), supports flexible mode preset, and allows manual capture override when 4 corners are detected',
     async () => {
       const { cv } = await loadOpenCv();
       const answerKey = '0123012301';
@@ -1142,81 +1148,141 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
         radiusRatio: 0.78,
       }));
 
-      // 1a. Moderately distant (~19% coverage: <25% live gate, >=15% full-capture gate)
-      //     -> blocks live auto-capture with "קרב את המצלמה", but manual/file capture succeeds!
-      const mediumDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+      // 1a. Natural standing/sitting distance (~19% coverage: >=18% relaxed default, <25% old gate)
+      //     -> passes default live gate directly as 'ready' without nagging to move closer!
+      const comfortableDistancePhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
         customDstCorners: [390, 497, 1130, 497, 390, 1543, 1130, 1543],
       });
-      const mediumDistantProbe = probeLiveCameraFrame(
+      const comfortableDistanceProbe = probeLiveCameraFrame(
+        cv,
+        comfortableDistancePhoto,
+        () => comfortableDistancePhoto
+      );
+      expect(comfortableDistanceProbe.state).toBe('ready');
+      expect(comfortableDistanceProbe.qualityIssue).toBeNull();
+      expect(comfortableDistanceProbe.nudgeHe).toBeNull();
+      expect(comfortableDistanceProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+        LIVE_QUALITY_THRESHOLDS.minCoverage
+      );
+      expect(comfortableDistanceProbe.metrics!.coverage).toBeLessThan(0.25);
+
+      // 1b. Farther distance (~15.5% coverage: <18% default, >=14% flexible, >=12% full capture)
+      //     -> yellow warning in default mode with 4 corners locked (enabling manual "צלם עכשיו"),
+      //        green 'ready' in flexible mode, AND grades 100% through warp + verifyPostWarpAlignment!
+      const mediumDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [425, 546, 1095, 546, 425, 1494, 1095, 1494],
+      });
+      const mediumDistantDefaultProbe = probeLiveCameraFrame(
         cv,
         mediumDistantPhoto,
         () => mediumDistantPhoto
       );
-      expect(mediumDistantProbe.state).toBe('quality_warning');
-      expect(mediumDistantProbe.qualityIssue).toBe('too_far');
-      expect(mediumDistantProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_far);
-      expect(mediumDistantProbe.fiducialsNorm).not.toBeNull();
-      expect(mediumDistantProbe.metrics!.coverage).toBeLessThan(
+      expect(mediumDistantDefaultProbe.state).toBe('quality_warning');
+      expect(mediumDistantDefaultProbe.qualityIssue).toBe('too_far');
+      expect(mediumDistantDefaultProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_far);
+      expect(hasAllFourCornersDetected(mediumDistantDefaultProbe)).toBe(true);
+      expect(
+        canManualCaptureNow({
+          liveState: mediumDistantDefaultProbe.state,
+          hasFourCorners: hasAllFourCornersDetected(mediumDistantDefaultProbe),
+          isProcessing: false,
+          cvReady: true,
+        })
+      ).toBe(true);
+      expect(mediumDistantDefaultProbe.metrics!.coverage).toBeLessThan(
         LIVE_QUALITY_THRESHOLDS.minCoverage
       );
-      expect(mediumDistantProbe.metrics!.coverage).toBeGreaterThanOrEqual(
-        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.minCoverage
+      expect(mediumDistantDefaultProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+        FLEXIBLE_LIVE_QUALITY_THRESHOLDS.minCoverage
       );
+
+      const mediumDistantFlexibleProbe = probeLiveCameraFrame(
+        cv,
+        mediumDistantPhoto,
+        () => mediumDistantPhoto,
+        getLiveQualityThresholds(true)
+      );
+      expect(mediumDistantFlexibleProbe.state).toBe('ready');
+      expect(mediumDistantFlexibleProbe.qualityIssue).toBeNull();
+      expect(mediumDistantFlexibleProbe.qrValid).toBe(true);
+
       const mediumDistantResult = await gradeAnswerSheetImage(mediumDistantPhoto);
       expect(mediumDistantResult.correctCount).toBe(10);
       expect(mediumDistantResult.scorePercent).toBe(100);
 
-      // 1b. Very distant (~11% coverage: <15% full-capture gate) -> rejected on full capture too
+      // 1c. Very distant (~11% coverage: <12% full-capture gate) -> rejected on full capture too
       const veryDistantPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
         customDstCorners: [475, 617, 1045, 617, 475, 1423, 1045, 1423],
       });
       await expect(gradeAnswerSheetImage(veryDistantPhoto)).rejects.toThrow(/הדף רחוק מדי/);
 
-      // 2a. Slight shadow-avoidance tilt (~1.27x skew <= 1.32x live gate) -> allowed for live auto-capture
-      const shadowTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
-        customDstCorners: [295, 140, 1225, 140, 150, 1900, 1370, 1900],
+      // 2a. Comfortable natural handheld tilt (~1.36x skew: >1.32x old gate, <=1.42x relaxed default)
+      //     -> passes default live auto-capture cleanly as 'ready'
+      const comfortableTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [325, 140, 1195, 140, 145, 1900, 1375, 1900],
       });
-      const shadowTiltProbe = probeLiveCameraFrame(cv, shadowTiltPhoto, () => shadowTiltPhoto);
-      expect(shadowTiltProbe.state).toBe('ready');
-      expect(shadowTiltProbe.qualityIssue).toBeNull();
-      expect(shadowTiltProbe.nudgeHe).toBeNull();
-      expect(shadowTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(1.2);
-      expect(shadowTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
+      const comfortableTiltProbe = probeLiveCameraFrame(
+        cv,
+        comfortableTiltPhoto,
+        () => comfortableTiltPhoto
+      );
+      expect(comfortableTiltProbe.state).toBe('ready');
+      expect(comfortableTiltProbe.qualityIssue).toBeNull();
+      expect(comfortableTiltProbe.nudgeHe).toBeNull();
+      expect(comfortableTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(1.32);
+      expect(comfortableTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
         LIVE_QUALITY_THRESHOLDS.maxSkewRatio
       );
 
-      // 2b. Moderate tilt (~1.42x skew: >1.32x live gate, <=1.5x full-capture gate)
-      //     -> blocks live auto-capture with "יישר מעל הדף", but manual/file capture succeeds!
-      const moderateTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
-        customDstCorners: [340, 140, 1180, 140, 140, 1900, 1380, 1900],
+      // 2b. Steeper classroom tilt (~1.48x skew: >1.42x default, <=1.55x flexible, <=1.60x full capture)
+      //     -> yellow warning in default mode with 4 corners locked (enabling manual "צלם עכשיו"),
+      //        green 'ready' in flexible mode, AND grades 100% through warp + verifyPostWarpAlignment!
+      const steeperTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        customDstCorners: [352, 140, 1168, 140, 135, 1900, 1385, 1900],
       });
-      const moderateTiltProbe = probeLiveCameraFrame(
+      const steeperTiltDefaultProbe = probeLiveCameraFrame(
         cv,
-        moderateTiltPhoto,
-        () => moderateTiltPhoto
+        steeperTiltPhoto,
+        () => steeperTiltPhoto
       );
-      expect(moderateTiltProbe.state).toBe('quality_warning');
-      expect(moderateTiltProbe.qualityIssue).toBe('too_skewed');
-      expect(moderateTiltProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_skewed);
-      expect(moderateTiltProbe.fiducialsNorm).not.toBeNull();
-      expect(moderateTiltProbe.metrics!.coverage).toBeGreaterThanOrEqual(
+      expect(steeperTiltDefaultProbe.state).toBe('quality_warning');
+      expect(steeperTiltDefaultProbe.qualityIssue).toBe('too_skewed');
+      expect(steeperTiltDefaultProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.too_skewed);
+      expect(hasAllFourCornersDetected(steeperTiltDefaultProbe)).toBe(true);
+      expect(steeperTiltDefaultProbe.metrics!.coverage).toBeGreaterThanOrEqual(
         FIDUCIAL_QUALITY_THRESHOLDS.minCoverage
       );
-      expect(moderateTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(
+      expect(steeperTiltDefaultProbe.metrics!.maxSkewRatio).toBeGreaterThan(
         LIVE_QUALITY_THRESHOLDS.maxSkewRatio
       );
-      expect(moderateTiltProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
-        FULL_CAPTURE_FIDUCIAL_THRESHOLDS.maxSkewRatio
+      expect(steeperTiltDefaultProbe.metrics!.maxSkewRatio).toBeLessThanOrEqual(
+        FLEXIBLE_LIVE_QUALITY_THRESHOLDS.maxSkewRatio
       );
-      const moderateTiltResult = await gradeAnswerSheetImage(moderateTiltPhoto);
-      expect(moderateTiltResult.correctCount).toBe(10);
-      expect(moderateTiltResult.scorePercent).toBe(100);
 
-      // 2c. Extreme tilt (~1.54x skew: >1.5x full-capture gate) -> rejected on both live & full capture
+      const steeperTiltFlexibleProbe = probeLiveCameraFrame(
+        cv,
+        steeperTiltPhoto,
+        () => steeperTiltPhoto,
+        getLiveQualityThresholds(true)
+      );
+      expect(steeperTiltFlexibleProbe.state).toBe('ready');
+      expect(steeperTiltFlexibleProbe.qualityIssue).toBeNull();
+      expect(steeperTiltFlexibleProbe.qrValid).toBe(true);
+
+      const steeperTiltResult = await gradeAnswerSheetImage(steeperTiltPhoto);
+      expect(steeperTiltResult.correctCount).toBe(10);
+      expect(steeperTiltResult.scorePercent).toBe(100);
+
+      // 2c. Extreme tilt (~1.64x skew: >1.60x full-capture gate, <1.80x loose search) -> rejected on live (both modes) & full capture
       const extremeTiltPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
-        customDstCorners: [365, 140, 1155, 140, 130, 1900, 1390, 1900],
+        customDstCorners: [388, 140, 1132, 140, 118, 1900, 1402, 1900],
       });
-      const extremeTiltProbe = probeLiveCameraFrame(cv, extremeTiltPhoto, () => extremeTiltPhoto);
+      const extremeTiltProbe = probeLiveCameraFrame(
+        cv,
+        extremeTiltPhoto,
+        () => extremeTiltPhoto,
+        getLiveQualityThresholds(true)
+      );
       expect(extremeTiltProbe.state).toBe('quality_warning');
       expect(extremeTiltProbe.qualityIssue).toBe('too_skewed');
       expect(extremeTiltProbe.metrics!.maxSkewRatio).toBeGreaterThan(
@@ -1224,7 +1290,8 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
       );
       await expect(gradeAnswerSheetImage(extremeTiltPhoto)).rejects.toThrow(/זווית הצילום/);
 
-      // 3. Out-of-focus / blurry frame -> quality_warning ('blurry' / "המתן לפוקוס")
+      // 3. Out-of-focus / blurry frame -> quality_warning ('blurry' / "המתן לפוקוס") in both modes
+      //    while keeping 4 corners detected so teacher can still manually trigger capture if desired
       const blurryPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
         addPerspectiveSkew: true,
         blurKernelSize: 21,
@@ -1233,11 +1300,49 @@ describe('Classical OMR pipeline (OpenCV.js + jsQR)', () => {
       expect(blurryProbe.state).toBe('quality_warning');
       expect(blurryProbe.qualityIssue).toBe('blurry');
       expect(blurryProbe.nudgeHe).toBe(LIVE_QUALITY_NUDGES_HE.blurry);
-      expect(blurryProbe.fiducialsNorm).not.toBeNull();
+      expect(hasAllFourCornersDetected(blurryProbe)).toBe(true);
       expect(blurryProbe.metrics?.sharpnessVariance).not.toBeNull();
       expect(blurryProbe.metrics!.sharpnessVariance!).toBeLessThan(
         LIVE_QUALITY_THRESHOLDS.minSharpnessVariance
       );
+
+      const blurryFlexibleProbe = probeLiveCameraFrame(
+        cv,
+        blurryPhoto,
+        () => blurryPhoto,
+        getLiveQualityThresholds(true)
+      );
+      expect(blurryFlexibleProbe.state).toBe('quality_warning');
+      expect(blurryFlexibleProbe.qualityIssue).toBe('blurry');
+      expect(blurryFlexibleProbe.metrics!.sharpnessVariance!).toBeLessThan(
+        FLEXIBLE_LIVE_QUALITY_THRESHOLDS.minSharpnessVariance
+      );
+
+      // Moderate softness (blurKernelSize: 7 -> sharpness between flexible 320 and standard 550) ->
+      // yellow 'blurry' in default mode, passes sharpness gate in flexible mode
+      const softPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {
+        addPerspectiveSkew: true,
+        blurKernelSize: 7,
+      });
+      const softDefaultProbe = probeLiveCameraFrame(cv, softPhoto, () => softPhoto);
+      expect(softDefaultProbe.metrics?.sharpnessVariance).not.toBeNull();
+      expect(softDefaultProbe.metrics!.sharpnessVariance!).toBeGreaterThanOrEqual(
+        FLEXIBLE_LIVE_QUALITY_THRESHOLDS.minSharpnessVariance
+      );
+      expect(softDefaultProbe.metrics!.sharpnessVariance!).toBeLessThan(
+        LIVE_QUALITY_THRESHOLDS.minSharpnessVariance
+      );
+      expect(softDefaultProbe.state).toBe('quality_warning');
+      expect(softDefaultProbe.qualityIssue).toBe('blurry');
+
+      const softFlexibleProbe = probeLiveCameraFrame(
+        cv,
+        softPhoto,
+        () => softPhoto,
+        getLiveQualityThresholds(true)
+      );
+      expect(softFlexibleProbe.qualityIssue).toBeNull();
+      expect(softFlexibleProbe.state).toBe('ready');
 
       // 4. Clean well-framed sheet (with normal handheld tilt ~1.12x + shadow gradient) -> ready without false warnings
       const sharpPhoto = renderSyntheticPhoto(cv, encoded.qrText, 10, marks, {

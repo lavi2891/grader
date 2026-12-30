@@ -22,6 +22,13 @@ import {
   type SameSheetDebounceState,
   type ScanMode,
 } from './batchQueue';
+import {
+  canManualCaptureNow,
+  getLiveQualityThresholds,
+  hasAllFourCornersDetected,
+  loadFlexibleScanModePreference,
+  saveFlexibleScanModePreference,
+} from './qualityGates';
 import { ResultsView } from './ResultsView';
 
 export interface ScannerViewProps {
@@ -275,9 +282,11 @@ export function ScannerView({
   const [activeSessionSummary, setActiveSessionSummary] = useState<SessionSummary | null>(null);
   const [lastSavedNotice, setLastSavedNotice] = useState<string | null>(null);
 
-  // Live viewfinder detection & auto-capture state
+  // Live viewfinder detection, ergonomic flexible mode, & auto-capture state
   const [autoCapture, setAutoCapture] = useState(true);
+  const [flexibleMode, setFlexibleMode] = useState<boolean>(() => loadFlexibleScanModePreference());
   const [liveState, setLiveState] = useState<LiveDetectionState>('searching');
+  const [hasFourCorners, setHasFourCorners] = useState(false);
   const [liveNudge, setLiveNudge] = useState<string | null>(null);
   const [liveDebounceHold, setLiveDebounceHold] = useState(false);
   const [stableStreak, setStableStreak] = useState(0);
@@ -307,12 +316,22 @@ export function ScannerView({
   scanModeRef.current = scanMode;
   const autoCaptureRef = useRef(autoCapture);
   autoCaptureRef.current = autoCapture;
+  const flexibleModeRef = useRef(flexibleMode);
+  flexibleModeRef.current = flexibleMode;
   const isProcessingRef = useRef(isProcessing);
   isProcessingRef.current = isProcessing;
   const batchQueueRef = useRef(batchQueue);
   batchQueueRef.current = batchQueue;
   const batchStatsRef = useRef(batchStats);
   batchStatsRef.current = batchStats;
+
+  const toggleFlexibleMode = useCallback(() => {
+    setFlexibleMode((prev) => {
+      const next = !prev;
+      saveFlexibleScanModePreference(next);
+      return next;
+    });
+  }, []);
 
   // Same-sheet debounce tracking for live batch mode
   const lastBatchCaptureRef = useRef<SameSheetDebounceState | null>(null);
@@ -396,6 +415,7 @@ export function ScannerView({
     setTorchSupported(false);
     setTorchEnabled(false);
     setLiveState('searching');
+    setHasFourCorners(false);
     setLiveNudge(null);
     setLiveDebounceHold(false);
     setStableStreak(0);
@@ -423,6 +443,7 @@ export function ScannerView({
         setBatchStats(createEmptyBatchStats());
       }
       setLiveState('searching');
+      setHasFourCorners(false);
       setLiveNudge(null);
       setLiveDebounceHold(false);
       setStableStreak(0);
@@ -663,7 +684,7 @@ export function ScannerView({
   );
 
   const processLiveBatchImage = useCallback(
-    async (image: RawRgbaImage) => {
+    async (image: RawRgbaImage, options?: { manualOverride?: boolean }) => {
       lastCaptureSourceRef.current = 'live';
       setIsProcessing(true);
       isProcessingRef.current = true;
@@ -675,8 +696,9 @@ export function ScannerView({
         const fingerprint = buildSheetFingerprint(result);
         const isGenericSheet = !result.payload.s?.trim() && !result.payload.id?.trim();
 
-        // Safety-net same-sheet debounce after full decode
+        // Safety-net same-sheet debounce after full decode (skipped on explicit manual capture override)
         if (
+          !options?.manualOverride &&
           shouldSuppressSameSheet({
             fingerprint,
             nowMs,
@@ -737,77 +759,80 @@ export function ScannerView({
     [onSessionUpdated, refreshActiveSessionSummary, showLiveBatchToast, stopCamera]
   );
 
-  const handleCaptureLiveFrame = useCallback(async () => {
-    if (isProcessingRef.current) return;
-    const video = videoRef.current;
-    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
-      setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
-      return;
-    }
+  const handleCaptureLiveFrame = useCallback(
+    async (options?: { manualOverride?: boolean }) => {
+      if (isProcessingRef.current) return;
+      const video = videoRef.current;
+      if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+        setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
+        return;
+      }
 
-    // Lock immediately so auto-capture ticks and rapid taps cannot overlap during takePhoto()
-    setIsProcessing(true);
-    isProcessingRef.current = true;
-    setScanError(null);
+      // Lock immediately so auto-capture ticks and rapid taps cannot overlap during takePhoto()
+      setIsProcessing(true);
+      isProcessingRef.current = true;
+      setScanError(null);
 
-    let capturedImage: RawRgbaImage | null = null;
+      let capturedImage: RawRgbaImage | null = null;
 
-    try {
-      // 1. Prefer full-resolution hardware still capture (HDR + native autofocus) when supported
-      const videoTrack = streamRef.current?.getVideoTracks()[0];
-      if (
-        typeof ImageCapture !== 'undefined' &&
-        videoTrack &&
-        videoTrack.readyState === 'live'
-      ) {
-        try {
-          const photoBlob = await takePhotoWithTimeout(videoTrack, TAKE_PHOTO_TIMEOUT_MS);
-          // Abort cleanly if the camera was closed/unmounted while waiting for takePhoto()
+      try {
+        // 1. Prefer full-resolution hardware still capture (HDR + native autofocus) when supported
+        const videoTrack = streamRef.current?.getVideoTracks()[0];
+        if (
+          typeof ImageCapture !== 'undefined' &&
+          videoTrack &&
+          videoTrack.readyState === 'live'
+        ) {
+          try {
+            const photoBlob = await takePhotoWithTimeout(videoTrack, TAKE_PHOTO_TIMEOUT_MS);
+            // Abort cleanly if the camera was closed/unmounted while waiting for takePhoto()
+            if (!streamRef.current) return;
+            capturedImage = await decodeBlobToRgba(photoBlob);
+          } catch {
+            // Fall back seamlessly to full-resolution <video> capture
+            capturedImage = null;
+          }
+        }
+
+        // 2. Fallback: capture directly from <video> at full videoWidth × videoHeight
+        if (!capturedImage) {
           if (!streamRef.current) return;
-          capturedImage = await decodeBlobToRgba(photoBlob);
-        } catch {
-          // Fall back seamlessly to full-resolution <video> capture
-          capturedImage = null;
+          const currentVideo = videoRef.current;
+          if (!currentVideo || currentVideo.videoWidth === 0 || currentVideo.videoHeight === 0) {
+            setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
+            return;
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = currentVideo.videoWidth;
+          canvas.height = currentVideo.videoHeight;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) {
+            setScanError('לא ניתן ללכוד תמונה מהמצלמה.');
+            return;
+          }
+
+          ctx.drawImage(currentVideo, 0, 0, canvas.width, canvas.height);
+          const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          capturedImage = {
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+          };
         }
-      }
 
-      // 2. Fallback: capture directly from <video> at full videoWidth × videoHeight
-      if (!capturedImage) {
-        if (!streamRef.current) return;
-        const currentVideo = videoRef.current;
-        if (!currentVideo || currentVideo.videoWidth === 0 || currentVideo.videoHeight === 0) {
-          setScanError('המצלמה עדיין מתמקדת — נסה שוב בעוד רגע.');
-          return;
+        if (scanModeRef.current === 'batch') {
+          await processLiveBatchImage(capturedImage, { manualOverride: options?.manualOverride });
+        } else {
+          await processSingleRgbaImage(capturedImage, 'live');
         }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = currentVideo.videoWidth;
-        canvas.height = currentVideo.videoHeight;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          setScanError('לא ניתן ללכוד תמונה מהמצלמה.');
-          return;
-        }
-
-        ctx.drawImage(currentVideo, 0, 0, canvas.width, canvas.height);
-        const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        capturedImage = {
-          data: frame.data,
-          width: frame.width,
-          height: frame.height,
-        };
+      } finally {
+        setIsProcessing(false);
+        isProcessingRef.current = false;
       }
-
-      if (scanModeRef.current === 'batch') {
-        await processLiveBatchImage(capturedImage);
-      } else {
-        await processSingleRgbaImage(capturedImage, 'live');
-      }
-    } finally {
-      setIsProcessing(false);
-      isProcessingRef.current = false;
-    }
-  }, [processLiveBatchImage, processSingleRgbaImage]);
+    },
+    [processLiveBatchImage, processSingleRgbaImage]
+  );
 
   // Throttled ~3.5 FPS live fiducial + QR feedback loop while rear camera is active
   useEffect(() => {
@@ -889,7 +914,8 @@ export function ScannerView({
         const probe = probeLiveCameraFrame(
           cv,
           { data: previewData.data, width: pw, height: ph },
-          getQrFrame
+          getQrFrame,
+          getLiveQualityThresholds(flexibleModeRef.current)
         );
 
         if (cancelled) return;
@@ -919,6 +945,7 @@ export function ScannerView({
         lastOverlayRef.current = { quad: probe.fiducialsNorm, state: visualState };
         drawLiveOverlay(overlay, video, probe.fiducialsNorm, visualState);
         setLiveState(probe.state);
+        setHasFourCorners(hasAllFourCornersDetected(probe));
         setLiveNudge(probe.nudgeHe);
 
         if (probe.state === 'ready' && probe.fiducialsNorm && !isSameSheetSuppressed) {
@@ -1443,6 +1470,14 @@ export function ScannerView({
   if (cameraActive) {
     const liveTotalSaved = batchStats.autoSavedCount + batchStats.resolvedExceptionsCount;
     const hasLiveBatchActivity = scanMode === 'batch' && liveTotalSaved > 0;
+    const manualCaptureEnabled = canManualCaptureNow({
+      liveState,
+      hasFourCorners,
+      isProcessing,
+      cvReady: cvStatus === 'ready',
+    });
+    const isYellowManualOverride =
+      manualCaptureEnabled && (liveState === 'quality_warning' || liveState === 'fiducials_only');
 
     return (
       <div
@@ -1569,7 +1604,7 @@ export function ScannerView({
           </div>
         </div>
 
-        {/* Bottom Floating Controls: Mode Toggle, Error toast, Auto-capture, Shutter, Optional Torch */}
+        {/* Bottom Floating Controls: Mode & Flexible Toggle, Error toast, Auto-capture, Manual Capture, Optional Torch */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/90 via-black/60 to-transparent pt-10 pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1.25rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]">
           {scanError && (
             <div
@@ -1588,8 +1623,8 @@ export function ScannerView({
             </div>
           )}
 
-          {/* Single vs. Batch Mode Segmented Switch inside Live Camera */}
-          <div className="mb-3 flex justify-center">
+          {/* Single vs. Batch Mode Segmented Switch + Compact Flexible Mode Toggle */}
+          <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
             <div
               role="radiogroup"
               aria-label="מצב סריקה במצלמה"
@@ -1629,6 +1664,27 @@ export function ScannerView({
                 מצב אצווה (רציף)
               </button>
             </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={flexibleMode}
+              onClick={toggleFlexibleMode}
+              title="סבילות גבוהה יותר לזווית, מרחק ותאורה"
+              className={`pointer-events-auto inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-extrabold backdrop-blur-sm transition active:scale-95 ${
+                flexibleMode
+                  ? 'border-amber-300/80 bg-amber-500/30 text-amber-100'
+                  : 'border-white/20 bg-black/65 text-white/80 hover:bg-black/80 hover:text-white'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 rounded-full transition-colors ${
+                  flexibleMode ? 'bg-amber-300' : 'bg-white/40'
+                }`}
+              />
+              <span>סריקה גמישה</span>
+            </button>
           </div>
 
           <div className="mx-auto grid max-w-md grid-cols-3 items-center gap-3">
@@ -1657,19 +1713,28 @@ export function ScannerView({
               </button>
             </div>
 
-            {/* Large Centered Shutter Button (never blocked by live preview nudges) */}
+            {/* Manual "Capture Now" Shutter Button (enabled whenever all 4 corners are detected — yellow or green) */}
             <div className="justify-self-center">
               <button
                 type="button"
-                onClick={() => void handleCaptureLiveFrame()}
-                disabled={isProcessing || cvStatus !== 'ready'}
-                className="pointer-events-auto group flex flex-col items-center justify-center gap-1.5 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => void handleCaptureLiveFrame({ manualOverride: true })}
+                disabled={!manualCaptureEnabled}
+                aria-label={
+                  isProcessing
+                    ? 'בודק דף תשובות'
+                    : manualCaptureEnabled
+                      ? 'צלם עכשיו'
+                      : 'צלם עכשיו — ממתין לזיהוי 4 פינות'
+                }
+                className="pointer-events-auto group flex flex-col items-center justify-center gap-1.5 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span
-                  className={`flex h-[72px] w-[72px] items-center justify-center rounded-full border-4 p-1 shadow-xl transition-transform active:scale-95 ${
+                  className={`flex h-[72px] w-[72px] items-center justify-center rounded-full border-4 p-1 shadow-xl transition-all active:scale-95 ${
                     liveState === 'ready' && !liveDebounceHold
                       ? 'border-emerald-400 bg-emerald-500/20'
-                      : 'border-white/95 bg-white/10'
+                      : isYellowManualOverride
+                        ? 'border-amber-400 bg-amber-500/25'
+                        : 'border-white/75 bg-white/10'
                   }`}
                 >
                   <span
@@ -1678,7 +1743,9 @@ export function ScannerView({
                         ? 'bg-blue-500'
                         : liveState === 'ready' && !liveDebounceHold
                           ? 'bg-emerald-500 group-hover:bg-emerald-400'
-                          : 'bg-white group-hover:bg-slate-100'
+                          : isYellowManualOverride
+                            ? 'bg-amber-400 group-hover:bg-amber-300'
+                            : 'bg-white/85 group-hover:bg-white'
                     }`}
                   >
                     {isProcessing && (
@@ -1686,8 +1753,12 @@ export function ScannerView({
                     )}
                   </span>
                 </span>
-                <span className="text-xs font-extrabold tracking-tight text-white drop-shadow">
-                  {isProcessing ? 'בודק...' : 'צלם ובדוק'}
+                <span
+                  className={`text-xs font-extrabold tracking-tight drop-shadow ${
+                    isYellowManualOverride ? 'text-amber-200' : 'text-white'
+                  }`}
+                >
+                  {isProcessing ? 'בודק...' : 'צלם עכשיו'}
                 </span>
               </button>
             </div>
@@ -1941,6 +2012,35 @@ export function ScannerView({
               ? 'כל דף נפתח מיד לצפייה, תיקון ושמירה לפני המעבר לדף הבא.'
               : 'דפים תקינים נשמרים אוטומטית ברצף; בחריג (סימון כפול, טור לא ברור או כפילות) הסריקה עוצרת לתיקון מיידי וחוזרת למצלמה.'}
           </p>
+        </div>
+
+        {/* Compact Optional Flexible Mode Toggle */}
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800 sm:text-sm">
+              <span>סריקה גמישה</span>
+              {flexibleMode && (
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
+                  פעיל
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              מקל על זווית, מרחק ותאורה בסריקה חיה — אימות היישור והדיוק נשמרים במלואם.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={flexibleMode}
+            aria-label="סריקה גמישה"
+            onClick={toggleFlexibleMode}
+            className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-400 focus:ring-offset-1 ${
+              flexibleMode ? 'justify-end bg-amber-500' : 'justify-start bg-slate-300'
+            }`}
+          >
+            <span className="h-5 w-5 rounded-full bg-white shadow-xs" />
+          </button>
         </div>
 
         {/* Single Primary Action: Live Scan */}
