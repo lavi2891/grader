@@ -5,8 +5,10 @@ import {
   type DocumentCopyLike,
   type FallbackTextareaLike,
 } from '../help/clipboard';
+import { HELP_DEMO_CONFIG, resolveHelpDemoContent } from '../help/demoResources';
 import {
   ONBOARDING_SEEN_KEY,
+  applyOnboardingDismissPreference,
   loadOnboardingSeen,
   markOnboardingSeen,
   saveOnboardingSeen,
@@ -20,6 +22,9 @@ function createMockStorage() {
     },
     setItem(key: string, value: string): void {
       map.set(key, value);
+    },
+    removeItem(key: string): void {
+      map.delete(key);
     },
     raw: map,
   };
@@ -77,6 +82,25 @@ describe('First-visit onboarding localStorage persistence', () => {
     expect(loadOnboardingSeen(storage)).toBe(false);
   });
 
+  it('only persists dismissal when "אל תציג שוב" is checked, and clears if later unchecked', () => {
+    const storage = createMockStorage();
+
+    // Closing without checking "אל תציג שוב" leaves storage untouched
+    applyOnboardingDismissPreference(false, storage);
+    expect(storage.raw.has(ONBOARDING_SEEN_KEY)).toBe(false);
+    expect(loadOnboardingSeen(storage)).toBe(false);
+
+    // Checking "אל תציג שוב" persists dismissal
+    applyOnboardingDismissPreference(true, storage);
+    expect(storage.raw.get(ONBOARDING_SEEN_KEY)).toBe('true');
+    expect(loadOnboardingSeen(storage)).toBe(true);
+
+    // Explicitly unchecking "אל תציג שוב" clears persisted dismissal
+    applyOnboardingDismissPreference(false, storage);
+    expect(storage.raw.has(ONBOARDING_SEEN_KEY)).toBe(false);
+    expect(loadOnboardingSeen(storage)).toBe(false);
+  });
+
   it('treats arbitrary non-true values as unseen', () => {
     const storage = createMockStorage();
     storage.setItem(ONBOARDING_SEEN_KEY, '1');
@@ -89,6 +113,7 @@ describe('First-visit onboarding localStorage persistence', () => {
     expect(loadOnboardingSeen(null)).toBe(false);
     expect(() => saveOnboardingSeen(true, null)).not.toThrow();
     expect(() => markOnboardingSeen(null)).not.toThrow();
+    expect(() => applyOnboardingDismissPreference(true, null)).not.toThrow();
 
     const throwingStorage = {
       getItem(): string | null {
@@ -97,11 +122,60 @@ describe('First-visit onboarding localStorage persistence', () => {
       setItem(): void {
         throw new Error('QuotaExceededError');
       },
+      removeItem(): void {
+        throw new Error('SecurityError');
+      },
     };
 
     expect(loadOnboardingSeen(throwingStorage)).toBe(false);
     expect(() => saveOnboardingSeen(true, throwingStorage)).not.toThrow();
     expect(() => markOnboardingSeen(throwingStorage)).not.toThrow();
+    expect(() => applyOnboardingDismissPreference(true, throwingStorage)).not.toThrow();
+    expect(() => applyOnboardingDismissPreference(false, throwingStorage)).not.toThrow();
+  });
+});
+
+describe('Optional help demo link & screenshots config', () => {
+  it('hides demo section cleanly when default config is empty', () => {
+    const resolved = resolveHelpDemoContent(HELP_DEMO_CONFIG);
+    expect(resolved.hasContent).toBe(false);
+    expect(resolved.safeDemoUrl).toBeNull();
+    expect(resolved.screenshots).toEqual([]);
+  });
+
+  it('accepts valid http/https demo URLs and rejects unsafe protocols', () => {
+    const safe = resolveHelpDemoContent({
+      demoUrl: 'https://youtu.be/example-demo',
+      demoLinkLabel: 'צפייה בהדגמה',
+      screenshots: [],
+    });
+    expect(safe.hasContent).toBe(true);
+    expect(safe.safeDemoUrl).toBe('https://youtu.be/example-demo');
+    expect(safe.demoLinkLabel).toBe('צפייה בהדגמה');
+
+    const unsafe = resolveHelpDemoContent({
+      demoUrl: 'javascript:alert(1)',
+      demoLinkLabel: 'bad',
+      screenshots: [],
+    });
+    expect(unsafe.hasContent).toBe(false);
+    expect(unsafe.safeDemoUrl).toBeNull();
+  });
+
+  it('filters usable screenshots and trims captions', () => {
+    const resolved = resolveHelpDemoContent({
+      demoUrl: '',
+      demoLinkLabel: '',
+      screenshots: [
+        { src: '  ./demo/scan.png  ', alt: 'מסך סריקה', caption: '  סריקה מהטלפון  ' },
+        { src: '   ', alt: 'חסר קישור' },
+        { src: './demo/results.png', alt: '  ' },
+      ],
+    });
+    expect(resolved.hasContent).toBe(true);
+    expect(resolved.screenshots).toEqual([
+      { src: './demo/scan.png', alt: 'מסך סריקה', caption: 'סריקה מהטלפון' },
+    ]);
   });
 });
 

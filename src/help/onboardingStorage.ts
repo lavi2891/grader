@@ -16,7 +16,8 @@ function getDefaultLocalStorage(): Storage | null {
 }
 
 /**
- * Returns whether the teacher has already seen and dismissed the onboarding guide.
+ * Returns whether the teacher has opted out of auto-showing the onboarding guide
+ * via the "אל תציג שוב" checkbox.
  * Defaults to `false` on first visit or when `localStorage` is unavailable / throws.
  */
 export function loadOnboardingSeen(
@@ -31,7 +32,7 @@ export function loadOnboardingSeen(
 }
 
 /**
- * Persists whether the onboarding guide has been seen.
+ * Persists whether the onboarding guide should be hidden on future visits.
  * Fails silently when `localStorage` is unavailable or blocked.
  */
 export function saveOnboardingSeen(
@@ -47,10 +48,39 @@ export function saveOnboardingSeen(
 }
 
 /**
- * Convenience helper to mark the first-visit onboarding modal as seen.
+ * Convenience helper to mark the onboarding modal as permanently dismissed.
  */
 export function markOnboardingSeen(
   storage: Pick<Storage, 'setItem'> | null = getDefaultLocalStorage()
 ): void {
   saveOnboardingSeen(true, storage);
+}
+
+/**
+ * Applies the user's "אל תציג שוב" choice when closing the onboarding modal:
+ * - If `dontShowAgain` is `true`, persists `'true'` in `localStorage`.
+ * - If `dontShowAgain` is `false`, leaves first-visit storage untouched, and clears
+ *   any previously persisted `'true'` flag if the user explicitly unchecked it.
+ */
+export function applyOnboardingDismissPreference(
+  dontShowAgain: boolean,
+  storage: (Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>) | null = getDefaultLocalStorage()
+): void {
+  if (!storage) return;
+  try {
+    if (dontShowAgain) {
+      storage.setItem(ONBOARDING_SEEN_KEY, 'true');
+      return;
+    }
+
+    if (storage.getItem(ONBOARDING_SEEN_KEY) === 'true') {
+      if (typeof storage.removeItem === 'function') {
+        storage.removeItem(ONBOARDING_SEEN_KEY);
+      } else {
+        storage.setItem(ONBOARDING_SEEN_KEY, 'false');
+      }
+    }
+  } catch {
+    // Non-fatal if storage quota/privacy blocks reads/writes
+  }
 }
