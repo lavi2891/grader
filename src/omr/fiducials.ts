@@ -27,26 +27,27 @@ interface FiducialCandidate {
 }
 
 /**
- * Stricter framing thresholds enforced by live viewfinder auto-capture (`livePreview.ts`).
- * Allows slight tilt (~1.32x) so teachers can angle the phone away from overhead shadows.
+ * Ergonomic default framing thresholds enforced by live viewfinder auto-capture (`livePreview.ts`).
+ * Allows natural sitting/standing distance (~18% frame coverage) and comfortable tilt (~1.42x)
+ * while relying on post-warp `verifyPostWarpAlignment` + QR decode as the true accuracy safeguard.
  */
 export const FIDUCIAL_QUALITY_THRESHOLDS = {
-  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~25%) */
-  minCoverage: 0.25,
+  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~18%) */
+  minCoverage: 0.18,
   /** Maximum ratio between opposite quad sides (top/bottom or left/right) */
-  maxSkewRatio: 1.32,
+  maxSkewRatio: 1.42,
 } as const;
 
 /**
- * More permissive thresholds used by `detectFiducialsAndWarp` (manual shutter, native camera,
- * gallery uploads, and batch scans), relying on post-warp `verifyPostWarpAlignment` to reject
- * genuinely curled, folded, or misaligned sheets.
+ * More permissive thresholds used by `detectFiducialsAndWarp` (manual capture override, flexible mode,
+ * native camera, gallery uploads, and batch scans), relying on post-warp `verifyPostWarpAlignment`
+ * to reject genuinely curled, folded, or misaligned sheets.
  */
 export const FULL_CAPTURE_FIDUCIAL_THRESHOLDS = {
-  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~15%) */
-  minCoverage: 0.15,
+  /** Minimum enclosed fiducial-quad area as a fraction of frame area (~12%) */
+  minCoverage: 0.12,
   /** Maximum ratio between opposite quad sides (top/bottom or left/right) */
-  maxSkewRatio: 1.5,
+  maxSkewRatio: 1.6,
 } as const;
 
 /**
@@ -325,7 +326,8 @@ function selectBestFiducialQuad(
           const areas = tuple.map((c) => c.area);
           const minA = Math.min(...areas);
           const maxA = Math.max(...areas);
-          if (maxA / minA > 4.5) continue;
+          // Under ~1.6-1.8x perspective tilt, far fiducials foreshorten cubically (~4.5-6x area ratio)
+          if (maxA / minA > 6.0) continue;
 
           const quad = orderQuadPortrait(tuple);
           if (!quad) continue;

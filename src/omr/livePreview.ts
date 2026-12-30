@@ -19,10 +19,19 @@ export type LiveDetectionState =
 
 export type LiveQualityIssue = 'too_far' | 'too_skewed' | 'blurry';
 
-export const LIVE_QUALITY_THRESHOLDS = {
-  /** Minimum enclosed fiducial-quad area as a fraction of the camera frame (~25%) */
+export interface LiveQualityThresholds {
+  /** Minimum enclosed fiducial-quad area as a fraction of the camera frame */
+  minCoverage: number;
+  /** Maximum opposite-edge trapezoid skew ratio */
+  maxSkewRatio: number;
+  /** Minimum lighting-normalized 3x3 Laplacian variance on the warped 240x240 QR patch */
+  minSharpnessVariance: number;
+}
+
+export const LIVE_QUALITY_THRESHOLDS: Readonly<LiveQualityThresholds> = {
+  /** Minimum enclosed fiducial-quad area as a fraction of the camera frame (~18%) */
   minCoverage: FIDUCIAL_QUALITY_THRESHOLDS.minCoverage,
-  /** Maximum opposite-edge trapezoid skew ratio (~1.32x — allows slight tilt to avoid shadows) */
+  /** Maximum opposite-edge trapezoid skew ratio (~1.42x — comfortable angle & shadow avoidance) */
   maxSkewRatio: FIDUCIAL_QUALITY_THRESHOLDS.maxSkewRatio,
   /**
    * Minimum lighting-normalized 3x3 Laplacian variance on the warped 240x240 QR patch.
@@ -30,6 +39,20 @@ export const LIVE_QUALITY_THRESHOLDS = {
    * frames drop below ~500.
    */
   minSharpnessVariance: 550,
+} as const;
+
+/**
+ * More permissive preset for optional "סריקה גמישה" (Flexible Mode) in tricky classroom lighting
+ * or rapid batch scanning. Post-warp alignment sanity checks (`verifyPostWarpAlignment`) and QR
+ * decoding remain strictly enforced after capture.
+ */
+export const FLEXIBLE_LIVE_QUALITY_THRESHOLDS: Readonly<LiveQualityThresholds> = {
+  /** Allows holding the phone slightly farther (~14% frame coverage) */
+  minCoverage: 0.14,
+  /** Allows steeper handheld angle (~1.55x opposite-edge skew) */
+  maxSkewRatio: 1.55,
+  /** Lower Laplacian sharpness floor for dim/low-contrast classroom lighting */
+  minSharpnessVariance: 320,
 } as const;
 
 export const LIVE_QUALITY_NUDGES_HE: Record<LiveQualityIssue, string> = {
@@ -293,18 +316,26 @@ function probeQrAndSharpnessInsideFiducials(
 /**
  * Lightweight live viewfinder probe (~25-45 ms on a 640px frame):
  * 1. Detects the 4 corner fiducials on `previewFrame` (~640px) with loose tracking bounds
- *    so distant/tilted sheets still produce actionable Hebrew nudges.
- * 2. Enforces capture-quality gates before allowing auto-capture:
- *    - Sheet coverage >= 25% of frame ("קרב את המצלמה")
- *    - Trapezoid skew ratio <= 1.32x ("יישר מעל הדף")
+ *    so distant/tilted sheets still produce actionable Hebrew nudges and allow manual capture.
+ * 2. Enforces capture-quality gates before allowing auto-capture (default or flexible preset):
+ *    - Sheet coverage >= minCoverage ("קרב את המצלמה")
+ *    - Trapezoid skew ratio <= maxSkewRatio ("יישר מעל הדף")
  *    - Normalized Laplacian sharpness >= minSharpnessVariance ("המתן לפוקוס")
  * 3. Warps ONLY the 240x240 QR ROI on `qrFrame` (or `previewFrame`) to verify `GR1:`.
  */
 export function probeLiveCameraFrame(
   cv: OpenCv,
   previewFrame: RawRgbaImage,
-  qrFrame?: RawRgbaImage | (() => RawRgbaImage)
+  qrFrame?: RawRgbaImage | (() => RawRgbaImage),
+  thresholds?: Partial<LiveQualityThresholds>
 ): LiveProbeResult {
+  const activeThresholds: LiveQualityThresholds = {
+    minCoverage: thresholds?.minCoverage ?? LIVE_QUALITY_THRESHOLDS.minCoverage,
+    maxSkewRatio: thresholds?.maxSkewRatio ?? LIVE_QUALITY_THRESHOLDS.maxSkewRatio,
+    minSharpnessVariance:
+      thresholds?.minSharpnessVariance ?? LIVE_QUALITY_THRESHOLDS.minSharpnessVariance,
+  };
+
   const fiducialsPx = detectFiducialsInImage(cv, previewFrame, {
     maxWorkDimension: 640,
     ...FIDUCIAL_SEARCH_LOOSE_BOUNDS,
@@ -334,8 +365,8 @@ export function probeLiveCameraFrame(
     previewFrame.height
   );
 
-  // Gate 1: Sheet too far from camera (< 25% frame coverage)
-  if (quadMetrics.coverage < LIVE_QUALITY_THRESHOLDS.minCoverage) {
+  // Gate 1: Sheet too far from camera (< activeThresholds.minCoverage)
+  if (quadMetrics.coverage < activeThresholds.minCoverage) {
     return {
       state: 'quality_warning',
       fiducialsNorm,
@@ -351,8 +382,8 @@ export function probeLiveCameraFrame(
     };
   }
 
-  // Gate 2: Excessive perspective tilt (> 1.32x opposite-edge trapezoid skew)
-  if (quadMetrics.maxSkewRatio > LIVE_QUALITY_THRESHOLDS.maxSkewRatio) {
+  // Gate 2: Excessive perspective tilt (> activeThresholds.maxSkewRatio)
+  if (quadMetrics.maxSkewRatio > activeThresholds.maxSkewRatio) {
     return {
       state: 'quality_warning',
       fiducialsNorm,
@@ -393,7 +424,7 @@ export function probeLiveCameraFrame(
   };
 
   // Gate 3: Out-of-focus / blurry frame
-  if (sharpnessVariance < LIVE_QUALITY_THRESHOLDS.minSharpnessVariance) {
+  if (sharpnessVariance < activeThresholds.minSharpnessVariance) {
     return {
       state: 'quality_warning',
       fiducialsNorm,
