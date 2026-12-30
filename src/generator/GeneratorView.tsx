@@ -32,6 +32,14 @@ import { HEBREW_OPTIONS, type ClassRoster, type OptionIndex } from '../shared/ty
 import { getGraderStore } from '../storage/db';
 import { computeQuizSignature } from '../storage/signature';
 import { PrintableSheet } from './PrintableSheet';
+import {
+  PRINT_TARGET_ADHOC,
+  PRINT_TARGET_SINGLE,
+  deduplicateAdHocStudentLines,
+  loadQuickPastePreference,
+  resolveGeneratorPrintTarget,
+  saveQuickPastePreference,
+} from './generatorPreferences';
 import { buildQrSvgData, type QrSvgData } from './qrSvg';
 
 export interface GeneratorViewProps {
@@ -85,13 +93,14 @@ export function GeneratorView({
   const [versionCount, setVersionCount] = useState<VersionCount>(1);
   const [activeVersionTab, setActiveVersionTab] = useState<OptionIndex>(0);
 
-  // Saved classes for slim inline print-target selector (empty string = single blank sheet)
+  // Flat print-target selector: '' = single sheet, class.id = saved class, '__adhoc__' = ad-hoc student list
   const [savedClasses, setSavedClasses] = useState<ClassRoster[]>([]);
-  const [selectedClassId, setSelectedClassId] = useState<string>(initialClassId ?? '');
+  const [printTarget, setPrintTarget] = useState<string>(initialClassId ?? PRINT_TARGET_SINGLE);
+  const [adHocNamesText, setAdHocNamesText] = useState('');
 
-  // Secondary tools accessed via the ⋮ menu
+  // Secondary tools accessed via the ⋮ menu (quick-paste preference persisted in localStorage)
   const [urlModalOpen, setUrlModalOpen] = useState(false);
-  const [quickPasteOpen, setQuickPasteOpen] = useState(false);
+  const [quickPasteOpen, setQuickPasteOpen] = useState<boolean>(() => loadQuickPastePreference());
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
 
   // 4-slot per-version answer drafts initialized unselected (null) — NEVER auto-filled with 'א'
@@ -151,7 +160,7 @@ export function GeneratorView({
   const [encodedQr, setEncodedQr] = useState<EncodedQrResult | null>(null);
   const [qrError, setQrError] = useState<string | null>(null);
 
-  // Named class batch state
+  // Named batch state (saved class OR ad-hoc student list)
   const [batchSheets, setBatchSheets] = useState<NamedBatchSheet[]>([]);
   const [isEncodingBatch, setIsEncodingBatch] = useState(false);
   const [previewStudentIndex, setPreviewStudentIndex] = useState(0);
@@ -164,7 +173,10 @@ export function GeneratorView({
       .then((list) => {
         if (!cancelled) {
           setSavedClasses(list);
-          setSelectedClassId((prev) => (prev && list.some((r) => r.id === prev) ? prev : ''));
+          setPrintTarget((prev) => {
+            if (!prev || prev === PRINT_TARGET_ADHOC) return prev;
+            return list.some((r) => r.id === prev) ? prev : PRINT_TARGET_SINGLE;
+          });
         }
       })
       .catch(() => {
@@ -178,7 +190,7 @@ export function GeneratorView({
   // Honor class preselection when navigating from the Classes tab
   useEffect(() => {
     if (!initialClassId) return;
-    setSelectedClassId(initialClassId);
+    setPrintTarget(initialClassId);
     onClearInitialClass?.();
   }, [initialClassId, onClearInitialClass]);
 
@@ -194,14 +206,32 @@ export function GeneratorView({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [urlModalOpen]);
 
-  const selectedRoster = useMemo(
-    () => savedClasses.find((cls) => cls.id === selectedClassId) ?? null,
-    [savedClasses, selectedClassId]
+  const resolvedPrintTarget = useMemo(
+    () => resolveGeneratorPrintTarget(printTarget, savedClasses, adHocNamesText),
+    [printTarget, savedClasses, adHocNamesText]
   );
 
-  const printMode: 'single' | 'named_class' = selectedRoster ? 'named_class' : 'single';
-  const activeStudents = useMemo(() => selectedRoster?.students ?? [], [selectedRoster]);
-  const activeLinkedClassId = selectedRoster?.id;
+  const printMode: 'single' | 'named_class' = resolvedPrintTarget.isBatchMode
+    ? 'named_class'
+    : 'single';
+  const activeStudents = resolvedPrintTarget.students;
+  const activeLinkedClassId = resolvedPrintTarget.linkedClassId;
+  const savedClassName = resolvedPrintTarget.savedClassName;
+  const adHocWithIdCount = useMemo(
+    () =>
+      resolvedPrintTarget.mode === 'adhoc_list'
+        ? activeStudents.filter((s) => Boolean(s.studentId)).length
+        : 0,
+    [resolvedPrintTarget.mode, activeStudents]
+  );
+
+  function handleToggleQuickPaste() {
+    setQuickPasteOpen((prev) => {
+      const next = !prev;
+      saveQuickPastePreference(next);
+      return next;
+    });
+  }
 
   const isMultiVersion = versionCount > 1;
   const effectiveTab: OptionIndex = isMultiVersion
@@ -1171,7 +1201,8 @@ export function GeneratorView({
     {
       id: 'quick-paste',
       label: quickPasteOpen ? 'הסתר הדבקה מהירה' : 'הדבקת מפתח טקסטואלי',
-      onSelect: () => setQuickPasteOpen((prev) => !prev),
+      badge: quickPasteOpen ? 'פעיל' : undefined,
+      onSelect: handleToggleQuickPaste,
     },
     {
       id: 'custom-scoring',
@@ -1219,11 +1250,11 @@ export function GeneratorView({
       role="dialog"
       aria-modal="true"
       aria-labelledby="quiz-url-modal-title"
-      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="no-print fixed inset-0 z-50 flex w-full max-w-[100vw] items-center justify-center overflow-x-hidden bg-slate-950/45 p-4 backdrop-blur-[1px]"
       onClick={() => setUrlModalOpen(false)}
     >
       <div
-        className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:p-6"
+        className="w-[calc(100vw-2rem)] max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:w-full sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -1419,8 +1450,8 @@ export function GeneratorView({
               </div>
             </div>
 
-            {/* Slim Inline Class Selector (shown ONLY when at least one class exists) */}
-            {savedClasses.length > 0 && (
+            {/* Flat Print-Mode Selector: Single Sheet / Saved Classes / Ad-Hoc Quick Names */}
+            <div className="space-y-2">
               <div className="flex min-w-0 items-center gap-2">
                 <label
                   htmlFor="print-target-select"
@@ -1430,20 +1461,69 @@ export function GeneratorView({
                 </label>
                 <select
                   id="print-target-select"
-                  value={selectedClassId}
-                  onChange={(e) => setSelectedClassId(e.target.value)}
+                  value={printTarget}
+                  onChange={(e) => setPrintTarget(e.target.value)}
                   className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 shadow-2xs focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none sm:text-sm"
                 >
-                  <option value="">דף בודד</option>
+                  <option value={PRINT_TARGET_SINGLE}>דף בודד</option>
                   {savedClasses.map((cls) => (
                     <option key={cls.id} value={cls.id}>
                       {cls.name}
                       {cls.schoolYear ? ` (${cls.schoolYear})` : ''} — {cls.students.length} תלמידים
                     </option>
                   ))}
+                  <option value={PRINT_TARGET_ADHOC}>רשימת שמות מהירה</option>
                 </select>
               </div>
-            )}
+
+              {resolvedPrintTarget.mode === 'adhoc_list' && (
+                <div className="space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/40 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                    <span className="font-semibold text-slate-700">רשימת שמות מהירה</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                        {activeStudents.length}{' '}
+                        {activeStudents.length === 1 ? 'תלמיד/ה' : 'תלמידים'}
+                      </span>
+                      {adHocWithIdCount > 0 && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                          {adHocWithIdCount} עם ת.ז.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <textarea
+                    id="adhoc-student-names"
+                    rows={4}
+                    aria-label="רשימת שמות מהירה להדפסה"
+                    value={adHocNamesText}
+                    onChange={(e) => setAdHocNamesText(e.target.value)}
+                    placeholder={'נועה ישראלי\t034567891\nיוסי כהן\t098765432\nדנה לוי'}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm leading-relaxed text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
+                  />
+                  {resolvedPrintTarget.duplicateNames.length > 0 && (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900"
+                    >
+                      <span>
+                        שמות כפולים ללא ת.ז. שונה:{' '}
+                        <strong>{resolvedPrintTarget.duplicateNames.join(', ')}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAdHocNamesText((prev) => deduplicateAdHocStudentLines(prev))
+                        }
+                        className="rounded-md bg-amber-200/80 px-2 py-0.5 font-bold text-amber-950 hover:bg-amber-300/80"
+                      >
+                        הסר כפילויות
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             {/* Multi-version tab bar (only for 2–4 version quizzes) */}
             {isMultiVersion && (
@@ -1745,7 +1825,9 @@ export function GeneratorView({
                 ? 'הדפסת דף תשובות (A4)'
                 : isEncodingBatch
                   ? `מכין ${activeStudents.length} דפים שמיים...`
-                  : `הדפסת ${activeStudents.length} דפים שמיים (A4)`}
+                  : activeStudents.length > 0
+                    ? `הדפסת ${activeStudents.length} דפים שמיים (A4)`
+                    : 'הזן שמות תלמידים להדפסה'}
             </button>
           </section>
 
@@ -1810,7 +1892,7 @@ export function GeneratorView({
                     : (activePreviewSheet?.qrText ?? '')
                 }
                 studentName={printMode === 'named_class' ? activePreviewStudentName : undefined}
-                classNameLabel={printMode === 'named_class' ? selectedRoster?.name : undefined}
+                classNameLabel={printMode === 'named_class' ? savedClassName : undefined}
                 className="block h-auto w-full"
               />
             </div>
@@ -1844,7 +1926,7 @@ export function GeneratorView({
                 questionCount={questionCount}
                 qrText={sheet.qrText}
                 studentName={sheet.studentName}
-                classNameLabel={selectedRoster?.name}
+                classNameLabel={savedClassName}
                 className="block h-auto w-full"
               />
             </div>

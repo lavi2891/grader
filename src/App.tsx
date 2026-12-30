@@ -67,18 +67,24 @@ export function App() {
   const isHome = activeView === 'home';
 
   return (
-    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-slate-50 text-slate-900">
-      <header className="no-print sticky top-0 z-20 w-full max-w-full overflow-x-clip border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-hidden bg-slate-50 text-slate-900">
+      <header className="no-print sticky top-0 z-20 w-full max-w-full overflow-x-hidden border-b border-slate-200 bg-white/95 backdrop-blur">
+        <div
+          className={`mx-auto flex max-w-7xl min-w-0 gap-2 px-3 py-2 sm:px-6 sm:py-3 lg:px-8 ${
+            isHome
+              ? 'flex-row items-center justify-between'
+              : 'flex-col md:flex-row md:items-center md:justify-between'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setActiveView('home')}
             title={isHome ? undefined : 'חזרה למסך הבית'}
             aria-label={isHome ? 'בודק מבחנים אמריקאיים' : 'חזרה למסך הבית'}
-            className="flex min-w-0 items-center gap-3 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="flex min-w-0 items-center gap-2.5 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:gap-3"
           >
             <div
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white sm:h-10 sm:w-10 sm:rounded-xl"
               aria-hidden="true"
             >
               <svg
@@ -88,23 +94,27 @@ export function App() {
                 strokeWidth="2.2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                className="h-5 w-5"
+                className="h-4 w-4 sm:h-5 sm:w-5"
               >
                 <path d="M9 11l3 3L22 4" />
                 <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
               </svg>
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-base font-bold text-slate-900 sm:text-lg">
+              <h1 className="truncate text-sm font-bold text-slate-900 sm:text-lg">
                 בודק מבחנים אמריקאיים
               </h1>
-              <p className="truncate text-xs text-slate-500">
+              <p className="hidden truncate text-xs text-slate-500 sm:block">
                 100% מקומי בדפדפן • ללא שרת • שאלות א׳–ד׳
               </p>
             </div>
           </button>
 
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          <div
+            className={`flex min-w-0 max-w-full items-center gap-1.5 sm:gap-2 ${
+              isHome ? 'shrink-0' : 'w-full md:w-auto'
+            }`}
+          >
             {!isHome && (
               <>
                 <button
@@ -112,7 +122,7 @@ export function App() {
                   onClick={() => setActiveView('home')}
                   aria-label="מסך הבית"
                   title="מסך הבית"
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-10"
                 >
                   <svg
                     viewBox="0 0 24 24"
@@ -121,7 +131,7 @@ export function App() {
                     strokeWidth="2"
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    className="h-5 w-5"
+                    className="h-4 w-4 sm:h-5 sm:w-5"
                     aria-hidden="true"
                   >
                     <path d="M3 10.5 12 3l9 7.5" />
@@ -130,13 +140,13 @@ export function App() {
                 </button>
 
                 <nav
-                  className="flex min-w-0 max-w-full flex-wrap rounded-xl bg-slate-100 p-1"
+                  className="flex min-w-0 flex-1 items-center rounded-xl bg-slate-100 p-0.5 sm:p-1 md:flex-none"
                   aria-label="ניווט ראשי"
                 >
                   <button
                     type="button"
                     onClick={() => setActiveView('classes')}
-                    className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                    className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'classes'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -147,18 +157,19 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setActiveView('generate')}
-                    className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                    className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'generate'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    בניית מחוון
+                    <span className="sm:hidden">מחוון</span>
+                    <span className="hidden sm:inline">בניית מחוון</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveView('scan')}
-                    className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                    className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'scan'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -169,7 +180,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setActiveView('results')}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-semibold transition ${
+                    className={`inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-semibold transition sm:gap-1.5 sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'results'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -177,7 +188,7 @@ export function App() {
                   >
                     <span>ציונים</span>
                     {totalSavedScans > 0 && (
-                      <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[11px] leading-none font-extrabold text-white">
+                      <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] leading-none font-extrabold text-white sm:text-[11px]">
                         {totalSavedScans}
                       </span>
                     )}
@@ -191,7 +202,7 @@ export function App() {
               onClick={() => setSettingsOpen(true)}
               aria-label="הגדרות וגיבוי"
               title="הגדרות וגיבוי מקומי"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-10"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -200,7 +211,7 @@ export function App() {
                 strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                className="h-5 w-5"
+                className="h-4 w-4 sm:h-5 sm:w-5"
                 aria-hidden="true"
               >
                 <circle cx="12" cy="12" r="3" />
@@ -211,7 +222,7 @@ export function App() {
         </div>
       </header>
 
-      <main className="w-full min-w-0 overflow-x-hidden">
+      <main className="w-full max-w-full min-w-0 overflow-x-hidden">
         {isHome && (
           <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
             <div className="mb-6 text-center sm:mb-8">

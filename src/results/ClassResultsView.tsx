@@ -1201,7 +1201,7 @@ export function ClassResultsView({
             מצוין! אין אף שאלה מתחת ל-{WEAK_QUESTION_THRESHOLD_PERCENT}% הצלחה בכיתה.
           </p>
         ) : (
-          <div className="mt-4 w-full max-w-full overflow-x-auto overscroll-x-contain">
+          <div className="relative mt-4 w-full max-w-full overflow-x-auto overscroll-x-contain">
             <table className="w-full min-w-[680px] border-collapse text-right text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
@@ -1399,7 +1399,7 @@ export function ClassResultsView({
             אין תלמידים שמורים במבחן זה.
           </p>
         ) : (
-          <div className="mt-4 w-full max-w-full overflow-x-auto overscroll-x-contain">
+          <div className="relative mt-4 w-full max-w-full overflow-x-auto overscroll-x-contain">
             <table className="w-full min-w-[460px] border-collapse text-right text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
@@ -1410,9 +1410,7 @@ export function ClassResultsView({
                   {hasCustomPoints && <th className="px-3 py-2.5 font-bold">נקודות</th>}
                   <th className="px-3 py-2.5 font-bold">תשובות נכונות</th>
                   <th className="hidden px-3 py-2.5 font-bold sm:table-cell">נסרק ב-</th>
-                  <th className="w-12 px-2 py-2.5 text-left font-bold">
-                    <span className="sr-only">פעולות</span>
-                  </th>
+                  <th aria-label="פעולות" className="w-12 px-2 py-2.5 text-left font-bold" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
