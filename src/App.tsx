@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClassesView } from './classes/ClassesView';
+import { HelpModal } from './components/HelpModal';
 import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
+import { loadOnboardingSeen, markOnboardingSeen } from './help/onboardingStorage';
 import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
 import {
@@ -34,12 +36,14 @@ export function App() {
   const [totalSavedScans, setTotalSavedScans] = useState(0);
   const [savedClassesCount, setSavedClassesCount] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState<boolean>(() => !loadOnboardingSeen());
   const [dataVersion, setDataVersion] = useState(0);
   const [preselectedClassForGenerator, setPreselectedClassForGenerator] = useState<string | null>(
     null
   );
 
   const settingsHistoryPushedRef = useRef(false);
+  const helpHistoryPushedRef = useRef(false);
   const isFirstViewRenderRef = useRef(true);
 
   const navigateTo = useCallback(
@@ -53,6 +57,8 @@ export function App() {
       setActiveView(nextView);
       settingsHistoryPushedRef.current = false;
       setSettingsOpen(false);
+      helpHistoryPushedRef.current = false;
+      setHelpOpen(false);
 
       if (typeof window === 'undefined') return;
 
@@ -67,6 +73,8 @@ export function App() {
   );
 
   const handleOpenSettings = useCallback(() => {
+    helpHistoryPushedRef.current = false;
+    setHelpOpen(false);
     setSettingsOpen(true);
     if (typeof window === 'undefined') return;
     const currentState = readAppHistoryState(window.history.state);
@@ -94,6 +102,34 @@ export function App() {
     }
   }, []);
 
+  const handleOpenHelp = useCallback(() => {
+    settingsHistoryPushedRef.current = false;
+    setSettingsOpen(false);
+    setHelpOpen(true);
+    if (typeof window === 'undefined') return;
+    const currentState = readAppHistoryState(window.history.state);
+    if (!currentState.helpModal) {
+      const modalState: AppHistoryState = {
+        ...(currentState.quizSignature ? { quizSignature: currentState.quizSignature } : {}),
+        helpModal: true,
+      };
+      window.history.pushState(modalState, '', window.location.href);
+      helpHistoryPushedRef.current = true;
+    }
+  }, []);
+
+  const handleCloseHelp = useCallback(() => {
+    markOnboardingSeen();
+    setHelpOpen(false);
+    if (typeof window === 'undefined') return;
+    if (helpHistoryPushedRef.current && readAppHistoryState(window.history.state).helpModal) {
+      helpHistoryPushedRef.current = false;
+      window.history.back();
+    } else {
+      helpHistoryPushedRef.current = false;
+    }
+  }, []);
+
   // Normalize initial hash and sync state with browser Back/Forward & direct hash edits
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -102,7 +138,11 @@ export function App() {
       quizSignature: initialRoute.quizSignature,
     });
     const initialHistoryState = readAppHistoryState(window.history.state);
-    if (window.location.hash !== canonicalInitialHash || initialHistoryState.settingsModal) {
+    if (
+      window.location.hash !== canonicalInitialHash ||
+      initialHistoryState.settingsModal ||
+      initialHistoryState.helpModal
+    ) {
       const cleanedState: AppHistoryState = initialHistoryState.quizSignature
         ? { quizSignature: initialHistoryState.quizSignature }
         : {};
@@ -129,9 +169,16 @@ export function App() {
         }
       }
 
-      const modalOpen = Boolean(historyState.settingsModal);
-      settingsHistoryPushedRef.current = modalOpen;
-      setSettingsOpen(modalOpen);
+      const settingsModalOpen = Boolean(historyState.settingsModal);
+      settingsHistoryPushedRef.current = settingsModalOpen;
+      setSettingsOpen(settingsModalOpen);
+
+      const helpModalOpen = Boolean(historyState.helpModal);
+      if (helpHistoryPushedRef.current && !helpModalOpen) {
+        markOnboardingSeen();
+      }
+      helpHistoryPushedRef.current = helpModalOpen;
+      setHelpOpen(helpModalOpen);
     };
 
     window.addEventListener('popstate', syncFromLocation);
@@ -331,6 +378,36 @@ export function App() {
                 </nav>
               </>
             )}
+
+            <button
+              type="button"
+              onClick={handleOpenHelp}
+              aria-label="עזרה ומדריך שימוש"
+              title="עזרה ומדריך שימוש"
+              className={`flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-auto sm:px-3 ${
+                isHome ? 'px-2.5' : 'w-9'
+              }`}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-4 w-4 sm:h-5 sm:w-5"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="10" />
+                <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                <line x1="12" y1="17" x2="12.01" y2="17" />
+              </svg>
+              <span
+                className={`${isHome ? 'inline' : 'hidden sm:inline'} text-xs font-bold sm:text-sm`}
+              >
+                עזרה
+              </span>
+            </button>
 
             <button
               type="button"
@@ -557,6 +634,8 @@ export function App() {
         onClose={handleCloseSettings}
         onDataChanged={handleDataChangedFromSettings}
       />
+
+      <HelpModal open={helpOpen} onClose={handleCloseHelp} />
     </div>
   );
 }

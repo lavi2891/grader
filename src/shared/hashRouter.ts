@@ -9,6 +9,7 @@ export interface ParsedHashRoute {
 export interface AppHistoryState {
   quizSignature?: string | null;
   settingsModal?: boolean;
+  helpModal?: boolean;
 }
 
 const ROUTE_TO_HASH: Record<AppView, string> = {
@@ -99,5 +100,6 @@ export function readAppHistoryState(state: unknown): AppHistoryState {
       ? obj.quizSignature
       : null,
     settingsModal: obj.settingsModal === true,
+    ...(obj.helpModal === true ? { helpModal: true } : {}),
   };
 }
