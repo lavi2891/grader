@@ -3,7 +3,10 @@ import { ClassesView } from './classes/ClassesView';
 import { HelpModal } from './components/HelpModal';
 import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
-import { loadOnboardingSeen, markOnboardingSeen } from './help/onboardingStorage';
+import {
+  applyOnboardingDismissPreference,
+  loadOnboardingSeen,
+} from './help/onboardingStorage';
 import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
 import {
@@ -36,6 +39,9 @@ export function App() {
   const [totalSavedScans, setTotalSavedScans] = useState(0);
   const [savedClassesCount, setSavedClassesCount] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [dontShowOnboardingAgain, setDontShowOnboardingAgain] = useState<boolean>(() =>
+    loadOnboardingSeen()
+  );
   const [helpOpen, setHelpOpen] = useState<boolean>(() => !loadOnboardingSeen());
   const [dataVersion, setDataVersion] = useState(0);
   const [preselectedClassForGenerator, setPreselectedClassForGenerator] = useState<string | null>(
@@ -44,7 +50,13 @@ export function App() {
 
   const settingsHistoryPushedRef = useRef(false);
   const helpHistoryPushedRef = useRef(false);
+  const dontShowOnboardingRef = useRef(dontShowOnboardingAgain);
   const isFirstViewRenderRef = useRef(true);
+
+  const handleDontShowOnboardingChange = useCallback((checked: boolean) => {
+    dontShowOnboardingRef.current = checked;
+    setDontShowOnboardingAgain(checked);
+  }, []);
 
   const navigateTo = useCallback(
     (nextView: AppView, options?: { quizSignature?: string | null; replace?: boolean }) => {
@@ -103,6 +115,9 @@ export function App() {
   }, []);
 
   const handleOpenHelp = useCallback(() => {
+    const persisted = loadOnboardingSeen();
+    dontShowOnboardingRef.current = persisted;
+    setDontShowOnboardingAgain(persisted);
     settingsHistoryPushedRef.current = false;
     setSettingsOpen(false);
     setHelpOpen(true);
@@ -119,7 +134,7 @@ export function App() {
   }, []);
 
   const handleCloseHelp = useCallback(() => {
-    markOnboardingSeen();
+    applyOnboardingDismissPreference(dontShowOnboardingRef.current);
     setHelpOpen(false);
     if (typeof window === 'undefined') return;
     if (helpHistoryPushedRef.current && readAppHistoryState(window.history.state).helpModal) {
@@ -175,7 +190,7 @@ export function App() {
 
       const helpModalOpen = Boolean(historyState.helpModal);
       if (helpHistoryPushedRef.current && !helpModalOpen) {
-        markOnboardingSeen();
+        applyOnboardingDismissPreference(dontShowOnboardingRef.current);
       }
       helpHistoryPushedRef.current = helpModalOpen;
       setHelpOpen(helpModalOpen);
@@ -251,19 +266,13 @@ export function App() {
   return (
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-hidden bg-slate-50 text-slate-900">
       <header className="no-print sticky top-0 z-20 w-full max-w-full overflow-x-hidden border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div
-          className={`mx-auto flex max-w-7xl min-w-0 gap-2 px-3 py-2 sm:px-6 sm:py-3 lg:px-8 ${
-            isHome
-              ? 'flex-row items-center justify-between'
-              : 'flex-col md:flex-row md:items-center md:justify-between'
-          }`}
-        >
+        <div className="mx-auto flex max-w-7xl min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6 sm:py-3 lg:flex-nowrap lg:px-8">
           <button
             type="button"
             onClick={() => navigateTo('home')}
             title={isHome ? undefined : 'חזרה למסך הבית'}
             aria-label={isHome ? 'בודק מבחנים אמריקאיים' : 'חזרה למסך הבית'}
-            className="flex min-w-0 items-center gap-2.5 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:gap-3"
+            className="order-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:gap-3 lg:flex-initial"
           >
             <div
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white sm:h-10 sm:w-10 sm:rounded-xl"
@@ -292,101 +301,95 @@ export function App() {
             </div>
           </button>
 
-          <div
-            className={`flex min-w-0 max-w-full items-center gap-1.5 sm:gap-2 ${
-              isHome ? 'shrink-0' : 'w-full md:w-auto'
-            }`}
-          >
-            {!isHome && (
-              <>
+          {!isHome && (
+            <div className="order-3 flex w-full min-w-0 items-center gap-1.5 sm:gap-2 lg:order-2 lg:mr-auto lg:w-auto">
+              <button
+                type="button"
+                onClick={() => navigateTo('home')}
+                aria-label="מסך הבית"
+                title="מסך הבית"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-10"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-4 w-4 sm:h-5 sm:w-5"
+                  aria-hidden="true"
+                >
+                  <path d="M3 10.5 12 3l9 7.5" />
+                  <path d="M5 9.5V20a1 1 0 0 0 1 1h4.5v-6h3v6H18a1 1 0 0 0 1-1V9.5" />
+                </svg>
+              </button>
+
+              <nav
+                className="flex min-w-0 flex-1 items-center rounded-xl bg-slate-100 p-0.5 sm:p-1 lg:flex-none"
+                aria-label="ניווט ראשי"
+              >
                 <button
                   type="button"
-                  onClick={() => navigateTo('home')}
-                  aria-label="מסך הבית"
-                  title="מסך הבית"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-10"
+                  onClick={() => navigateTo('classes')}
+                  className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm lg:flex-none ${
+                    activeView === 'classes'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
                 >
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="h-4 w-4 sm:h-5 sm:w-5"
-                    aria-hidden="true"
-                  >
-                    <path d="M3 10.5 12 3l9 7.5" />
-                    <path d="M5 9.5V20a1 1 0 0 0 1 1h4.5v-6h3v6H18a1 1 0 0 0 1-1V9.5" />
-                  </svg>
+                  כיתות
                 </button>
-
-                <nav
-                  className="flex min-w-0 flex-1 items-center rounded-xl bg-slate-100 p-0.5 sm:p-1 md:flex-none"
-                  aria-label="ניווט ראשי"
+                <button
+                  type="button"
+                  onClick={() => navigateTo('generate')}
+                  className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm lg:flex-none ${
+                    activeView === 'generate'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => navigateTo('classes')}
-                    className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
-                      activeView === 'classes'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    כיתות
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTo('generate')}
-                    className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
-                      activeView === 'generate'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <span className="sm:hidden">מחוון</span>
-                    <span className="hidden sm:inline">בניית מחוון</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTo('scan')}
-                    className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
-                      activeView === 'scan'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    סריקה
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTo('results')}
-                    className={`inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-semibold transition sm:gap-1.5 sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
-                      activeView === 'results'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <span>ציונים</span>
-                    {totalSavedScans > 0 && (
-                      <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] leading-none font-extrabold text-white sm:text-[11px]">
-                        {totalSavedScans}
-                      </span>
-                    )}
-                  </button>
-                </nav>
-              </>
-            )}
+                  <span className="sm:hidden">מחוון</span>
+                  <span className="hidden sm:inline">בניית מחוון</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('scan')}
+                  className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm lg:flex-none ${
+                    activeView === 'scan'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  סריקה
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('results')}
+                  className={`inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-semibold transition sm:gap-1.5 sm:px-3.5 sm:py-2 sm:text-sm lg:flex-none ${
+                    activeView === 'results'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <span>ציונים</span>
+                  {totalSavedScans > 0 && (
+                    <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] leading-none font-extrabold text-white sm:text-[11px]">
+                      {totalSavedScans}
+                    </span>
+                  )}
+                </button>
+              </nav>
+            </div>
+          )}
 
+          <div className="order-2 flex shrink-0 items-center gap-1.5 sm:gap-2 lg:order-3">
             <button
               type="button"
               onClick={handleOpenHelp}
               aria-label="עזרה ומדריך שימוש"
               title="עזרה ומדריך שימוש"
-              className={`flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-auto sm:px-3 ${
-                isHome ? 'px-2.5' : 'w-9'
-              }`}
+              className="flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 text-indigo-800 shadow-2xs transition hover:bg-indigo-100 hover:text-indigo-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 sm:h-10 sm:px-3"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -395,18 +398,14 @@ export function App() {
                 strokeWidth="2.1"
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                className="h-4 w-4 sm:h-5 sm:w-5"
+                className="h-4 w-4 shrink-0 sm:h-5 sm:w-5"
                 aria-hidden="true"
               >
                 <circle cx="12" cy="12" r="10" />
                 <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
                 <line x1="12" y1="17" x2="12.01" y2="17" />
               </svg>
-              <span
-                className={`${isHome ? 'inline' : 'hidden sm:inline'} text-xs font-bold sm:text-sm`}
-              >
-                עזרה
-              </span>
+              <span className="text-xs font-bold sm:text-sm">עזרה</span>
             </button>
 
             <button
@@ -635,7 +634,12 @@ export function App() {
         onDataChanged={handleDataChangedFromSettings}
       />
 
-      <HelpModal open={helpOpen} onClose={handleCloseHelp} />
+      <HelpModal
+        open={helpOpen}
+        dontShowAgain={dontShowOnboardingAgain}
+        onDontShowAgainChange={handleDontShowOnboardingChange}
+        onClose={handleCloseHelp}
+      />
     </div>
   );
 }
