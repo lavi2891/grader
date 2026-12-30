@@ -1,17 +1,36 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClassesView } from './classes/ClassesView';
 import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
 import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
+import {
+  buildHashRoute,
+  parseHashRoute,
+  readAppHistoryState,
+  type AppHistoryState,
+  type AppView,
+  type ParsedHashRoute,
+} from './shared/hashRouter';
 import { getGraderStore } from './storage/db';
 
-type AppTab = 'classes' | 'generate' | 'scan' | 'results';
-type AppView = 'home' | AppTab;
+function getInitialRoute(): ParsedHashRoute {
+  if (typeof window === 'undefined') {
+    return { view: 'home', quizSignature: null };
+  }
+  return parseHashRoute(window.location.hash);
+}
 
 export function App() {
-  const [activeView, setActiveView] = useState<AppView>('home');
-  const [activeSessionSignature, setActiveSessionSignature] = useState<string | null>(null);
+  const [initialRoute] = useState<ParsedHashRoute>(getInitialRoute);
+  const [activeView, setActiveView] = useState<AppView>(initialRoute.view);
+  const [activeSessionSignature, setActiveSessionSignature] = useState<string | null>(() => {
+    if (initialRoute.quizSignature) return initialRoute.quizSignature;
+    if (typeof window !== 'undefined') {
+      return readAppHistoryState(window.history.state).quizSignature ?? null;
+    }
+    return null;
+  });
   const [totalSavedScans, setTotalSavedScans] = useState(0);
   const [savedClassesCount, setSavedClassesCount] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -19,6 +38,119 @@ export function App() {
   const [preselectedClassForGenerator, setPreselectedClassForGenerator] = useState<string | null>(
     null
   );
+
+  const settingsHistoryPushedRef = useRef(false);
+  const isFirstViewRenderRef = useRef(true);
+
+  const navigateTo = useCallback(
+    (nextView: AppView, options?: { quizSignature?: string | null; replace?: boolean }) => {
+      const nextHash = buildHashRoute(nextView);
+      const nextState: AppHistoryState =
+        nextView === 'results' && options?.quizSignature
+          ? { quizSignature: options.quizSignature }
+          : {};
+
+      setActiveView(nextView);
+      settingsHistoryPushedRef.current = false;
+      setSettingsOpen(false);
+
+      if (typeof window === 'undefined') return;
+
+      const isSameHash = window.location.hash === nextHash;
+      if (options?.replace || isSameHash) {
+        window.history.replaceState(nextState, '', nextHash);
+      } else {
+        window.history.pushState(nextState, '', nextHash);
+      }
+    },
+    []
+  );
+
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+    if (typeof window === 'undefined') return;
+    const currentState = readAppHistoryState(window.history.state);
+    if (!currentState.settingsModal) {
+      const modalState: AppHistoryState = {
+        ...(currentState.quizSignature ? { quizSignature: currentState.quizSignature } : {}),
+        settingsModal: true,
+      };
+      window.history.pushState(modalState, '', window.location.href);
+      settingsHistoryPushedRef.current = true;
+    }
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (typeof window === 'undefined') return;
+    if (
+      settingsHistoryPushedRef.current &&
+      readAppHistoryState(window.history.state).settingsModal
+    ) {
+      settingsHistoryPushedRef.current = false;
+      window.history.back();
+    } else {
+      settingsHistoryPushedRef.current = false;
+    }
+  }, []);
+
+  // Normalize initial hash and sync state with browser Back/Forward & direct hash edits
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const canonicalInitialHash = buildHashRoute(initialRoute.view, {
+      quizSignature: initialRoute.quizSignature,
+    });
+    const initialHistoryState = readAppHistoryState(window.history.state);
+    if (window.location.hash !== canonicalInitialHash || initialHistoryState.settingsModal) {
+      const cleanedState: AppHistoryState = initialHistoryState.quizSignature
+        ? { quizSignature: initialHistoryState.quizSignature }
+        : {};
+      window.history.replaceState(cleanedState, '', canonicalInitialHash);
+    }
+
+    const syncFromLocation = () => {
+      const parsed = parseHashRoute(window.location.hash);
+      const historyState = readAppHistoryState(window.history.state);
+
+      const canonicalHash = buildHashRoute(parsed.view, {
+        quizSignature: parsed.quizSignature,
+      });
+      if (window.location.hash !== canonicalHash) {
+        window.history.replaceState(window.history.state, '', canonicalHash);
+      }
+
+      setActiveView(parsed.view);
+
+      if (parsed.view === 'results') {
+        const resolvedSig = parsed.quizSignature ?? historyState.quizSignature ?? null;
+        if (resolvedSig) {
+          setActiveSessionSignature(resolvedSig);
+        }
+      }
+
+      const modalOpen = Boolean(historyState.settingsModal);
+      settingsHistoryPushedRef.current = modalOpen;
+      setSettingsOpen(modalOpen);
+    };
+
+    window.addEventListener('popstate', syncFromLocation);
+    window.addEventListener('hashchange', syncFromLocation);
+    return () => {
+      window.removeEventListener('popstate', syncFromLocation);
+      window.removeEventListener('hashchange', syncFromLocation);
+    };
+  }, [initialRoute]);
+
+  useEffect(() => {
+    if (isFirstViewRenderRef.current) {
+      isFirstViewRenderRef.current = false;
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+  }, [activeView]);
 
   const refreshSavedCount = useCallback(async () => {
     try {
@@ -53,13 +185,13 @@ export function App() {
 
   function handleOpenClassResults(signature: string) {
     setActiveSessionSignature(signature);
-    setActiveView('results');
+    navigateTo('results', { quizSignature: signature });
     void refreshSavedCount();
   }
 
   function handleCreateQuizForClass(rosterId: string) {
     setPreselectedClassForGenerator(rosterId);
-    setActiveView('generate');
+    navigateTo('generate');
   }
 
   function handleDataChangedFromSettings() {
@@ -81,7 +213,7 @@ export function App() {
         >
           <button
             type="button"
-            onClick={() => setActiveView('home')}
+            onClick={() => navigateTo('home')}
             title={isHome ? undefined : 'חזרה למסך הבית'}
             aria-label={isHome ? 'בודק מבחנים אמריקאיים' : 'חזרה למסך הבית'}
             className="flex min-w-0 items-center gap-2.5 rounded-xl text-right transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:gap-3"
@@ -122,7 +254,7 @@ export function App() {
               <>
                 <button
                   type="button"
-                  onClick={() => setActiveView('home')}
+                  onClick={() => navigateTo('home')}
                   aria-label="מסך הבית"
                   title="מסך הבית"
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-10"
@@ -148,7 +280,7 @@ export function App() {
                 >
                   <button
                     type="button"
-                    onClick={() => setActiveView('classes')}
+                    onClick={() => navigateTo('classes')}
                     className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'classes'
                         ? 'bg-white text-slate-900 shadow-xs'
@@ -159,7 +291,7 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveView('generate')}
+                    onClick={() => navigateTo('generate')}
                     className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'generate'
                         ? 'bg-white text-slate-900 shadow-xs'
@@ -171,7 +303,7 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveView('scan')}
+                    onClick={() => navigateTo('scan')}
                     className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-semibold transition sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'scan'
                         ? 'bg-white text-slate-900 shadow-xs'
@@ -182,7 +314,7 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveView('results')}
+                    onClick={() => navigateTo('results')}
                     className={`inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-semibold transition sm:gap-1.5 sm:px-3.5 sm:py-2 sm:text-sm md:flex-none ${
                       activeView === 'results'
                         ? 'bg-white text-slate-900 shadow-xs'
@@ -202,7 +334,7 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={handleOpenSettings}
               aria-label="הגדרות וגיבוי"
               title="הגדרות וגיבוי מקומי"
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:h-10 sm:w-10"
@@ -245,7 +377,7 @@ export function App() {
               {/* 1. Classes */}
               <button
                 type="button"
-                onClick={() => setActiveView('classes')}
+                onClick={() => navigateTo('classes')}
                 className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-blue-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
               >
                 {savedClassesCount > 0 && (
@@ -283,7 +415,7 @@ export function App() {
               {/* 2. Generator */}
               <button
                 type="button"
-                onClick={() => setActiveView('generate')}
+                onClick={() => navigateTo('generate')}
                 className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-indigo-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
               >
                 <div
@@ -318,7 +450,7 @@ export function App() {
               {/* 3. Scanner */}
               <button
                 type="button"
-                onClick={() => setActiveView('scan')}
+                onClick={() => navigateTo('scan')}
                 className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-emerald-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
               >
                 <div
@@ -349,7 +481,7 @@ export function App() {
               {/* 4. Grades */}
               <button
                 type="button"
-                onClick={() => setActiveView('results')}
+                onClick={() => navigateTo('results')}
                 className="group relative flex min-h-[168px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm transition hover:-translate-y-0.5 hover:border-amber-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-600 active:scale-[0.99] sm:min-h-[205px] sm:p-7"
               >
                 {totalSavedScans > 0 && (
@@ -398,7 +530,7 @@ export function App() {
           <GeneratorView
             initialClassId={preselectedClassForGenerator}
             onClearInitialClass={() => setPreselectedClassForGenerator(null)}
-            onGoToClasses={() => setActiveView('classes')}
+            onGoToClasses={() => navigateTo('classes')}
             dataVersion={dataVersion}
           />
         )}
@@ -413,7 +545,7 @@ export function App() {
           <ClassResultsView
             selectedSessionSignature={activeSessionSignature}
             onSelectSession={setActiveSessionSignature}
-            onGoToScanner={() => setActiveView('scan')}
+            onGoToScanner={() => navigateTo('scan')}
             onSessionsChanged={() => void refreshSavedCount()}
             dataVersion={dataVersion}
           />
@@ -422,7 +554,7 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={handleCloseSettings}
         onDataChanged={handleDataChangedFromSettings}
       />
     </div>

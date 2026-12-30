@@ -880,17 +880,22 @@ export function ClassResultsView({
         dividerBefore: idx === 0 && !safeQuizUrl,
       })
     ),
-    {
-      id: 'toggle-archive-quiz',
-      label: activeSession.archived ? 'שחזר מארכיון' : 'העבר לארכיון',
-      dividerBefore: true,
-      disabled: isUpdatingArchive,
-      onSelect: () => void handleSetSessionArchived(!activeSession.archived),
-    },
+    ...(activeSession.archived
+      ? [
+          {
+            id: 'restore-archive-quiz',
+            label: 'שחזר מארכיון',
+            dividerBefore: true,
+            disabled: isUpdatingArchive,
+            onSelect: () => void handleSetSessionArchived(false),
+          } satisfies ActionMenuItem,
+        ]
+      : []),
     {
       id: 'delete-quiz',
       label: 'מחיקת מבחן',
       danger: true,
+      dividerBefore: !activeSession.archived,
       onSelect: () => {
         setRenameOpen(false);
         setConfirmDeleteSession(true);
@@ -1058,6 +1063,17 @@ export function ClassResultsView({
           >
             + סרוק דף נוסף
           </button>
+
+          {!activeSession.archived && (
+            <button
+              type="button"
+              disabled={isUpdatingArchive}
+              onClick={() => void handleSetSessionArchived(true)}
+              className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 transition hover:border-amber-300 hover:bg-amber-50 hover:text-amber-900 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+            >
+              {isUpdatingArchive ? 'מעביר לארכיון...' : 'העבר לארכיון'}
+            </button>
+          )}
         </div>
 
         {/* Inline Rename Quiz Bar (opened from quiz ⋮ menu) */}
