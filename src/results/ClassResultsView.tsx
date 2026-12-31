@@ -34,6 +34,7 @@ import {
   type SessionSummary,
 } from '../storage/db';
 import { getSessionKeyForVersion, getSessionVersionAdjustments } from '../storage/signature';
+import { buildAiAnalysisExport } from './aiAnalysisExport';
 import {
   WEAK_QUESTION_THRESHOLD_PERCENT,
   computeClassSummary,
@@ -100,6 +101,8 @@ export function ClassResultsView({
   const [showWeakOnly, setShowWeakOnly] = useState(false);
   const [itemVersionFilter, setItemVersionFilter] = useState<'all' | OptionIndex>('all');
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [aiCopyState, setAiCopyState] = useState<'idle' | 'copied'>('idle');
+  const aiCopyResetTimerRef = useRef<number | null>(null);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
 
@@ -216,7 +219,20 @@ export function ClassResultsView({
     setConfirmDeleteRowId(null);
     setAdjustmentVersionTab(0);
     setWeightInputDrafts({});
+    setAiCopyState('idle');
+    if (aiCopyResetTimerRef.current !== null) {
+      window.clearTimeout(aiCopyResetTimerRef.current);
+      aiCopyResetTimerRef.current = null;
+    }
   }, [selectedSessionSignature]);
+
+  useEffect(() => {
+    return () => {
+      if (aiCopyResetTimerRef.current !== null) {
+        window.clearTimeout(aiCopyResetTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeSessions = useMemo(() => sessions.filter((s) => !s.archived), [sessions]);
   const archivedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archived)), [sessions]);
@@ -731,6 +747,30 @@ export function ClassResultsView({
     setTimeout(() => setCopyFeedback(null), 4000);
   }
 
+  async function handleCopyAiAnalysis() {
+    if (!activeSession || records.length === 0) return;
+    if (aiCopyResetTimerRef.current !== null) {
+      window.clearTimeout(aiCopyResetTimerRef.current);
+      aiCopyResetTimerRef.current = null;
+    }
+
+    const analysisText = buildAiAnalysisExport(activeSession, records);
+    if (!analysisText) return;
+
+    const ok = await copyTextToClipboard(analysisText);
+    if (ok) {
+      setErrorMessage(null);
+      setAiCopyState('copied');
+      aiCopyResetTimerRef.current = window.setTimeout(() => {
+        setAiCopyState('idle');
+        aiCopyResetTimerRef.current = null;
+      }, 2000);
+    } else {
+      setAiCopyState('idle');
+      setErrorMessage('לא ניתן להעתיק אוטומטית בדפדפן זה.');
+    }
+  }
+
   if (isLoading && sessions.length === 0) {
     return (
       <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
@@ -1054,6 +1094,39 @@ export function ClassResultsView({
             className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             העתק טבלה
+          </button>
+
+          <button
+            type="button"
+            disabled={records.length === 0}
+            onClick={() => void handleCopyAiAnalysis()}
+            title="העתק סיכום אנונימי של תוצאות הבוחן להדבקה ב-AI (ללא שמות תלמידים)"
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+              aiCopyState === 'copied'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-800'
+            }`}
+          >
+            {aiCopyState === 'copied' ? (
+              <span>הועתק! ✓</span>
+            ) : (
+              <>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-4 w-4 shrink-0"
+                  aria-hidden="true"
+                >
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span>העתק ניתוח ל-AI</span>
+              </>
+            )}
           </button>
 
           <button
