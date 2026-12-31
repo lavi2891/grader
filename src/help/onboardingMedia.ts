@@ -1,30 +1,30 @@
-export interface DemoScreenshot {
+export interface OnboardingScreenshot {
   src: string;
   alt: string;
   caption?: string;
 }
 
-export interface HelpDemoConfig {
-  /** Optional http/https URL to a demo video or walkthrough guide. Leave empty to hide. */
+export interface OnboardingMediaConfig {
+  /** Optional http/https URL to a short demo video or interactive walkthrough. Leave empty to hide. */
   demoUrl: string;
-  /** Button label shown when `demoUrl` is configured. */
+  /** Label shown on the demo link button when `demoUrl` is configured. */
   demoLinkLabel: string;
-  /** Optional preview screenshots to render inside the help modal. Leave empty to hide. */
-  screenshots: readonly DemoScreenshot[];
+  /** Optional 2–3 preview screenshots for the onboarding modal. Leave empty to hide. */
+  screenshots: readonly OnboardingScreenshot[];
 }
 
-export interface ResolvedHelpDemoContent {
+export interface ResolvedOnboardingMedia {
   hasContent: boolean;
   safeDemoUrl: string | null;
   demoLinkLabel: string;
-  screenshots: DemoScreenshot[];
+  screenshots: OnboardingScreenshot[];
 }
 
 /**
- * Configure a demo video/guide link and/or preview screenshots here.
- * When left empty, the demo section is hidden gracefully from the Help modal.
+ * Configurable optional screenshots (2–3 items) and demo video/guide link for the
+ * short Welcome / Onboarding modal. When left empty, nothing renders for the media slot.
  */
-export const HELP_DEMO_CONFIG: HelpDemoConfig = {
+export const ONBOARDING_MEDIA_CONFIG: OnboardingMediaConfig = {
   demoUrl: '',
   demoLinkLabel: 'צפייה בסרטון הדגמה קצר',
   screenshots: [],
@@ -45,12 +45,12 @@ function sanitizeExternalHttpUrl(rawUrl: string): string | null {
 }
 
 /**
- * Validates configured demo URL (http/https only) and filters usable screenshots.
- * Returns `hasContent: false` when nothing valid is configured so the UI hides the section cleanly.
+ * Validates the configured demo URL (http/https only) and filters usable screenshots.
+ * Returns `hasContent: false` when empty so the Onboarding modal renders nothing for this slot.
  */
-export function resolveHelpDemoContent(
-  config: HelpDemoConfig = HELP_DEMO_CONFIG
-): ResolvedHelpDemoContent {
+export function resolveOnboardingMedia(
+  config: OnboardingMediaConfig = ONBOARDING_MEDIA_CONFIG
+): ResolvedOnboardingMedia {
   const safeDemoUrl = sanitizeExternalHttpUrl(config.demoUrl);
   const screenshots = config.screenshots
     .map((item) => ({

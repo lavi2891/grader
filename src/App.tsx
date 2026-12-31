@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ClassesView } from './classes/ClassesView';
-import { HelpModal } from './components/HelpModal';
+import { DetailedGuideModal } from './components/DetailedGuideModal';
+import { OnboardingModal } from './components/OnboardingModal';
 import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
-import {
-  applyOnboardingDismissPreference,
-  loadOnboardingSeen,
-} from './help/onboardingStorage';
+import { createOnboardingFlowActions } from './help/helpFlow';
+import { loadOnboardingSeen } from './help/onboardingStorage';
 import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
 import {
@@ -42,14 +41,15 @@ export function App() {
   const [dontShowOnboardingAgain, setDontShowOnboardingAgain] = useState<boolean>(() =>
     loadOnboardingSeen()
   );
-  const [helpOpen, setHelpOpen] = useState<boolean>(() => !loadOnboardingSeen());
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !loadOnboardingSeen());
+  const [detailedGuideOpen, setDetailedGuideOpen] = useState(false);
   const [dataVersion, setDataVersion] = useState(0);
   const [preselectedClassForGenerator, setPreselectedClassForGenerator] = useState<string | null>(
     null
   );
 
   const settingsHistoryPushedRef = useRef(false);
-  const helpHistoryPushedRef = useRef(false);
+  const guideHistoryPushedRef = useRef(false);
   const dontShowOnboardingRef = useRef(dontShowOnboardingAgain);
   const isFirstViewRenderRef = useRef(true);
 
@@ -69,8 +69,9 @@ export function App() {
       setActiveView(nextView);
       settingsHistoryPushedRef.current = false;
       setSettingsOpen(false);
-      helpHistoryPushedRef.current = false;
-      setHelpOpen(false);
+      guideHistoryPushedRef.current = false;
+      setDetailedGuideOpen(false);
+      setOnboardingOpen(false);
 
       if (typeof window === 'undefined') return;
 
@@ -85,8 +86,9 @@ export function App() {
   );
 
   const handleOpenSettings = useCallback(() => {
-    helpHistoryPushedRef.current = false;
-    setHelpOpen(false);
+    guideHistoryPushedRef.current = false;
+    setDetailedGuideOpen(false);
+    setOnboardingOpen(false);
     setSettingsOpen(true);
     if (typeof window === 'undefined') return;
     const currentState = readAppHistoryState(window.history.state);
@@ -114,13 +116,11 @@ export function App() {
     }
   }, []);
 
-  const handleOpenHelp = useCallback(() => {
-    const persisted = loadOnboardingSeen();
-    dontShowOnboardingRef.current = persisted;
-    setDontShowOnboardingAgain(persisted);
+  const handleOpenDetailedGuide = useCallback(() => {
     settingsHistoryPushedRef.current = false;
     setSettingsOpen(false);
-    setHelpOpen(true);
+    setOnboardingOpen(false);
+    setDetailedGuideOpen(true);
     if (typeof window === 'undefined') return;
     const currentState = readAppHistoryState(window.history.state);
     if (!currentState.helpModal) {
@@ -129,21 +129,42 @@ export function App() {
         helpModal: true,
       };
       window.history.pushState(modalState, '', window.location.href);
-      helpHistoryPushedRef.current = true;
+      guideHistoryPushedRef.current = true;
     }
   }, []);
 
-  const handleCloseHelp = useCallback(() => {
-    applyOnboardingDismissPreference(dontShowOnboardingRef.current);
-    setHelpOpen(false);
+  const handleCloseDetailedGuide = useCallback(() => {
+    setDetailedGuideOpen(false);
     if (typeof window === 'undefined') return;
-    if (helpHistoryPushedRef.current && readAppHistoryState(window.history.state).helpModal) {
-      helpHistoryPushedRef.current = false;
+    if (guideHistoryPushedRef.current && readAppHistoryState(window.history.state).helpModal) {
+      guideHistoryPushedRef.current = false;
       window.history.back();
     } else {
-      helpHistoryPushedRef.current = false;
+      guideHistoryPushedRef.current = false;
     }
   }, []);
+
+  const onboardingFlow = useMemo(
+    () =>
+      createOnboardingFlowActions({
+        closeOnboarding: () => setOnboardingOpen(false),
+        navigateToGenerator: () => navigateTo('generate'),
+        openDetailedGuide: handleOpenDetailedGuide,
+      }),
+    [navigateTo, handleOpenDetailedGuide]
+  );
+
+  const handleCloseOnboarding = useCallback(() => {
+    onboardingFlow.dismiss(dontShowOnboardingRef.current);
+  }, [onboardingFlow]);
+
+  const handleStartBuildingFromOnboarding = useCallback(() => {
+    onboardingFlow.startBuildingKey(dontShowOnboardingRef.current);
+  }, [onboardingFlow]);
+
+  const handleSwitchOnboardingToGuide = useCallback(() => {
+    onboardingFlow.openDetailedGuide(dontShowOnboardingRef.current);
+  }, [onboardingFlow]);
 
   // Normalize initial hash and sync state with browser Back/Forward & direct hash edits
   useEffect(() => {
@@ -188,12 +209,9 @@ export function App() {
       settingsHistoryPushedRef.current = settingsModalOpen;
       setSettingsOpen(settingsModalOpen);
 
-      const helpModalOpen = Boolean(historyState.helpModal);
-      if (helpHistoryPushedRef.current && !helpModalOpen) {
-        applyOnboardingDismissPreference(dontShowOnboardingRef.current);
-      }
-      helpHistoryPushedRef.current = helpModalOpen;
-      setHelpOpen(helpModalOpen);
+      const guideModalOpen = Boolean(historyState.helpModal);
+      guideHistoryPushedRef.current = guideModalOpen;
+      setDetailedGuideOpen(guideModalOpen);
     };
 
     window.addEventListener('popstate', syncFromLocation);
@@ -386,9 +404,9 @@ export function App() {
           <div className="order-2 flex shrink-0 items-center gap-1.5 sm:gap-2 lg:order-3">
             <button
               type="button"
-              onClick={handleOpenHelp}
-              aria-label="עזרה ומדריך שימוש"
-              title="עזרה ומדריך שימוש"
+              onClick={handleOpenDetailedGuide}
+              aria-label="עזרה ומדריך מפורט"
+              title="עזרה ומדריך מפורט"
               className="flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 text-indigo-800 shadow-2xs transition hover:bg-indigo-100 hover:text-indigo-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 sm:h-10 sm:px-3"
             >
               <svg
@@ -634,12 +652,16 @@ export function App() {
         onDataChanged={handleDataChangedFromSettings}
       />
 
-      <HelpModal
-        open={helpOpen}
+      <OnboardingModal
+        open={onboardingOpen}
         dontShowAgain={dontShowOnboardingAgain}
         onDontShowAgainChange={handleDontShowOnboardingChange}
-        onClose={handleCloseHelp}
+        onClose={handleCloseOnboarding}
+        onStartBuildingKey={handleStartBuildingFromOnboarding}
+        onOpenDetailedGuide={handleSwitchOnboardingToGuide}
       />
+
+      <DetailedGuideModal open={detailedGuideOpen} onClose={handleCloseDetailedGuide} />
     </div>
   );
 }
