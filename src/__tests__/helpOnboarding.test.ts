@@ -1,11 +1,16 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { DetailedGuideModal } from '../components/DetailedGuideModal';
+import { OnboardingModal } from '../components/OnboardingModal';
 import { AI_GUIDE_TEXT } from '../help/aiGuideText';
 import {
   copyTextToClipboard,
   type DocumentCopyLike,
   type FallbackTextareaLike,
 } from '../help/clipboard';
-import { HELP_DEMO_CONFIG, resolveHelpDemoContent } from '../help/demoResources';
+import { copyAiGuidePrompt, createOnboardingFlowActions } from '../help/helpFlow';
+import { ONBOARDING_MEDIA_CONFIG, resolveOnboardingMedia } from '../help/onboardingMedia';
 import {
   ONBOARDING_SEEN_KEY,
   applyOnboardingDismissPreference,
@@ -67,7 +72,7 @@ function createMockDocument(execResult: boolean | 'throw') {
   return { doc, appended, removed, execCommand };
 }
 
-describe('First-visit onboarding localStorage persistence', () => {
+describe('First-visit onboarding localStorage persistence ("אל תציג שוב")', () => {
   it('defaults to false on first visit and persists seen flag across reloads', () => {
     const storage = createMockStorage();
 
@@ -135,47 +140,170 @@ describe('First-visit onboarding localStorage persistence', () => {
   });
 });
 
-describe('Optional help demo link & screenshots config', () => {
-  it('hides demo section cleanly when default config is empty', () => {
-    const resolved = resolveHelpDemoContent(HELP_DEMO_CONFIG);
+describe('Onboarding flow actions (CTA, switch to Detailed Guide, and opt-out)', () => {
+  it('handles "התחל לבנות מחוון": closes onboarding, navigates to generator, and persists only when checked', () => {
+    const storage = createMockStorage();
+    const closeOnboarding = vi.fn();
+    const navigateToGenerator = vi.fn();
+    const openDetailedGuide = vi.fn();
+
+    const actions = createOnboardingFlowActions({
+      closeOnboarding,
+      navigateToGenerator,
+      openDetailedGuide,
+      storage,
+    });
+
+    // Click primary CTA without checking "אל תציג שוב"
+    actions.startBuildingKey(false);
+    expect(closeOnboarding).toHaveBeenCalledTimes(1);
+    expect(navigateToGenerator).toHaveBeenCalledTimes(1);
+    expect(openDetailedGuide).not.toHaveBeenCalled();
+    expect(loadOnboardingSeen(storage)).toBe(false);
+
+    // Click primary CTA with "אל תציג שוב" checked
+    actions.startBuildingKey(true);
+    expect(closeOnboarding).toHaveBeenCalledTimes(2);
+    expect(navigateToGenerator).toHaveBeenCalledTimes(2);
+    expect(loadOnboardingSeen(storage)).toBe(true);
+  });
+
+  it('handles switching from Onboarding to Detailed Guide ("למדריך המפורט ←")', () => {
+    const storage = createMockStorage();
+    const callOrder: string[] = [];
+
+    const actions = createOnboardingFlowActions({
+      closeOnboarding: () => callOrder.push('closeOnboarding'),
+      navigateToGenerator: () => callOrder.push('navigateToGenerator'),
+      openDetailedGuide: () => callOrder.push('openDetailedGuide'),
+      storage,
+    });
+
+    actions.openDetailedGuide(false);
+    expect(callOrder).toEqual(['closeOnboarding', 'openDetailedGuide']);
+    expect(loadOnboardingSeen(storage)).toBe(false);
+
+    actions.openDetailedGuide(true);
+    expect(loadOnboardingSeen(storage)).toBe(true);
+  });
+
+  it('copies AI_GUIDE_TEXT via shared copyAiGuidePrompt used by both Onboarding and Detailed Guide', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const copiedState = await copyAiGuidePrompt({ clipboard: { writeText }, doc: null });
+    expect(copiedState).toBe('copied');
+    expect(writeText).toHaveBeenCalledWith(AI_GUIDE_TEXT);
+
+    const failedState = await copyAiGuidePrompt({ clipboard: null, doc: null });
+    expect(failedState).toBe('failed');
+  });
+});
+
+describe('Optional onboardingMedia config & modal rendering', () => {
+  it('hides media slot cleanly when default config is empty', () => {
+    const resolved = resolveOnboardingMedia(ONBOARDING_MEDIA_CONFIG);
     expect(resolved.hasContent).toBe(false);
     expect(resolved.safeDemoUrl).toBeNull();
     expect(resolved.screenshots).toEqual([]);
+
+    const html = renderToStaticMarkup(
+      createElement(OnboardingModal, {
+        open: true,
+        dontShowAgain: false,
+        onDontShowAgainChange: () => {},
+        onClose: () => {},
+        onStartBuildingKey: () => {},
+        onOpenDetailedGuide: () => {},
+      })
+    );
+
+    // Core onboarding elements present
+    expect(html).toContain('בודק מבחנים אמריקאיים מהטלפון');
+    expect(html).toContain('סורקים כיתה שלמה בדקות — ומזהים מיד איפה הכיתה נפלה.');
+    expect(html).toContain('האתר לא כותב את השאלות');
+    expect(html).toContain('בונים מחוון');
+    expect(html).toContain('סורקים');
+    expect(html).toContain('מנתחים ציונים');
+    expect(html).toContain('התחל לבנות מחוון');
+    expect(html).toContain('העתק הנחיות לבניית בוחן ב-AI');
+    expect(html).toContain('למדריך המפורט ←');
+    expect(html).toContain('אל תציג שוב');
+
+    // Empty media slot renders nothing
+    expect(html).not.toContain('הדגמה והצצה למסכים');
+    expect(html).not.toContain('<img');
   });
 
-  it('accepts valid http/https demo URLs and rejects unsafe protocols', () => {
-    const safe = resolveHelpDemoContent({
-      demoUrl: 'https://youtu.be/example-demo',
-      demoLinkLabel: 'צפייה בהדגמה',
-      screenshots: [],
-    });
-    expect(safe.hasContent).toBe(true);
-    expect(safe.safeDemoUrl).toBe('https://youtu.be/example-demo');
-    expect(safe.demoLinkLabel).toBe('צפייה בהדגמה');
-
-    const unsafe = resolveHelpDemoContent({
+  it('validates http/https demo URL, rejects unsafe protocols, and renders populated screenshots cleanly', () => {
+    const unsafe = resolveOnboardingMedia({
       demoUrl: 'javascript:alert(1)',
       demoLinkLabel: 'bad',
       screenshots: [],
     });
     expect(unsafe.hasContent).toBe(false);
     expect(unsafe.safeDemoUrl).toBeNull();
-  });
 
-  it('filters usable screenshots and trims captions', () => {
-    const resolved = resolveHelpDemoContent({
-      demoUrl: '',
-      demoLinkLabel: '',
+    const populatedConfig = {
+      demoUrl: 'https://youtu.be/example-demo',
+      demoLinkLabel: 'צפייה בהדגמה קצרה',
       screenshots: [
         { src: '  ./demo/scan.png  ', alt: 'מסך סריקה', caption: '  סריקה מהטלפון  ' },
+        { src: './demo/analytics.png', alt: 'ניתוח שאלות', caption: 'זיהוי שאלות חלשות' },
         { src: '   ', alt: 'חסר קישור' },
-        { src: './demo/results.png', alt: '  ' },
       ],
-    });
+    };
+
+    const resolved = resolveOnboardingMedia(populatedConfig);
     expect(resolved.hasContent).toBe(true);
+    expect(resolved.safeDemoUrl).toBe('https://youtu.be/example-demo');
     expect(resolved.screenshots).toEqual([
       { src: './demo/scan.png', alt: 'מסך סריקה', caption: 'סריקה מהטלפון' },
+      { src: './demo/analytics.png', alt: 'ניתוח שאלות', caption: 'זיהוי שאלות חלשות' },
     ]);
+
+    const html = renderToStaticMarkup(
+      createElement(OnboardingModal, {
+        open: true,
+        dontShowAgain: true,
+        onDontShowAgainChange: () => {},
+        onClose: () => {},
+        onStartBuildingKey: () => {},
+        onOpenDetailedGuide: () => {},
+        mediaConfig: populatedConfig,
+      })
+    );
+
+    expect(html).toContain('הדגמה והצצה למסכים');
+    expect(html).toContain('src="./demo/scan.png"');
+    expect(html).toContain('src="./demo/analytics.png"');
+    expect(html).toContain('href="https://youtu.be/example-demo"');
+    expect(html).toContain('צפייה בהדגמה קצרה');
+  });
+
+  it('renders DetailedGuideModal with full tab feature map, AI guide button, preview toggle, and close button', () => {
+    const html = renderToStaticMarkup(
+      createElement(DetailedGuideModal, {
+        open: true,
+        onClose: () => {},
+      })
+    );
+
+    expect(html).toContain('מדריך מפורט — סורק הבחנים (OMR)');
+    expect(html).toContain('מה יש, מה אין ופרטיות מקומית');
+    expect(html).toContain('בניית מחוון');
+    expect(html).toContain('הדבקת מפתח טקסטואלי');
+    expect(html).toContain('סריקה');
+    expect(html).toContain('סריקה גמישה');
+    expect(html).toContain('צלם עכשיו');
+    expect(html).toContain('ציונים');
+    expect(html).toContain('התאמת שאלות / ביטול שאלה');
+    expect(html).toContain('ניתוח שאלות ומסיחים');
+    expect(html).toContain('ייצוא למשו״ב');
+    expect(html).toContain('כיתות');
+    expect(html).toContain('הגדרות וגיבוי');
+    expect(html).toContain('ייצוא גיבוי (JSON)');
+    expect(html).toContain('העתק מדריך ל-AI');
+    expect(html).toContain('הצג את הטקסט המועתק');
+    expect(html).toContain('סגור וחזור');
   });
 });
 
