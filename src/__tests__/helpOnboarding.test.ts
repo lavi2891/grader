@@ -1,7 +1,8 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { DetailedGuideModal } from '../components/DetailedGuideModal';
+import { App } from '../App';
+import { DetailedGuidePage } from '../components/DetailedGuidePage';
 import { OnboardingModal } from '../components/OnboardingModal';
 import { AI_GUIDE_TEXT } from '../help/aiGuideText';
 import {
@@ -10,7 +11,12 @@ import {
   type FallbackTextareaLike,
 } from '../help/clipboard';
 import { copyAiGuidePrompt, createOnboardingFlowActions } from '../help/helpFlow';
-import { ONBOARDING_MEDIA_CONFIG, resolveOnboardingMedia } from '../help/onboardingMedia';
+import {
+  GUIDE_SECTION_MEDIA,
+  ONBOARDING_MEDIA_CONFIG,
+  resolveGuideSectionScreenshots,
+  resolveOnboardingMedia,
+} from '../help/onboardingMedia';
 import {
   ONBOARDING_SEEN_KEY,
   applyOnboardingDismissPreference,
@@ -18,6 +24,7 @@ import {
   markOnboardingSeen,
   saveOnboardingSeen,
 } from '../help/onboardingStorage';
+import { buildHashRoute, parseHashRoute } from '../shared/hashRouter';
 
 function createMockStorage() {
   const map = new Map<string, string>();
@@ -140,7 +147,7 @@ describe('First-visit onboarding localStorage persistence ("אל תציג שוב
   });
 });
 
-describe('Onboarding flow actions (CTA, switch to Detailed Guide, and opt-out)', () => {
+describe('Onboarding flow actions (CTA, switch to full-page Detailed Guide, and opt-out)', () => {
   it('handles "התחל לבנות מחוון": closes onboarding, navigates to generator, and persists only when checked', () => {
     const storage = createMockStorage();
     const closeOnboarding = vi.fn();
@@ -168,26 +175,45 @@ describe('Onboarding flow actions (CTA, switch to Detailed Guide, and opt-out)',
     expect(loadOnboardingSeen(storage)).toBe(true);
   });
 
-  it('handles switching from Onboarding to Detailed Guide ("למדריך המפורט ←")', () => {
+  it('handles "למדריך המפורט ←" navigating to full-page Detailed Guide (#/guide) and returning cleanly', () => {
     const storage = createMockStorage();
-    const callOrder: string[] = [];
+    let currentView = parseHashRoute('#/scan').view;
+    let onboardingVisible = true;
+    const historyStack: string[] = ['#/scan'];
 
     const actions = createOnboardingFlowActions({
-      closeOnboarding: () => callOrder.push('closeOnboarding'),
-      navigateToGenerator: () => callOrder.push('navigateToGenerator'),
-      openDetailedGuide: () => callOrder.push('openDetailedGuide'),
+      closeOnboarding: () => {
+        onboardingVisible = false;
+      },
+      navigateToGenerator: () => {
+        currentView = 'generate';
+        historyStack.push(buildHashRoute('generate'));
+      },
+      openDetailedGuide: () => {
+        currentView = 'guide';
+        historyStack.push(buildHashRoute('guide'));
+      },
       storage,
     });
 
     actions.openDetailedGuide(false);
-    expect(callOrder).toEqual(['closeOnboarding', 'openDetailedGuide']);
+    expect(onboardingVisible).toBe(false);
+    expect(currentView).toBe('guide');
+    expect(historyStack).toEqual(['#/scan', '#/guide']);
     expect(loadOnboardingSeen(storage)).toBe(false);
 
+    // Simulating "← חזרה לאפליקציה" / browser Back returns cleanly to previous route
+    historyStack.pop();
+    currentView = parseHashRoute(historyStack[historyStack.length - 1] ?? '#/').view;
+    expect(currentView).toBe('scan');
+
+    // Re-opening onboarding and switching with "אל תציג שוב" checked persists dismissal
     actions.openDetailedGuide(true);
+    expect(currentView).toBe('guide');
     expect(loadOnboardingSeen(storage)).toBe(true);
   });
 
-  it('copies AI_GUIDE_TEXT via shared copyAiGuidePrompt used by both Onboarding and Detailed Guide', async () => {
+  it('copies AI_GUIDE_TEXT via shared copyAiGuidePrompt used by both OnboardingModal and DetailedGuidePage', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const copiedState = await copyAiGuidePrompt({ clipboard: { writeText }, doc: null });
     expect(copiedState).toBe('copied');
@@ -198,8 +224,8 @@ describe('Onboarding flow actions (CTA, switch to Detailed Guide, and opt-out)',
   });
 });
 
-describe('Optional onboardingMedia config & modal rendering', () => {
-  it('hides media slot cleanly when default config is empty', () => {
+describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePage rendering', () => {
+  it('renders crisp marketing copy, 3-step strip, subtle bottom disclaimer, and hides empty media slot', () => {
     const resolved = resolveOnboardingMedia(ONBOARDING_MEDIA_CONFIG);
     expect(resolved.hasContent).toBe(false);
     expect(resolved.safeDemoUrl).toBeNull();
@@ -216,24 +242,47 @@ describe('Optional onboardingMedia config & modal rendering', () => {
       })
     );
 
-    // Core onboarding elements present
-    expect(html).toContain('בודק מבחנים אמריקאיים מהטלפון');
-    expect(html).toContain('סורקים כיתה שלמה בדקות — ומזהים מיד איפה הכיתה נפלה.');
-    expect(html).toContain('האתר לא כותב את השאלות');
+    // Updated marketing headline & subheadline
+    expect(html).toContain('בדיקת בחנים אמריקאיים תוך שתי דקות.');
+    expect(html).toContain('ללא צורך בהרשמה. בונים מחוון, סורקים מהפלאפון ומקבלים ציונים.');
+
+    // Updated 3-step strip
     expect(html).toContain('בונים מחוון');
-    expect(html).toContain('סורקים');
-    expect(html).toContain('מנתחים ציונים');
+    expect(html).toContain('ומדפיסים דפי תשובות');
+    expect(html).toContain('סורקים מהפלאפון');
+    expect(html).toContain('סריקה מהירה של הכיתה');
+    expect(html).toContain('מקבלים ציונים');
+    expect(html).toContain('וניתוח שאלות במקום');
+
+    // Actions & opt-out checkbox
     expect(html).toContain('התחל לבנות מחוון');
     expect(html).toContain('העתק הנחיות לבניית בוחן ב-AI');
     expect(html).toContain('למדריך המפורט ←');
     expect(html).toContain('אל תציג שוב');
+
+    // Subtle bottom disclaimer
+    expect(html).toContain(
+      'המידע נשמר על המכשיר בלבד. את הבוחן עצמו ניתן להכין בכל כלי שנוח לכם (Word, PDF או AI).'
+    );
 
     // Empty media slot renders nothing
     expect(html).not.toContain('הדגמה והצצה למסכים');
     expect(html).not.toContain('<img');
   });
 
-  it('validates http/https demo URL, rejects unsafe protocols, and renders populated screenshots cleanly', () => {
+  it('wires App header ? / עזרה button to OnboardingModal (quick-start) rather than a modal guide', () => {
+    const appHtml = renderToStaticMarkup(createElement(App));
+
+    // Header ? / עזרה button points to quick-start OnboardingModal
+    expect(appHtml).toContain('aria-label="עזרה והתחלה מהירה"');
+    expect(appHtml).toContain('>עזרה<');
+    // First-visit OnboardingModal opens with updated marketing headline
+    expect(appHtml).toContain('בדיקת בחנים אמריקאיים תוך שתי דקות.');
+    // Detailed guide is no longer a modal overlay
+    expect(appHtml).not.toContain('id="detailed-guide-title"');
+  });
+
+  it('validates http/https demo URL, rejects unsafe protocols, and renders populated onboardingMedia cleanly', () => {
     const unsafe = resolveOnboardingMedia({
       demoUrl: 'javascript:alert(1)',
       demoLinkLabel: 'bad',
@@ -279,31 +328,56 @@ describe('Optional onboardingMedia config & modal rendering', () => {
     expect(html).toContain('צפייה בהדגמה קצרה');
   });
 
-  it('renders DetailedGuideModal with full tab feature map, AI guide button, preview toggle, and close button', () => {
-    const html = renderToStaticMarkup(
-      createElement(DetailedGuideModal, {
-        open: true,
-        onClose: () => {},
+  it('renders DetailedGuidePage as a full-page view with back button, all tab sections, AI section, and optional screenshots', () => {
+    // Default per-section media map is empty
+    expect(resolveGuideSectionScreenshots('generate', GUIDE_SECTION_MEDIA)).toEqual([]);
+    expect(resolveGuideSectionScreenshots('scan', GUIDE_SECTION_MEDIA)).toEqual([]);
+
+    const emptyMediaHtml = renderToStaticMarkup(
+      createElement(DetailedGuidePage, {
+        onBack: () => {},
       })
     );
 
-    expect(html).toContain('מדריך מפורט — סורק הבחנים (OMR)');
-    expect(html).toContain('מה יש, מה אין ופרטיות מקומית');
-    expect(html).toContain('בניית מחוון');
-    expect(html).toContain('הדבקת מפתח טקסטואלי');
-    expect(html).toContain('סריקה');
-    expect(html).toContain('סריקה גמישה');
-    expect(html).toContain('צלם עכשיו');
-    expect(html).toContain('ציונים');
-    expect(html).toContain('התאמת שאלות / ביטול שאלה');
-    expect(html).toContain('ניתוח שאלות ומסיחים');
-    expect(html).toContain('ייצוא למשו״ב');
-    expect(html).toContain('כיתות');
-    expect(html).toContain('הגדרות וגיבוי');
-    expect(html).toContain('ייצוא גיבוי (JSON)');
-    expect(html).toContain('העתק מדריך ל-AI');
-    expect(html).toContain('הצג את הטקסט המועתק');
-    expect(html).toContain('סגור וחזור');
+    // Full-page article (not a dialog overlay) with top & bottom return buttons
+    expect(emptyMediaHtml).toContain('<article');
+    expect(emptyMediaHtml).not.toContain('role="dialog"');
+    expect(emptyMediaHtml).toContain('← חזרה לאפליקציה');
+    expect(emptyMediaHtml).toContain('מדריך מפורט — סורק הבחנים (OMR)');
+
+    // Complete tab walkthrough
+    expect(emptyMediaHtml).toContain('בניית מחוון');
+    expect(emptyMediaHtml).toContain('הדבקת מפתח טקסטואלי');
+    expect(emptyMediaHtml).toContain('סריקה');
+    expect(emptyMediaHtml).toContain('סריקה גמישה');
+    expect(emptyMediaHtml).toContain('צלם עכשיו');
+    expect(emptyMediaHtml).toContain('ציונים');
+    expect(emptyMediaHtml).toContain('התאמת שאלות / ביטול שאלה');
+    expect(emptyMediaHtml).toContain('ניתוח שאלות ומסיחים');
+    expect(emptyMediaHtml).toContain('ייצוא למשו״ב');
+    expect(emptyMediaHtml).toContain('כיתות');
+    expect(emptyMediaHtml).toContain('הגדרות וגיבוי');
+    expect(emptyMediaHtml).toContain('ייצוא גיבוי (JSON)');
+
+    // AI guide section & privacy note
+    expect(emptyMediaHtml).toContain('העתק מדריך ל-AI');
+    expect(emptyMediaHtml).toContain('הצג את הטקסט המועתק');
+    expect(emptyMediaHtml).toContain('המידע נשמר מקומית בלבד:');
+
+    // No broken/empty images when unconfigured
+    expect(emptyMediaHtml).not.toContain('<img');
+
+    // Populated section screenshot slot renders cleanly
+    const withMediaHtml = renderToStaticMarkup(
+      createElement(DetailedGuidePage, {
+        onBack: () => {},
+        sectionMedia: {
+          scan: [{ src: './guide/scan-step.png', alt: 'מסך סריקה', caption: 'סריקה מהירה' }],
+        },
+      })
+    );
+    expect(withMediaHtml).toContain('src="./guide/scan-step.png"');
+    expect(withMediaHtml).toContain('סריקה מהירה');
   });
 });
 
