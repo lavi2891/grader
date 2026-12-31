@@ -225,8 +225,8 @@ describe('Onboarding flow actions (CTA, switch to full-page Detailed Guide, and 
   });
 });
 
-describe('OnboardingModal copy, home purple FAB, header ? trigger, and DetailedGuidePage rendering', () => {
-  it('renders simplified marketing copy without AI copy button, uses purple "+ בוחן חדש" CTA, and hides empty media slot', () => {
+describe('OnboardingModal copy, home indigo FAB, header ? trigger, and DetailedGuidePage rendering', () => {
+  it('renders simplified marketing copy without AI copy button, uses indigo "+ בוחן חדש" CTA, and hides empty media slot', () => {
     const resolved = resolveOnboardingMedia(ONBOARDING_MEDIA_CONFIG);
     expect(resolved.hasContent).toBe(false);
     expect(resolved.safeDemoUrl).toBeNull();
@@ -256,9 +256,13 @@ describe('OnboardingModal copy, home purple FAB, header ? trigger, and DetailedG
     expect(html).toContain('מקבלים ציונים');
     expect(html).toContain('וניתוח שאלות במקום');
 
-    // Single prominent purple primary CTA, no AI copy button
+    // Single prominent indigo primary CTA, no AI copy button
     expect(html).toContain('+ בוחן חדש');
-    expect(html).toContain('bg-purple-600');
+    expect(html).toContain('bg-indigo-600');
+    expect(html).toContain('hover:bg-indigo-700');
+    expect(html).toContain('active:bg-indigo-800');
+    expect(html).toContain('shadow-md shadow-indigo-600/20');
+    expect(html).not.toContain('bg-purple-');
     expect(html).not.toContain('העתק הנחיות לבניית בוחן ב-AI');
     expect(html).not.toContain('התחל לבנות מחוון');
 
@@ -276,7 +280,7 @@ describe('OnboardingModal copy, home purple FAB, header ? trigger, and DetailedG
     expect(html).not.toContain('<img');
   });
 
-  it('wires App header ? / עזרה button to OnboardingModal, replaces מחוון labels, and renders purple home FAB', () => {
+  it('wires App header ? / עזרה button to OnboardingModal, replaces מחוון labels, and renders indigo home FAB', () => {
     const appHtml = renderToStaticMarkup(createElement(App));
 
     // Header ? / עזרה button points to quick-start OnboardingModal
@@ -293,13 +297,14 @@ describe('OnboardingModal copy, home purple FAB, header ? trigger, and DetailedG
     expect(appHtml).not.toContain('בניית מחוון');
     expect(appHtml).not.toContain('מחוון');
 
-    // Prominent purple quick-action FAB renders on the main home screen
+    // Prominent indigo quick-action FAB renders on the main home screen
     expect(appHtml).toContain('data-testid="home-new-quiz-fab"');
     expect(appHtml).toContain('aria-label="+ בוחן חדש"');
-    expect(appHtml).toContain('bg-purple-600');
+    expect(appHtml).toContain('bg-indigo-600');
+    expect(appHtml).not.toContain('bg-purple-');
   });
 
-  it('NewQuizFab renders purple RTL bottom-left floating button with + icon and invokes navigation callback', () => {
+  it('NewQuizFab renders indigo RTL bottom-left floating button with + icon and invokes navigation callback', () => {
     let currentRoute = buildHashRoute('home');
     const onClick = vi.fn(() => {
       currentRoute = buildHashRoute('generate');
@@ -310,7 +315,11 @@ describe('OnboardingModal copy, home purple FAB, header ? trigger, and DetailedG
 
     expect(html).toContain('data-testid="home-new-quiz-fab"');
     expect(html).toContain('aria-label="+ בוחן חדש"');
-    expect(html).toContain('bg-purple-600');
+    expect(html).toContain('bg-indigo-600');
+    expect(html).toContain('hover:bg-indigo-700');
+    expect(html).toContain('active:bg-indigo-800');
+    expect(html).toContain('shadow-md shadow-indigo-600/20');
+    expect(html).not.toContain('bg-purple-');
     expect(html).toContain('בוחן חדש');
     expect(html).toContain('<svg');
     expect(html).toContain('safe-area-inset-bottom');
