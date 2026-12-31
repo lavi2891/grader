@@ -239,7 +239,7 @@ export function OnboardingModal({
           <button
             type="button"
             onClick={onStartBuildingKey}
-            className="inline-flex w-full items-center justify-center rounded-xl bg-purple-600 px-4 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-purple-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-600 focus-visible:ring-offset-1 active:scale-[0.99] sm:text-base"
+            className="inline-flex w-full items-center justify-center rounded-xl bg-indigo-600 px-4 py-3 text-sm font-extrabold text-white shadow-md shadow-indigo-600/20 transition hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-1 active:scale-[0.99] active:bg-indigo-800 sm:text-base"
           >
             + בוחן חדש
           </button>
@@ -254,7 +254,7 @@ export function OnboardingModal({
                 type="checkbox"
                 checked={dontShowAgain}
                 onChange={(e) => onDontShowAgainChange(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-purple-600 focus:ring-2 focus:ring-purple-600"
+                className="h-4 w-4 rounded border-slate-300 text-indigo-700 focus:ring-2 focus:ring-indigo-600"
               />
               <span>אל תציג שוב</span>
             </label>
