@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ClassesView } from './classes/ClassesView';
-import { DetailedGuideModal } from './components/DetailedGuideModal';
+import { DetailedGuidePage } from './components/DetailedGuidePage';
 import { OnboardingModal } from './components/OnboardingModal';
 import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
 import { createOnboardingFlowActions } from './help/helpFlow';
-import { loadOnboardingSeen } from './help/onboardingStorage';
+import {
+  applyOnboardingDismissPreference,
+  loadOnboardingSeen,
+} from './help/onboardingStorage';
 import { ClassResultsView } from './results/ClassResultsView';
 import { ScannerView } from './scanner/ScannerView';
 import {
@@ -41,15 +44,19 @@ export function App() {
   const [dontShowOnboardingAgain, setDontShowOnboardingAgain] = useState<boolean>(() =>
     loadOnboardingSeen()
   );
-  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !loadOnboardingSeen());
-  const [detailedGuideOpen, setDetailedGuideOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
+    () => initialRoute.view !== 'guide' && !loadOnboardingSeen()
+  );
   const [dataVersion, setDataVersion] = useState(0);
   const [preselectedClassForGenerator, setPreselectedClassForGenerator] = useState<string | null>(
     null
   );
 
+  const activeViewRef = useRef<AppView>(activeView);
+  activeViewRef.current = activeView;
   const settingsHistoryPushedRef = useRef(false);
-  const guideHistoryPushedRef = useRef(false);
+  const onboardingHistoryPushedRef = useRef(false);
+  const guideOpenedFromAppRef = useRef(false);
   const dontShowOnboardingRef = useRef(dontShowOnboardingAgain);
   const isFirstViewRenderRef = useRef(true);
 
@@ -69,9 +76,11 @@ export function App() {
       setActiveView(nextView);
       settingsHistoryPushedRef.current = false;
       setSettingsOpen(false);
-      guideHistoryPushedRef.current = false;
-      setDetailedGuideOpen(false);
+      onboardingHistoryPushedRef.current = false;
       setOnboardingOpen(false);
+      if (nextView !== 'guide') {
+        guideOpenedFromAppRef.current = false;
+      }
 
       if (typeof window === 'undefined') return;
 
@@ -86,8 +95,7 @@ export function App() {
   );
 
   const handleOpenSettings = useCallback(() => {
-    guideHistoryPushedRef.current = false;
-    setDetailedGuideOpen(false);
+    onboardingHistoryPushedRef.current = false;
     setOnboardingOpen(false);
     setSettingsOpen(true);
     if (typeof window === 'undefined') return;
@@ -116,11 +124,13 @@ export function App() {
     }
   }, []);
 
-  const handleOpenDetailedGuide = useCallback(() => {
+  const handleOpenOnboarding = useCallback(() => {
+    const persisted = loadOnboardingSeen();
+    dontShowOnboardingRef.current = persisted;
+    setDontShowOnboardingAgain(persisted);
     settingsHistoryPushedRef.current = false;
     setSettingsOpen(false);
-    setOnboardingOpen(false);
-    setDetailedGuideOpen(true);
+    setOnboardingOpen(true);
     if (typeof window === 'undefined') return;
     const currentState = readAppHistoryState(window.history.state);
     if (!currentState.helpModal) {
@@ -129,33 +139,40 @@ export function App() {
         helpModal: true,
       };
       window.history.pushState(modalState, '', window.location.href);
-      guideHistoryPushedRef.current = true;
-    }
-  }, []);
-
-  const handleCloseDetailedGuide = useCallback(() => {
-    setDetailedGuideOpen(false);
-    if (typeof window === 'undefined') return;
-    if (guideHistoryPushedRef.current && readAppHistoryState(window.history.state).helpModal) {
-      guideHistoryPushedRef.current = false;
-      window.history.back();
-    } else {
-      guideHistoryPushedRef.current = false;
+      onboardingHistoryPushedRef.current = true;
     }
   }, []);
 
   const onboardingFlow = useMemo(
     () =>
       createOnboardingFlowActions({
-        closeOnboarding: () => setOnboardingOpen(false),
-        navigateToGenerator: () => navigateTo('generate'),
-        openDetailedGuide: handleOpenDetailedGuide,
+        closeOnboarding: () => {
+          setOnboardingOpen(false);
+        },
+        navigateToGenerator: () => {
+          const replaceModalEntry = onboardingHistoryPushedRef.current;
+          navigateTo('generate', { replace: replaceModalEntry });
+        },
+        openDetailedGuide: () => {
+          const replaceModalEntry = onboardingHistoryPushedRef.current;
+          if (activeViewRef.current !== 'guide') {
+            guideOpenedFromAppRef.current = true;
+          }
+          navigateTo('guide', { replace: replaceModalEntry });
+        },
       }),
-    [navigateTo, handleOpenDetailedGuide]
+    [navigateTo]
   );
 
   const handleCloseOnboarding = useCallback(() => {
     onboardingFlow.dismiss(dontShowOnboardingRef.current);
+    if (typeof window === 'undefined') return;
+    if (onboardingHistoryPushedRef.current && readAppHistoryState(window.history.state).helpModal) {
+      onboardingHistoryPushedRef.current = false;
+      window.history.back();
+    } else {
+      onboardingHistoryPushedRef.current = false;
+    }
   }, [onboardingFlow]);
 
   const handleStartBuildingFromOnboarding = useCallback(() => {
@@ -165,6 +182,15 @@ export function App() {
   const handleSwitchOnboardingToGuide = useCallback(() => {
     onboardingFlow.openDetailedGuide(dontShowOnboardingRef.current);
   }, [onboardingFlow]);
+
+  const handleBackFromGuide = useCallback(() => {
+    if (guideOpenedFromAppRef.current && typeof window !== 'undefined') {
+      guideOpenedFromAppRef.current = false;
+      window.history.back();
+      return;
+    }
+    navigateTo('home');
+  }, [navigateTo]);
 
   // Normalize initial hash and sync state with browser Back/Forward & direct hash edits
   useEffect(() => {
@@ -197,6 +223,9 @@ export function App() {
       }
 
       setActiveView(parsed.view);
+      if (parsed.view !== 'guide') {
+        guideOpenedFromAppRef.current = false;
+      }
 
       if (parsed.view === 'results') {
         const resolvedSig = parsed.quizSignature ?? historyState.quizSignature ?? null;
@@ -209,9 +238,12 @@ export function App() {
       settingsHistoryPushedRef.current = settingsModalOpen;
       setSettingsOpen(settingsModalOpen);
 
-      const guideModalOpen = Boolean(historyState.helpModal);
-      guideHistoryPushedRef.current = guideModalOpen;
-      setDetailedGuideOpen(guideModalOpen);
+      const helpModalOpen = Boolean(historyState.helpModal);
+      if (onboardingHistoryPushedRef.current && !helpModalOpen) {
+        applyOnboardingDismissPreference(dontShowOnboardingRef.current);
+      }
+      onboardingHistoryPushedRef.current = helpModalOpen;
+      setOnboardingOpen(helpModalOpen);
     };
 
     window.addEventListener('popstate', syncFromLocation);
@@ -404,9 +436,9 @@ export function App() {
           <div className="order-2 flex shrink-0 items-center gap-1.5 sm:gap-2 lg:order-3">
             <button
               type="button"
-              onClick={handleOpenDetailedGuide}
-              aria-label="עזרה ומדריך מפורט"
-              title="עזרה ומדריך מפורט"
+              onClick={handleOpenOnboarding}
+              aria-label="עזרה והתחלה מהירה"
+              title="עזרה והתחלה מהירה"
               className="flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 text-indigo-800 shadow-2xs transition hover:bg-indigo-100 hover:text-indigo-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 sm:h-10 sm:px-3"
             >
               <svg
@@ -644,6 +676,7 @@ export function App() {
             dataVersion={dataVersion}
           />
         )}
+        {activeView === 'guide' && <DetailedGuidePage onBack={handleBackFromGuide} />}
       </main>
 
       <SettingsModal
@@ -660,8 +693,6 @@ export function App() {
         onStartBuildingKey={handleStartBuildingFromOnboarding}
         onOpenDetailedGuide={handleSwitchOnboardingToGuide}
       />
-
-      <DetailedGuideModal open={detailedGuideOpen} onClose={handleCloseDetailedGuide} />
     </div>
   );
 }

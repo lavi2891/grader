@@ -20,6 +20,7 @@ describe('parseHashRoute', () => {
     expect(parseHashRoute('#/generator')).toEqual({ view: 'generate', quizSignature: null });
     expect(parseHashRoute('#/scan')).toEqual({ view: 'scan', quizSignature: null });
     expect(parseHashRoute('#/results')).toEqual({ view: 'results', quizSignature: null });
+    expect(parseHashRoute('#/guide')).toEqual({ view: 'guide', quizSignature: null });
   });
 
   it('normalizes missing slashes, trailing slashes, and casing', () => {
@@ -28,6 +29,7 @@ describe('parseHashRoute', () => {
     expect(parseHashRoute('#/GENERATOR/')).toEqual({ view: 'generate', quizSignature: null });
     expect(parseHashRoute('  #/Scan///  ')).toEqual({ view: 'scan', quizSignature: null });
     expect(parseHashRoute('#/RESULTS')).toEqual({ view: 'results', quizSignature: null });
+    expect(parseHashRoute('#/GUIDE/')).toEqual({ view: 'guide', quizSignature: null });
   });
 
   it('parses optional quiz signature query parameter on #/results', () => {
@@ -81,6 +83,7 @@ describe('buildHashRoute', () => {
       generate: '#/generator',
       scan: '#/scan',
       results: '#/results',
+      guide: '#/guide',
     };
 
     for (const [view, hash] of Object.entries(expected) as [AppView, string][]) {

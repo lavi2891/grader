@@ -93,7 +93,7 @@ export function OnboardingModal({
         className="flex max-h-[90dvh] w-[calc(100vw-1.5rem)] max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl sm:w-full"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header / Value Pitch */}
+        {/* Header / Marketing Value Pitch */}
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-100 px-5 pt-5 pb-4 sm:px-6">
           <div className="flex min-w-0 items-start gap-3">
             <div
@@ -118,10 +118,10 @@ export function OnboardingModal({
                 id="onboarding-modal-title"
                 className="text-base font-extrabold text-slate-900 sm:text-xl"
               >
-                בודק מבחנים אמריקאיים מהטלפון
+                בדיקת בחנים אמריקאיים תוך שתי דקות.
               </h2>
-              <p className="mt-1 text-xs font-bold leading-snug text-indigo-800 sm:text-sm">
-                סורקים כיתה שלמה בדקות — ומזהים מיד איפה הכיתה נפלה.
+              <p className="mt-1 text-xs font-medium leading-snug text-slate-600 sm:text-sm">
+                ללא צורך בהרשמה. בונים מחוון, סורקים מהפלאפון ומקבלים ציונים.
               </p>
             </div>
           </div>
@@ -136,23 +136,9 @@ export function OnboardingModal({
           </button>
         </div>
 
-        {/* Concise Visual Body */}
+        {/* Minimal Visual Body */}
         <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6 sm:py-5">
-          {/* 1-Line Expectation Callout */}
-          <div className="flex items-start gap-2.5 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3.5 py-2.5 text-xs leading-relaxed text-slate-700 sm:text-[13px]">
-            <span
-              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[11px] font-bold text-white"
-              aria-hidden="true"
-            >
-              !
-            </span>
-            <p>
-              <strong className="font-bold text-slate-900">האתר לא כותב את השאלות</strong> — מכינים
-              בוחן איפה שנוח (Word, PDF או AI) וכאן בודקים אותו בחינם, בלי הרשמה ובשמירה מקומית בלבד.
-            </p>
-          </div>
-
-          {/* Visual 3-Step Flow */}
+          {/* Visual 3-Step Strip */}
           <ol
             aria-label="שלושה שלבים מהירים"
             className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
@@ -180,7 +166,7 @@ export function OnboardingModal({
               </div>
               <div className="min-w-0">
                 <div className="text-sm font-extrabold text-slate-900">בונים מחוון</div>
-                <p className="mt-0.5 text-xs text-slate-600">מדפיסים דפי תשובות</p>
+                <p className="mt-0.5 text-xs text-slate-600">ומדפיסים דפי תשובות</p>
               </div>
             </li>
 
@@ -204,8 +190,8 @@ export function OnboardingModal({
                 </span>
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-extrabold text-slate-900">סורקים</div>
-                <p className="mt-0.5 text-xs text-slate-600">מהמצלמה בטלפון</p>
+                <div className="text-sm font-extrabold text-slate-900">סורקים מהפלאפון</div>
+                <p className="mt-0.5 text-xs text-slate-600">סריקה מהירה של הכיתה</p>
               </div>
             </li>
 
@@ -230,8 +216,8 @@ export function OnboardingModal({
                 </span>
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-extrabold text-slate-900">מנתחים ציונים</div>
-                <p className="mt-0.5 text-xs text-slate-600">ומזהים שאלות חלשות</p>
+                <div className="text-sm font-extrabold text-slate-900">מקבלים ציונים</div>
+                <p className="mt-0.5 text-xs text-slate-600">וניתוח שאלות במקום</p>
               </div>
             </li>
           </ol>
@@ -302,7 +288,7 @@ export function OnboardingModal({
           )}
         </div>
 
-        {/* Action Buttons & Footer */}
+        {/* Action Buttons, Footer & Subtle Disclaimer */}
         <div className="shrink-0 space-y-3 border-t border-slate-200/80 bg-slate-50/90 px-5 py-4 sm:px-6">
           <div className="flex flex-col gap-2 sm:flex-row">
             <button
@@ -368,6 +354,10 @@ export function OnboardingModal({
               למדריך המפורט ←
             </button>
           </div>
+
+          <p className="border-t border-slate-200/70 pt-2.5 text-[11px] leading-relaxed text-slate-500">
+            המידע נשמר על המכשיר בלבד. את הבוחן עצמו ניתן להכין בכל כלי שנוח לכם (Word, PDF או AI).
+          </p>
         </div>
       </div>
     </div>

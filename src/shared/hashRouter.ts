@@ -1,5 +1,5 @@
 export type AppTab = 'classes' | 'generate' | 'scan' | 'results';
-export type AppView = 'home' | AppTab;
+export type AppView = 'home' | AppTab | 'guide';
 
 export interface ParsedHashRoute {
   view: AppView;
@@ -18,6 +18,7 @@ const ROUTE_TO_HASH: Record<AppView, string> = {
   generate: '#/generator',
   scan: '#/scan',
   results: '#/results',
+  guide: '#/guide',
 };
 
 const SEGMENT_TO_VIEW: Record<string, AppView> = {
@@ -27,6 +28,7 @@ const SEGMENT_TO_VIEW: Record<string, AppView> = {
   generator: 'generate',
   scan: 'scan',
   results: 'results',
+  guide: 'guide',
 };
 
 /**
