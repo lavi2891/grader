@@ -10,7 +10,7 @@ export type CopyFeedbackState = 'idle' | 'copied' | 'failed';
 
 /**
  * Copies the audited `AI_GUIDE_TEXT` to clipboard and returns the UI feedback state.
- * Used identically by both the short Onboarding modal and the Detailed Guide modal.
+ * Used by the Detailed Guide page and the optional quick-paste helper in quiz creation.
  */
 export async function copyAiGuidePrompt(deps?: CopyTextDeps): Promise<'copied' | 'failed'> {
   const ok = await copyTextToClipboard(AI_GUIDE_TEXT, deps);
@@ -20,7 +20,7 @@ export async function copyAiGuidePrompt(deps?: CopyTextDeps): Promise<'copied' |
 export interface OnboardingFlowActions {
   /** Persists the "אל תציג שוב" preference (only when checked) and closes onboarding. */
   dismiss: (dontShowAgain: boolean) => void;
-  /** Handles primary CTA "התחל לבנות מחוון": applies preference, closes onboarding, navigates to generator. */
+  /** Handles primary CTA "+ בוחן חדש": applies preference, closes onboarding, navigates to generator. */
   startBuildingKey: (dontShowAgain: boolean) => void;
   /** Handles "למדריך המפורט ←": applies preference, closes onboarding, opens Detailed Guide. */
   openDetailedGuide: (dontShowAgain: boolean) => void;
