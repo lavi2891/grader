@@ -142,7 +142,7 @@ export function DetailedGuidePage({
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs sm:p-6">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-lg bg-indigo-100 px-2.5 py-1 text-xs font-extrabold text-indigo-800 sm:text-sm">
-              בניית מחוון
+              בוחן חדש
             </span>
             <h4 className="text-sm font-bold text-slate-600">הפקת דפי תשובות להדפסה (A4 / PDF)</h4>
           </div>
@@ -266,7 +266,7 @@ export function DetailedGuidePage({
           <p className="mt-3 text-sm leading-relaxed text-slate-700">
             יצירה ועריכה של כיתות (<strong className="font-semibold text-slate-900">+ כיתה חדשה</strong>
             ) עם שמות תלמידים ות.ז. אופציונליות, צפייה בכל הבחנים של כל כיתה בארכיון מסודר, קיצור{' '}
-            <strong className="font-semibold text-slate-900">בנה מחוון לכיתה</strong>, ושיוך{' '}
+            <strong className="font-semibold text-slate-900">בוחן חדש לכיתה</strong>, ושיוך{' '}
             <strong className="font-semibold text-slate-900">מבחנים ללא שיוך לכיתה</strong> (או
             יצירת כיתה ישירות מתוך בוחן).
           </p>
@@ -305,9 +305,9 @@ export function DetailedGuidePage({
             עובדים עם Gemini או ChatGPT?
           </h3>
           <p className="text-sm leading-relaxed text-slate-700">
-            העתיקו את ההנחיות המוכנות והדביקו בצ&apos;אט — ה-AI יבנה לכם בוחן תואם ב-100%, יוציא מחוון
-            מוכן להדבקה מהירה (דרך ⋮ ← הדבקת מפתח טקסטואלי), ויוכל גם להדריך אתכם איך להשתמש בכל
-            כלי באתר.
+            העתיקו את ההנחיות המוכנות והדביקו בצ&apos;אט — ה-AI יבנה לכם בוחן תואם ב-100%, יוציא
+            מפתח תשובות מוכן להדבקה מהירה (דרך ⋮ ← הדבקת מפתח טקסטואלי), ויוכל גם להדריך אתכם איך
+            להשתמש בכל כלי באתר.
           </p>
         </div>
 

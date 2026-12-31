@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ActionMenu, type ActionMenuItem } from '../components/ActionMenu';
+import { copyAiGuidePrompt, type CopyFeedbackState } from '../help/helpFlow';
 import {
   answersToCompactKey,
   createEmptyAnswerDraft,
@@ -102,6 +103,33 @@ export function GeneratorView({
   const [urlModalOpen, setUrlModalOpen] = useState(false);
   const [quickPasteOpen, setQuickPasteOpen] = useState<boolean>(() => loadQuickPastePreference());
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [aiGuideCopyState, setAiGuideCopyState] = useState<CopyFeedbackState>('idle');
+  const aiGuideCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (aiGuideCopyTimerRef.current !== null) {
+        window.clearTimeout(aiGuideCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function handleCopyAiGuide() {
+    if (aiGuideCopyTimerRef.current !== null) {
+      window.clearTimeout(aiGuideCopyTimerRef.current);
+      aiGuideCopyTimerRef.current = null;
+    }
+
+    const result = await copyAiGuidePrompt();
+    setAiGuideCopyState(result);
+
+    if (result === 'copied') {
+      aiGuideCopyTimerRef.current = window.setTimeout(() => {
+        setAiGuideCopyState('idle');
+        aiGuideCopyTimerRef.current = null;
+      }, 2600);
+    }
+  }
 
   // 4-slot per-version answer drafts initialized unselected (null) — NEVER auto-filled with 'א'
   const [versionAnswers, setVersionAnswers] = useState<
@@ -1354,7 +1382,7 @@ export function GeneratorView({
                       : 'border-slate-300 focus:border-blue-600 focus:ring-blue-600/20'
                   }`}
                 />
-                <ActionMenu ariaLabel="אפשרויות נוספות למחוון" items={generatorMenuItems} />
+                <ActionMenu ariaLabel="אפשרויות נוספות לבוחן" items={generatorMenuItems} />
               </div>
               {!isTitleValid && titleTouched && (
                 <p className="mt-1 text-xs font-medium text-red-600">יש להזין שם לבוחן.</p>
@@ -1602,6 +1630,22 @@ export function GeneratorView({
             {/* Quick-paste textarea (toggled on demand from ⋮ menu) */}
             {(quickPasteOpen || Boolean(activeSyntaxError)) && (
               <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="answer-key" className="text-xs font-semibold text-slate-600">
+                    הדבקת מפתח תשובות:
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAiGuide()}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                      aiGuideCopyState === 'copied'
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                    }`}
+                  >
+                    {aiGuideCopyState === 'copied' ? 'הועתק! ✓' : 'העתק מדריך ל-AI'}
+                  </button>
+                </div>
                 <textarea
                   id="answer-key"
                   rows={2}
@@ -1614,6 +1658,14 @@ export function GeneratorView({
                   placeholder="1א, 2ב, 3ג, 4ד..."
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm leading-relaxed text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 focus:outline-none"
                 />
+                {aiGuideCopyState === 'failed' && (
+                  <p
+                    role="alert"
+                    className="rounded-lg bg-amber-50 px-3 py-1.5 text-[11px] font-medium text-amber-900"
+                  >
+                    לא ניתן להעתיק אוטומטית — אפשר להעתיק ידנית מתוך עזרה ← למדריך המפורט.
+                  </p>
+                )}
                 {activeSyntaxError && (
                   <p
                     role="alert"

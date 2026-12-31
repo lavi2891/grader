@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ClassesView } from './classes/ClassesView';
 import { DetailedGuidePage } from './components/DetailedGuidePage';
+import { NewQuizFab } from './components/NewQuizFab';
 import { OnboardingModal } from './components/OnboardingModal';
 import { SettingsModal } from './components/SettingsModal';
 import { GeneratorView } from './generator/GeneratorView';
@@ -399,8 +400,7 @@ export function App() {
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <span className="sm:hidden">מחוון</span>
-                  <span className="hidden sm:inline">בניית מחוון</span>
+                  בוחן חדש
                 </button>
                 <button
                   type="button"
@@ -485,7 +485,7 @@ export function App() {
 
       <main className="w-full max-w-full min-w-0 overflow-x-hidden">
         {isHome && (
-          <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
+          <div className="mx-auto max-w-3xl px-4 pt-8 pb-24 sm:px-6 sm:pt-12 sm:pb-24">
             <div className="mb-6 text-center sm:mb-8">
               <h2 className="text-xl font-extrabold text-slate-900 sm:text-2xl">
                 מה נרצה לעשות היום?
@@ -564,9 +564,7 @@ export function App() {
                   </svg>
                 </div>
                 <div className="space-y-1">
-                  <div className="text-base font-extrabold text-slate-900 sm:text-lg">
-                    בניית מחוון
-                  </div>
+                  <div className="text-base font-extrabold text-slate-900 sm:text-lg">בוחן חדש</div>
                   <p className="text-xs leading-snug text-slate-500 sm:text-sm">
                     יצירת דף תשובות והדפסה
                   </p>
@@ -641,6 +639,8 @@ export function App() {
                 </div>
               </button>
             </div>
+
+            <NewQuizFab onClick={() => navigateTo('generate')} />
           </div>
         )}
 

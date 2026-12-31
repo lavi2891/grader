@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { DetailedGuidePage } from '../components/DetailedGuidePage';
+import { NewQuizFab } from '../components/NewQuizFab';
 import { OnboardingModal } from '../components/OnboardingModal';
 import { AI_GUIDE_TEXT } from '../help/aiGuideText';
 import {
@@ -148,7 +149,7 @@ describe('First-visit onboarding localStorage persistence ("אל תציג שוב
 });
 
 describe('Onboarding flow actions (CTA, switch to full-page Detailed Guide, and opt-out)', () => {
-  it('handles "התחל לבנות מחוון": closes onboarding, navigates to generator, and persists only when checked', () => {
+  it('handles "+ בוחן חדש": closes onboarding, navigates to generator, and persists only when checked', () => {
     const storage = createMockStorage();
     const closeOnboarding = vi.fn();
     const navigateToGenerator = vi.fn();
@@ -213,7 +214,7 @@ describe('Onboarding flow actions (CTA, switch to full-page Detailed Guide, and 
     expect(loadOnboardingSeen(storage)).toBe(true);
   });
 
-  it('copies AI_GUIDE_TEXT via shared copyAiGuidePrompt used by both OnboardingModal and DetailedGuidePage', async () => {
+  it('copies AI_GUIDE_TEXT via shared copyAiGuidePrompt used by DetailedGuidePage and quick-paste helper', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const copiedState = await copyAiGuidePrompt({ clipboard: { writeText }, doc: null });
     expect(copiedState).toBe('copied');
@@ -224,8 +225,8 @@ describe('Onboarding flow actions (CTA, switch to full-page Detailed Guide, and 
   });
 });
 
-describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePage rendering', () => {
-  it('renders crisp marketing copy, 3-step strip, subtle bottom disclaimer, and hides empty media slot', () => {
+describe('OnboardingModal copy, home purple FAB, header ? trigger, and DetailedGuidePage rendering', () => {
+  it('renders simplified marketing copy without AI copy button, uses purple "+ בוחן חדש" CTA, and hides empty media slot', () => {
     const resolved = resolveOnboardingMedia(ONBOARDING_MEDIA_CONFIG);
     expect(resolved.hasContent).toBe(false);
     expect(resolved.safeDemoUrl).toBeNull();
@@ -242,21 +243,26 @@ describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePag
       })
     );
 
-    // Updated marketing headline & subheadline
+    // Updated marketing headline & subheadline (jargon-free)
     expect(html).toContain('בדיקת בחנים אמריקאיים תוך שתי דקות.');
-    expect(html).toContain('ללא צורך בהרשמה. בונים מחוון, סורקים מהפלאפון ומקבלים ציונים.');
+    expect(html).toContain('ללא צורך בהרשמה. מגדירים בוחן חדש, סורקים מהפלאפון ומקבלים ציונים.');
+    expect(html).not.toContain('מחוון');
 
     // Updated 3-step strip
-    expect(html).toContain('בונים מחוון');
+    expect(html).toContain('מגדירים בוחן חדש');
     expect(html).toContain('ומדפיסים דפי תשובות');
     expect(html).toContain('סורקים מהפלאפון');
     expect(html).toContain('סריקה מהירה של הכיתה');
     expect(html).toContain('מקבלים ציונים');
     expect(html).toContain('וניתוח שאלות במקום');
 
-    // Actions & opt-out checkbox
-    expect(html).toContain('התחל לבנות מחוון');
-    expect(html).toContain('העתק הנחיות לבניית בוחן ב-AI');
+    // Single prominent purple primary CTA, no AI copy button
+    expect(html).toContain('+ בוחן חדש');
+    expect(html).toContain('bg-purple-600');
+    expect(html).not.toContain('העתק הנחיות לבניית בוחן ב-AI');
+    expect(html).not.toContain('התחל לבנות מחוון');
+
+    // Discreet guide link & opt-out checkbox
     expect(html).toContain('למדריך המפורט ←');
     expect(html).toContain('אל תציג שוב');
 
@@ -270,16 +276,75 @@ describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePag
     expect(html).not.toContain('<img');
   });
 
-  it('wires App header ? / עזרה button to OnboardingModal (quick-start) rather than a modal guide', () => {
+  it('wires App header ? / עזרה button to OnboardingModal, replaces מחוון labels, and renders purple home FAB', () => {
     const appHtml = renderToStaticMarkup(createElement(App));
 
     // Header ? / עזרה button points to quick-start OnboardingModal
     expect(appHtml).toContain('aria-label="עזרה והתחלה מהירה"');
     expect(appHtml).toContain('>עזרה<');
-    // First-visit OnboardingModal opens with updated marketing headline
+    // First-visit OnboardingModal opens with updated marketing headline & no AI button
     expect(appHtml).toContain('בדיקת בחנים אמריקאיים תוך שתי דקות.');
+    expect(appHtml).not.toContain('העתק הנחיות לבניית בוחן ב-AI');
     // Detailed guide is no longer a modal overlay
     expect(appHtml).not.toContain('id="detailed-guide-title"');
+
+    // Home screen uses clear "בוחן חדש" terminology instead of "מחוון"
+    expect(appHtml).toContain('בוחן חדש');
+    expect(appHtml).not.toContain('בניית מחוון');
+    expect(appHtml).not.toContain('מחוון');
+
+    // Prominent purple quick-action FAB renders on the main home screen
+    expect(appHtml).toContain('data-testid="home-new-quiz-fab"');
+    expect(appHtml).toContain('aria-label="+ בוחן חדש"');
+    expect(appHtml).toContain('bg-purple-600');
+  });
+
+  it('NewQuizFab renders purple RTL bottom-left floating button with + icon and invokes navigation callback', () => {
+    let currentRoute = buildHashRoute('home');
+    const onClick = vi.fn(() => {
+      currentRoute = buildHashRoute('generate');
+    });
+
+    const element = NewQuizFab({ onClick });
+    const html = renderToStaticMarkup(element);
+
+    expect(html).toContain('data-testid="home-new-quiz-fab"');
+    expect(html).toContain('aria-label="+ בוחן חדש"');
+    expect(html).toContain('bg-purple-600');
+    expect(html).toContain('בוחן חדש');
+    expect(html).toContain('<svg');
+    expect(html).toContain('safe-area-inset-bottom');
+    expect(html).toContain('no-print');
+
+    // Clicking FAB navigates directly to quiz creation
+    element.props.onClick();
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(parseHashRoute(currentRoute).view).toBe('generate');
+  });
+
+  it('uses "בוחן חדש" in top nav and hides home FAB when viewing non-home routes', () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        location: { hash: '#/scan', href: 'https://example.test/#/scan' },
+        history: { state: null, replaceState: vi.fn(), pushState: vi.fn(), back: vi.fn() },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        scrollTo: vi.fn(),
+      };
+
+      const scanViewHtml = renderToStaticMarkup(createElement(App));
+      expect(scanViewHtml).toContain('aria-label="ניווט ראשי"');
+      expect(scanViewHtml).toContain('בוחן חדש');
+      expect(scanViewHtml).not.toContain('בניית מחוון');
+      expect(scanViewHtml).not.toContain('data-testid="home-new-quiz-fab"');
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
   });
 
   it('validates http/https demo URL, rejects unsafe protocols, and renders populated onboardingMedia cleanly', () => {
@@ -328,7 +393,7 @@ describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePag
     expect(html).toContain('צפייה בהדגמה קצרה');
   });
 
-  it('renders DetailedGuidePage as a full-page view with back button, all tab sections, AI section, and optional screenshots', () => {
+  it('renders DetailedGuidePage as a full-page view with back button, updated terminology, AI copy button, and optional screenshots', () => {
     // Default per-section media map is empty
     expect(resolveGuideSectionScreenshots('generate', GUIDE_SECTION_MEDIA)).toEqual([]);
     expect(resolveGuideSectionScreenshots('scan', GUIDE_SECTION_MEDIA)).toEqual([]);
@@ -345,8 +410,11 @@ describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePag
     expect(emptyMediaHtml).toContain('← חזרה לאפליקציה');
     expect(emptyMediaHtml).toContain('מדריך מפורט — סורק הבחנים (OMR)');
 
-    // Complete tab walkthrough
-    expect(emptyMediaHtml).toContain('בניית מחוון');
+    // Complete tab walkthrough with updated terminology
+    expect(emptyMediaHtml).toContain('בוחן חדש');
+    expect(emptyMediaHtml).toContain('בוחן חדש לכיתה');
+    expect(emptyMediaHtml).toContain('מפתח תשובות');
+    expect(emptyMediaHtml).not.toContain('מחוון');
     expect(emptyMediaHtml).toContain('הדבקת מפתח טקסטואלי');
     expect(emptyMediaHtml).toContain('סריקה');
     expect(emptyMediaHtml).toContain('סריקה גמישה');
@@ -359,7 +427,7 @@ describe('OnboardingModal copy, header ? trigger, and full-page DetailedGuidePag
     expect(emptyMediaHtml).toContain('הגדרות וגיבוי');
     expect(emptyMediaHtml).toContain('ייצוא גיבוי (JSON)');
 
-    // AI guide section & privacy note
+    // AI guide copy button & preview toggle remain available in DetailedGuidePage
     expect(emptyMediaHtml).toContain('העתק מדריך ל-AI');
     expect(emptyMediaHtml).toContain('הצג את הטקסט המועתק');
     expect(emptyMediaHtml).toContain('המידע נשמר מקומית בלבד:');

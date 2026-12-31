@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { copyAiGuidePrompt, type CopyFeedbackState } from '../help/helpFlow';
 import {
   ONBOARDING_MEDIA_CONFIG,
   resolveOnboardingMedia,
@@ -15,7 +14,6 @@ export interface OnboardingModalProps {
   onStartBuildingKey: () => void;
   onOpenDetailedGuide: () => void;
   mediaConfig?: OnboardingMediaConfig;
-  copyAiGuide?: () => Promise<'copied' | 'failed'>;
 }
 
 export function OnboardingModal({
@@ -26,20 +24,9 @@ export function OnboardingModal({
   onStartBuildingKey,
   onOpenDetailedGuide,
   mediaConfig = ONBOARDING_MEDIA_CONFIG,
-  copyAiGuide = copyAiGuidePrompt,
 }: OnboardingModalProps) {
-  const [copyState, setCopyState] = useState<CopyFeedbackState>('idle');
-  const copyResetTimerRef = useRef<number | null>(null);
-
   useEffect(() => {
-    if (!open) {
-      setCopyState('idle');
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-        copyResetTimerRef.current = null;
-      }
-      return;
-    }
+    if (!open) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -52,34 +39,9 @@ export function OnboardingModal({
     };
   }, [open, onClose]);
 
-  useEffect(() => {
-    return () => {
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-    };
-  }, []);
-
   if (!open) return null;
 
   const media = resolveOnboardingMedia(mediaConfig);
-
-  async function handleCopyClick() {
-    if (copyResetTimerRef.current !== null) {
-      window.clearTimeout(copyResetTimerRef.current);
-      copyResetTimerRef.current = null;
-    }
-
-    const result = await copyAiGuide();
-    setCopyState(result);
-
-    if (result === 'copied') {
-      copyResetTimerRef.current = window.setTimeout(() => {
-        setCopyState('idle');
-        copyResetTimerRef.current = null;
-      }, 2600);
-    }
-  }
 
   const modalContent = (
     <div
@@ -121,7 +83,7 @@ export function OnboardingModal({
                 בדיקת בחנים אמריקאיים תוך שתי דקות.
               </h2>
               <p className="mt-1 text-xs font-medium leading-snug text-slate-600 sm:text-sm">
-                ללא צורך בהרשמה. בונים מחוון, סורקים מהפלאפון ומקבלים ציונים.
+                ללא צורך בהרשמה. מגדירים בוחן חדש, סורקים מהפלאפון ומקבלים ציונים.
               </p>
             </div>
           </div>
@@ -165,7 +127,7 @@ export function OnboardingModal({
                 </span>
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-extrabold text-slate-900">בונים מחוון</div>
+                <div className="text-sm font-extrabold text-slate-900">מגדירים בוחן חדש</div>
                 <p className="mt-0.5 text-xs text-slate-600">ומדפיסים דפי תשובות</p>
               </div>
             </li>
@@ -270,66 +232,17 @@ export function OnboardingModal({
               )}
             </section>
           )}
-
-          {copyState === 'failed' && (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900"
-            >
-              <span>הדפדפן חסם העתקה אוטומטית — אפשר לצפות ולהעתיק ידנית במדריך המפורט.</span>
-              <button
-                type="button"
-                onClick={onOpenDetailedGuide}
-                className="font-extrabold text-indigo-800 underline hover:text-indigo-950"
-              >
-                פתח מדריך מפורט
-              </button>
-            </div>
-          )}
         </div>
 
-        {/* Action Buttons, Footer & Subtle Disclaimer */}
+        {/* Primary Action, Footer & Subtle Disclaimer */}
         <div className="shrink-0 space-y-3 border-t border-slate-200/80 bg-slate-50/90 px-5 py-4 sm:px-6">
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <button
-              type="button"
-              onClick={onStartBuildingKey}
-              className="inline-flex flex-1 items-center justify-center rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-extrabold text-white shadow-2xs transition hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-            >
-              התחל לבנות מחוון
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCopyClick()}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-extrabold shadow-2xs transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 sm:text-sm ${
-                copyState === 'copied'
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  : 'bg-indigo-700 text-white hover:bg-indigo-800'
-              }`}
-            >
-              {copyState === 'copied' ? (
-                <span>הועתק! ✓</span>
-              ) : (
-                <>
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.1"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="h-4 w-4 shrink-0"
-                    aria-hidden="true"
-                  >
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                  </svg>
-                  <span>העתק הנחיות לבניית בוחן ב-AI</span>
-                </>
-              )}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onStartBuildingKey}
+            className="inline-flex w-full items-center justify-center rounded-xl bg-purple-600 px-4 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-purple-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-600 focus-visible:ring-offset-1 active:scale-[0.99] sm:text-base"
+          >
+            + בוחן חדש
+          </button>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <label
@@ -341,7 +254,7 @@ export function OnboardingModal({
                 type="checkbox"
                 checked={dontShowAgain}
                 onChange={(e) => onDontShowAgainChange(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-indigo-700 focus:ring-2 focus:ring-indigo-600"
+                className="h-4 w-4 rounded border-slate-300 text-purple-600 focus:ring-2 focus:ring-purple-600"
               />
               <span>אל תציג שוב</span>
             </label>

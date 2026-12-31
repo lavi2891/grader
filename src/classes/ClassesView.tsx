@@ -521,7 +521,7 @@ export function ClassesView({
                       onClick={() => onCreateQuizForClass(roster.id)}
                       className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-extrabold text-blue-800 transition hover:bg-blue-100"
                     >
-                      בנה מחוון לכיתה
+                      בוחן חדש לכיתה
                     </button>
                     <ActionMenu
                       ariaLabel={`פעולות עבור כיתה ${roster.name}`}
@@ -601,8 +601,8 @@ export function ClassesView({
 
                   {classSessions.length === 0 ? (
                     <p className="rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs text-slate-500">
-                      אין עדיין מבחנים משויכים לכיתה זו. בחר את הכיתה בעת בניית מחוון או שייך מבחן
-                      קיים מלשונית ציונים.
+                      אין עדיין מבחנים משויכים לכיתה זו. בחר את הכיתה בעת יצירת בוחן חדש או שייך
+                      מבחן קיים מלשונית ציונים.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-100 rounded-xl border border-slate-100">
